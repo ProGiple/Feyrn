@@ -1,0 +1,119 @@
+namespace feyrn.core;
+
+/// Base class for all throwable errors and exceptions in Feyrn.
+/// Stores `message` and an optional diagnostic `hint` surfaced by the CLI renderer on unhandled throws.
+*no-gc
+public class Exception {
+    public lock field message: string = "";
+    public lock field hint: string = "";
+
+    constructor {
+        -arg msg: string = "";
+        -arg hintText: string = "";
+        message = msg;
+        hint = hintText;
+    }
+
+    *native
+    public print {}
+
+    *native
+    public throw {}
+}
+
+/// Base class for unchecked runtime exceptions that do not require explicit `try` or `T~` handling unless marked `*check-require`.
+*no-gc
+public class RuntimeException {
+    parent this public Exception;
+
+    constructor {
+        -arg msg: string = "";
+        -arg hintText: string = "";
+        construct Exception <- msg, hintText;
+    }
+}
+
+/// Base class for checked exceptions that callers must handle in `try` or propagate via `T~` (automatically `*check-require`).
+*no-gc
+public class CheckedException {
+    parent this public Exception;
+
+    constructor {
+        -arg msg: string = "";
+        -arg hintText: string = "";
+        construct Exception <- msg, hintText;
+    }
+}
+
+/// Base class for serious runtime or VM errors that applications typically do not recover from.
+*no-gc
+public class Error {
+    parent this public Exception;
+
+    constructor {
+        -arg msg: string = "";
+        -arg hintText: string = "";
+        construct Exception <- msg, hintText;
+    }
+}
+
+/// Thrown when dereferencing or invoking a member on a `null` reference.
+*no-gc
+public class NullPointerException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "NullPointerException";
+        -arg hintText: string = "";
+        construct RuntimeException <- msg, hintText;
+    }
+}
+
+/// Thrown when an operation is invoked on an object in an invalid runtime state.
+*no-gc
+public class IllegalStateException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "IllegalStateException";
+        -arg hintText: string = "";
+        construct RuntimeException <- msg, hintText;
+    }
+}
+
+/// Thrown when a phased object violates its expected `@Phase` state at runtime.
+*no-gc
+public class PhaseConflictException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "PhaseConflictException";
+        -arg hintText: string = "";
+        construct RuntimeException <- msg, hintText;
+    }
+}
+
+/// Thrown when unwrapping an `Exceptional<T>` (`T~`) value that currently holds an unhandled exception.
+*no-gc
+public class ObjectIsExceptionOccuredException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "ObjectIsExceptionOccuredException";
+        -arg hintText: string = "";
+        construct RuntimeException <- msg, hintText;
+    }
+}
+
+/// Zero-allocation exception wrapper (`T~`) returned by fallible calls without unwinding the stack.
+/// Inspect via `.hasException`, `.exception`, `.suppress`, or `??` fallback before using the underlying `T` value.
+*no-gc
+public lock class Exceptional<T> {
+    lock field err: Exception? = null;
+
+    hasException (bool) => err != null;
+    exception (Exception?) => err;
+
+    *native
+    suppress {}
+}

@@ -1,0 +1,256 @@
+namespace feyrn.core;
+
+// === Modifier & Flag Processors ===
+
+/// Compile-time processor for `*no-gc` that marks the target `NoGcCompileTarget` as GC-free.
+public mark-processor NoGcProcessor {
+    compileExecute {
+        -arg m: NoGc;
+        -arg target: CompileTarget;
+
+        if target as NoGcCompileTarget ng => ng.setNoGc <- true;
+    }
+}
+
+/// Compile-time processor for `*async-thread` that enables async-thread execution on methods or parameters.
+public mark-processor AsyncThreadProcessor {
+    compileExecute {
+        -arg m: AsyncThread;
+        -arg target: CompileTarget;
+
+        if target as AsyncThreadCompileTarget at => at.setAsyncThreadApplicate <- true;
+    }
+}
+
+/// Compile-time processor for `*check-require` that enforces checked-exception handling on the target.
+public mark-processor CheckRequireProcessor {
+    compileExecute {
+        -arg m: CheckRequire;
+        -arg target: CompileTarget;
+
+        if target as CheckRequireCompileTarget cr => cr.setCheckRequired <- true;
+    }
+}
+
+/// Compile-time processor for `*packed` that enables bit-packed layout on the target `CompileClass`.
+public mark-processor PackedProcessor {
+    compileExecute {
+        -arg m: Packed;
+        -arg target: CompileTarget;
+
+        if target as CompileClass cls => cls.setPacked <- true;
+    }
+}
+
+/// Compile-time processor for `*auto-providing` that enables automatic `provided` parameter forwarding on a method.
+public mark-processor AutoProvidingProcessor {
+    compileExecute {
+        -arg m: AutoProviding;
+        -arg target: CompileTarget;
+
+        if target as CompileMethod method => method.setAutoProviding <- true;
+    }
+}
+
+/// Compile-time processor for `*full-split` that enforces strict tuple-unpacking arity on a statement.
+public mark-processor FullSplitProcessor {
+    compileExecute {
+        -arg m: FullSplit;
+        -arg target: CompileTarget;
+
+        if target as CompileStmt stmt => stmt.setFullSplit <- true;
+    }
+}
+
+/// Compile-time processor for `*allow-infinite` that disables static infinite-loop rejection on a method or loop.
+public mark-processor AllowInfiniteProcessor {
+    compileExecute {
+        -arg m: AllowInfinite;
+        -arg target: CompileTarget;
+
+        if target as CompileMethod method => method.setAllowInfinite <- true;
+        else-if target as CompileStmt stmt => stmt.setAllowInfinite <- true;
+    }
+}
+
+// === Code Generation Processors ===
+
+/// Compile-time processor for `*setter` that generates `set<Field>` methods via `CompileMethodBuilder` and AST lambda templates.
+public mark-processor SetterProcessor {
+    compileExecute {
+        -arg m: Setter;
+        -arg target: CompileTarget;
+
+        if target as CompileClass cls {
+            for f in cls.fields {
+                if !f.isLock {
+                    arg: CompileArgument = (CompileArgument.of <- f.type).build;
+                    mb: CompileMethodBuilder = cls.methodBuilder;
+
+                    mb.setName <- "set$[f.name.capitalize]";
+                    mb.setClassManage <- f.isClassManage;
+                    mb.appendArguments <- arg;
+                    mb.body <- [method] => {
+                        f.set <- method, (arg.select <- method);
+                    };
+                    mb.build.register;
+                }
+            }
+        } else-if target as CompileField f {
+            if f.isLock => return;
+
+            arg: CompileArgument = (CompileArgument.of <- f.type).build;
+            mb: CompileMethodBuilder = f.methodBuilder;
+
+            mb.setName <- "set$[f.name.capitalize]";
+            mb.setClassManage <- f.isClassManage;
+            mb.appendArguments <- arg;
+            mb.body <- [method] => {
+                f.set <- method, (arg.select <- method);
+            };
+            mb.build.register;
+        }
+    }
+}
+
+/// Compile-time processor for `*getter` that generates `get<Field>` methods via `CompileMethodBuilder` and AST lambda templates.
+public mark-processor GetterProcessor {
+    compileExecute {
+        -arg m: Getter;
+        -arg target: CompileTarget;
+
+        if target as CompileClass cls {
+            for f in cls.fields {
+                mb: CompileMethodBuilder = cls.methodBuilder;
+
+                mb.setName <- "get$[f.name.capitalize]";
+                mb.setReturnType <- f.type;
+                mb.setClassManage <- f.isClassManage;
+                mb.setNoGc <- cls.isNoGc;
+                mb.body <- [method] => f.select <- method;
+                mb.build.register;
+            }
+        } else-if target as CompileField f {
+            mb: CompileMethodBuilder = f.methodBuilder;
+
+            mb.setName <- "get$[f.name.capitalize]";
+            mb.setReturnType <- f.type;
+            mb.setClassManage <- f.isClassManage;
+            mb.body <- [method] => f.select <- method;
+            mb.build.register;
+        }
+    }
+}
+
+/// Compile-time processor for `*data` that synthesizes accessor and mutator methods for fields of a class.
+public mark-processor DataProcessor {
+    compileExecute {
+        -arg m: Data;
+        -arg target: CompileTarget;
+
+        if target as CompileClass cls {
+            for f in cls.fields {
+                f.addMark <- classOf(Getter);
+                f.addMark <- classOf(Setter);
+            }
+        }
+    }
+}
+
+/// Compile-time processor for `*utility` that marks a class, method, or field as `lock` and `class-manage`.
+public mark-processor UtilityProcessor {
+    compileExecute {
+        -arg m: Utility;
+        -arg target: CompileTarget;
+
+        if target as CompileClass {
+            target.setLock <- true;
+
+            for method in target.methods {
+                method.setClassManage <- true;
+                method.setLock <- true;
+            }
+
+            for fil in target.fields {
+                fil.setClassManage <- true;
+                fil.setLock <- true;
+            }
+
+            for constr in target.constructors {
+                constr.setClassManage <- true;
+                constr.setLock <- true;
+            }
+        } else-if target as CompileMethod {
+            target.setLock <- true;
+            target.setClassManage <- true;
+        } else-if target as CompileField {
+            target.setLock <- true;
+            target.setClassManage <- true;
+        }
+    }
+}
+
+/// Compile-time processor for `*all-args-constructor` that generates a public constructor accepting all instance fields.
+public mark-processor AllArgsConstructorProcessor {
+    compileExecute {
+        -arg m: AllArgsConstructor;
+        -arg target: CompileTarget;
+
+        if target as CompileClass cls {
+            flds: CompileField[] = cls.fields;
+            args: CompileArgument[] = new CompileArgument[flds.len];
+            cb: CompileConstructorBuilder = cls.constructorBuilder;
+            cb.setAccess <- Access.PUBLIC;
+
+            count: int = 0;
+            i: int = 0;
+
+            while i < flds.len do {
+                f: CompileField = flds[i];
+                if !f.isClassManage && !(cls.isEnum && (f.name == "ordinal" || f.name == "name")) {
+                    arg: CompileArgument = (CompileArgument.of <- f.type, f.name).build;
+                    cb.addArgument <- arg;
+                    args[i] = arg;
+                    count++;
+                }
+                i++;
+            }
+
+            if count == 0 => return;
+
+            ctorMethod: CompileMethod = cb.build;
+            ctorMethod.register;
+
+            j: int = 0;
+            while j < flds.len do {
+                f: CompileField = flds[j];
+                if !f.isClassManage && !(cls.isEnum && (f.name == "ordinal" || f.name == "name")) {
+                    a: CompileArgument = args[j];
+                    ctorMethod.appendBody <- [ctor] => {
+                        f.set <- ctor, (a.select <- ctor);
+                    };
+                }
+                j++;
+            }
+        }
+    }
+}
+
+// === Runtime Diagnostic Processors ===
+
+/// Runtime processor for `*debug` that prints reflection metadata for annotated classes and methods.
+public mark-processor DebugProcessor {
+    runtimeExecute {
+        -arg m: Debug;
+        -arg cls: Class;
+
+        Console.log <- "[DEBUG] type $[cls.fqn] (fields=$[cls.fields.len], methods=$[cls.methods.len])";
+    }
+
+    runtimeExecute {
+        -arg m: Debug;
+        -arg meth: RuntimeMethod;
+
+        Console.log <- "[DEBUG] method $[meth.ownerClass.name]::$[meth.name] -> $[meth.returnTypeName]";
+    }
+}

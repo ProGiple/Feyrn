@@ -1,6 +1,6 @@
-# Спецификация языка программирования Kinet
+# Спецификация языка программирования Feyrn
 
-> **Kinet** — статически типизированный, многопарадигмальный язык программирования общего назначения со своей регистровой виртуальной машиной (`kinet-vm`). Он сочетает строгую модульность и ООП-архитектуру Java, детерминированный контроль памяти и производительность C++, выразительный синтаксис C# и практичность Go (структурная типизация, каналы, неперемещающий инкрементальный GC без длинных пауз).
+> **Feyrn** — статически типизированный, многопарадигмальный язык программирования общего назначения со своей регистровой виртуальной машиной (`feyrn-vm`). Он сочетает строгую модульность и ООП-архитектуру Java, детерминированный контроль памяти и производительность C++, выразительный синтаксис C# и практичность Go (структурная типизация, каналы, неперемещающий инкрементальный GC без длинных пауз).
 
 ## Содержание
 
@@ -10,7 +10,7 @@
    * [1.3. Числа, строгая типизация, оператор `as` и запрет shadowing](#глава-13-числа-строгая-типизация-оператор-as-и-запрет-shadowing)
    * [1.4. Каскадный оператор (`..`), завершитель потокового вызова, diamond `<>` и target-typed `new`](#глава-14-каскадный-оператор--завершитель-потокового-вызова-diamond--и-target-typed-new)
 2. [Точка входа](#глава-2-точка-входа)
-3. [Пропсы (`props.kn`) и режим `*no-gc`](#глава-3-пропсы-propskn-и-режим-no-gc)
+3. [Пропсы (`props.fy`) и режим `*no-gc`](#глава-3-пропсы-propskn-и-режим-no-gc)
 4. [Абстракция: `contract`, `embody`, `sealed` и вариантность](#глава-4-абстракция-contract-embody-sealed-и-вариантность)
 5. [Базовые структуры: `enum`, `frame`, циклы, условия, `async`, `lazy`, расширения](#глава-5-базовые-структуры-enum-frame-циклы-условия-async-lazy-расширения)
 6. [Перегрузка операторов](#глава-6-перегрузка-операторов)
@@ -37,13 +37,13 @@
 27. [Проброс зависимостей: `provide`, `provided` и `*auto-providing`](#глава-27-проброс-зависимостей-provide-provided-и-auto-providing)
 28. [Арены памяти (`arena`) и escape-анализ](#глава-28-арены-памяти-arena-и-escape-анализ)
 29. [Упакованные фреймы (`*packed`, `bit[N]`, `sbit[N]`)](#глава-29-упакованные-фреймы-packed-bitn-sbitn)
-30. [Оптимизационный компилятор и `.kbc`](#глава-30-оптимизационный-компилятор-и-kbc)
+30. [Оптимизационный компилятор и `.fbc`](#глава-30-оптимизационный-компилятор-и-fbc)
 31. [Скрытые `class-manage` и `lazy class-manage` переменные методов](#глава-31-скрытые-class-manage-и-lazy-class-manage-переменные-методов)
 32. [Фазы состояний (`phase` и `shared phase`)](#глава-32-фазы-состояний-phase-и-shared-phase)
-33. [Сетевой стек и HTTP (`kinet.net.http`)](#глава-33-сетевой-стек-и-http-kinetnethttp)
-34. [CLI-инструмент `kn`, режимы исполнения (`VM` / `JIT` / `AOT`) и профили сборки](#глава-34-cli-инструмент-kn-режимы-исполнения-vm--jit--aot-и-профили-сборки)
-35. [Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей](#глава-35-архивы-kar-kinet-stdkar-и-менеджер-зависимостей)
-36. [Событийная система (`kinet.util.Events`)](#глава-36-событийная-система-kinetutilevents)
+33. [Сетевой стек и HTTP (`feyrn.net.http`)](#глава-33-сетевой-стек-и-http-feyrnnethttp)
+34. [CLI-инструмент `fy`, режимы исполнения (`VM` / `JIT` / `AOT`) и профили сборки](#глава-34-cli-инструмент-fy-режимы-исполнения-vm--jit--aot-и-профили-сборки)
+35. [Архивы `.far`, `feyrn-std.far` и менеджер зависимостей](#глава-35-архивы-far-feyrn-stdfar-и-менеджер-зависимостей)
+36. [Событийная система (`feyrn.util.Events`)](#глава-36-событийная-система-feyrnutilevents)
 37. [Кроссплатформенная разработка (`Platform`, `*target`, Linux/macOS/Windows/Android/iOS)](#глава-37-кроссплатформенная-разработка-platform-target-linuxmacoswindowsandroidios)
 38. [Обзор модулей стандартной библиотеки (`stdlib`)](#глава-38-обзор-модулей-стандартной-библиотеки-stdlib)
 39. [История изменений (Changelog)](#глава-39-история-изменений-changelog)
@@ -53,9 +53,9 @@
 ## Глава 1. Ознакомление, структура проекта и базовый синтаксис
 
 ### Описание
-Kinet строится по строгому структурному принципу: **никакой скриптизации вне типов**. Весь исполняемый код обязан находиться внутри одной из структур верхнего уровня: `class`, `frame`, `contract`, `lambda-contract`, `template`, `enum`, `mark`, `mark-processor` или `props`.
+Feyrn строится по строгому структурному принципу: **никакой скриптизации вне типов**. Весь исполняемый код обязан находиться внутри одной из структур верхнего уровня: `class`, `frame`, `contract`, `lambda-contract`, `template`, `enum`, `mark`, `mark-processor` или `props`.
 
-В одном `.kn`-файле может располагаться от `1` до `N` структур (по умолчанию `N = -1` — без ограничений; лимит задаётся в `props.kn`). Пакет `kinet.core` (стандартная библиотека `Prelude`) подключается автоматически во все файлы.
+В одном `.fy`-файле может располагаться от `1` до `N` структур (по умолчанию `N = -1` — без ограничений; лимит задаётся в `props.fy`). Пакет `feyrn.core` (стандартная библиотека `Prelude`) подключается автоматически во все файлы.
 
 **Импорты поддерживают 5 форм:**
 * `import a.b.c.File;` — импорт всех публичных структур файла `File` (или класса `File`).
@@ -65,10 +65,10 @@ Kinet строится по строгому структурному принц
 * `import *;` — глобальный импорт.
 
 **Ключевая особенность синтаксиса — потоковые вызовы `<-` и запрет `()` на вызовах:**
-В Kinet круглые скобки `()` на вызовах методов **строго запрещены** (ошибка парсинга). Аргументы передаются потоково через `<-`, а методы без аргументов вызываются просто по имени (`user.save;`, `str.len`). Круглые скобки используются только для группировки выражений, кортежей, списка возвращаемых типов метода, лямбд и встроенных compile-time операторов (`classOf(...)`, `wordOf(...)`, `nameOf(...)`, `sizeOf(...)`).
+В Feyrn круглые скобки `()` на вызовах методов **строго запрещены** (ошибка парсинга). Аргументы передаются потоково через `<-`, а методы без аргументов вызываются просто по имени (`user.save;`, `str.len`). Круглые скобки используются только для группировки выражений, кортежей, списка возвращаемых типов метода, лямбд и встроенных compile-time операторов (`classOf(...)`, `wordOf(...)`, `nameOf(...)`, `sizeOf(...)`).
 
 ### Пример кода
-```kinet
+```feyrn
 namespace com.example.service;
 
 import com.example.models.User;
@@ -138,7 +138,7 @@ public lock class OrderProcessor<T, U> {
 Метод может возвращать несколько значений одновременно через кортеж `(T1, T2, ...)`. Доступ к элементам осуществляется по константному целочисленному индексу `tup[0]`, а также поддерживается распаковка в переменные — полная, частичная (хвост собирается в подкортеж) и с явным указанием типов.
 
 #### Пример кода
-```kinet
+```feyrn
 *no-gc
 class TupleDemo {
     stats (int, int, string) {
@@ -160,10 +160,10 @@ class TupleDemo {
 ```
 
 #### Как это работает внутри
-* Кортеж в `kinet-vm` — это **zero-allocation value-тип**, занимающий $\sum \text{slotWidth}(T_i)$ смежных 64-битных слотов на стеке регистров (например, `(int, string)` занимает $1 + 3 = 4$ слота).
+* Кортеж в `feyrn-vm` — это **zero-allocation value-тип**, занимающий $\sum \text{slotWidth}(T_i)$ смежных 64-битных слотов на стеке регистров (например, `(int, string)` занимает $1 + 3 = 4$ слота).
 * Распаковка `a, b, c = stats;` выделяет переменные смежно и записывает результат вызова напрямую в их базовый регистр без лишнего копирования.
 * Ссылочные элементы кортежа автоматически регистрируются в GC Stack Map (`FunctionChunk::refRegSlots`), а строки внутри кортежа освобождаются при выходе из скоупа (`StrFree`).
-* Метка `*full-split` реализована без хардкода через нативный `FullSplitProcessor` в `stdlib/kinet/core/Processors.kn`.
+* Метка `*full-split` реализована без хардкода через нативный `FullSplitProcessor` в `stdlib/feyrn/core/Processors.fy`.
 
 #### Ограничения и нюансы
 * Индекс кортежа обязан быть константным целочисленным литералом (`tup[0]`); динамический индекс `tup[i]` запрещён, так как элементы могут иметь разные типы и ширину в слотах.
@@ -177,7 +177,7 @@ class TupleDemo {
 Методы и конструкторы поддерживают позиционные аргументы, именованные аргументы (в произвольном порядке после позиционных), вычисляемые значения по умолчанию (с пропуском через `any`) и варарги через обычные массивы `T[]`.
 
 #### Пример кода
-```kinet
+```feyrn
 class NetClient {
     connect {
         -arg host: string;
@@ -221,7 +221,7 @@ class NetClient {
 * **Запрет shadowing:** нельзя переобъявлять локальную переменную с тем же именем во вложенном блоке одного метода.
 
 #### Пример кода
-```kinet
+```feyrn
 contract ISizeable {
     embody size (int);
 }
@@ -262,7 +262,7 @@ class CastDemo {
 #### Описание
 * **Каскадный оператор (`..`):** позволяет выполнять цепочку вызовов методов и присваиваний полей на одном объекте без создания временной переменной; результатом каскада всегда является сам исходный объект.
 * **Оператор цепи (`...`):** имеет тот же низкий приоритет, что и `..`, но возвращает **результат** каждого вызова (а не исходный объект). Это позволяет выстраивать цепочки вызовов на результатах предыдущих функций без скобок — для любых типов, включая `Incoming<T>`:
-  ```kinet
+  ```feyrn
   scoped res = startAsync
       ...then <- [i] => i * 2
       ...then <- [i] => i + 1;
@@ -273,7 +273,7 @@ class CastDemo {
 * **Target-typed `new`:** если конкретный создаваемый тип полностью известен компилятору из контекста, имя типа после `new` можно опустить, сразу передав аргументы конструктора через `<-` или блок инициализации `{ ... }`.
 
 #### Пример кода
-```kinet
+```feyrn
 *no-gc
 class Config {
     field host: string = "localhost";
@@ -325,35 +325,35 @@ class ErgonomicsDemo {
 ## Глава 2. Точка входа
 
 ### Описание
-Точка входа программы — метод `startProgram` (или `main`) внутри класса. К ней можно прикрепить метку `*props <- "props.kn"`, указывающую конфигурацию проекта.
+Точка входа программы — метод `startProgram` (или `main`) внутри класса. К ней можно прикрепить метку `*props <- "props.fy"`, указывающую конфигурацию проекта.
 
 ### Пример кода
-```kinet
+```feyrn
 namespace ;
 
 import *;
 
 class Main {
-    *props <- "props.kn"
+    *props <- "props.fy"
     startProgram (ProgramRequest) {
         argument args: string[];
-        Console.log <- "Kinet app started";
+        Console.log <- "Feyrn app started";
         return ProgramRequest.Default;
     }
 }
 ```
 
 ### Как это работает внутри
-CLI (`kn run app.kn`) автоматически ищет метод `::main` или `::startProgram` (либо запускает указанный через `--entry Class::method`). Перед вызовом точки входа ВМ автоматически исполняет синтетическую функцию `$module_init`, если в проекте есть `enum`-варианты или статические инициализаторы.
+CLI (`fy run app.fy`) автоматически ищет метод `::main` или `::startProgram` (либо запускает указанный через `--entry Class::method`). Перед вызовом точки входа ВМ автоматически исполняет синтетическую функцию `$module_init`, если в проекте есть `enum`-варианты или статические инициализаторы.
 
 ---
 
-## Глава 3. Пропсы (`props.kn`) и режим `*no-gc`
+## Глава 3. Пропсы (`props.fy`) и режим `*no-gc`
 
 ### Описание
-Файл `props.kn` задаёт конфигурацию проекта на самом Kinet: метаданные пакета (`name`, `version`, `kinetVersion`, `kind`), зависимости по областям видимости (`depends`, `shade`, `compileOnly`, `runtimeOnly`, `testDepends`, `plugins`, `repositories`), ресурсы и нативные библиотеки (`resources`, `nativeLibs`), параметры кросс-компиляции (`target`, `targets`, `sysroot`), а также параметры компиляции и рантайма (`targetMode`, `entry`, `output`, `optLevel`, `gcThreshold`, `maxStructuresPerFile`, `checkInfiniteLoops`, `noGcLint`, `strictWarnings` / `warningsAsErrors`, `strictUnknownMarks`).
+Файл `props.fy` задаёт конфигурацию проекта на самом Feyrn: метаданные пакета (`name`, `version`, `feyrnVersion`, `kind`), зависимости по областям видимости (`depends`, `shade`, `compileOnly`, `runtimeOnly`, `testDepends`, `plugins`, `repositories`), ресурсы и нативные библиотеки (`resources`, `nativeLibs`), параметры кросс-компиляции (`target`, `targets`, `sysroot`), а также параметры компиляции и рантайма (`targetMode`, `entry`, `output`, `optLevel`, `gcThreshold`, `maxStructuresPerFile`, `checkInfiniteLoops`, `noGcLint`, `strictWarnings` / `warningsAsErrors`, `strictUnknownMarks`).
 
-Для структурированного описания зависимостей в `stdlib/kinet/core/Props.kn` доступны типизированные фреймы и enum:
+Для структурированного описания зависимостей в `stdlib/feyrn/core/Props.fy` доступны типизированные фреймы и enum:
 * `ProjectKind`: `App`, `Library`, `Plugin`.
 * `DependencyScope`: `COMPILE`, `SHADE`, `COMPILE_ONLY`, `RUNTIME_ONLY`, `TEST`, `PLUGIN`.
 * `Dependency`: `path`, `url`, `ref`, `subpath`, `scope`, `transitive`, `optional`, `version`.
@@ -361,23 +361,23 @@ CLI (`kn run app.kn`) автоматически ищет метод `::main` и
 * `Repository`: `url`, `name`, `trusted`.
 * `NativeLib`: `path`, `os`, `arch`.
 
-### Выполнение Kinet-кода внутри `props.kn` (`PropsExecutor`)
-* Статические `props.kn` (только литералы, массивы, `TargetMode.*`, `new Dependency { ... }`) разбираются мгновенно из AST без запуска ВМ.
-* Если внутри `props { ... }` используется динамический код Kinet (`if`/`else`, циклы, `when`, вспомогательные поля/методы, интерполяция `"$[...]"` или `Platform.os`/`Platform.env`), `kinet::vm::executeProps` компилирует и исполняет блок `props` в реальной ВМ (поддерживаются оба стиля: `prop x { return ...; }` / `prop x => expr;` и `link -arg`), а вычисленные значения применяются к `ProjectProps` (включая `entry`, `optLevel`, `targetMode`, `depends` и др.).
+### Выполнение Feyrn-кода внутри `props.fy` (`PropsExecutor`)
+* Статические `props.fy` (только литералы, массивы, `TargetMode.*`, `new Dependency { ... }`) разбираются мгновенно из AST без запуска ВМ.
+* Если внутри `props { ... }` используется динамический код Feyrn (`if`/`else`, циклы, `when`, вспомогательные поля/методы, интерполяция `"$[...]"` или `Platform.os`/`Platform.env`), `feyrn::vm::executeProps` компилирует и исполняет блок `props` в реальной ВМ (поддерживаются оба стиля: `prop x { return ...; }` / `prop x => expr;` и `link -arg`), а вычисленные значения применяются к `ProjectProps` (включая `entry`, `optLevel`, `targetMode`, `depends` и др.).
 * В файле, содержащем объявление `props`, **запрещено** объявлять другие классы, фреймы, контракты и типы (ошибка компиляции). Вспомогательную логику пишите как поля и методы прямо внутри `props { ... }`.
 
 ### Пример кода
-```kinet
+```feyrn
 props ProjectProps {
-    prop name { return "kinet-ui"; }
+    prop name { return "feyrn-ui"; }
     prop version { return "1.0.0"; }
     prop kind { return ProjectKind.Library; } // App | Library | Plugin
     prop targetMode { link -arg m: any; m = TargetMode.VM; }
     prop gcThreshold { return 128; }
     prop noGcLint { return true; }
     prop resources { return ["styles"]; }
-    prop nativeLibs { return ["build/libkinet_qt.so"]; }
-    prop depends { return ["ProGiple/KinetLogger@1.0.0"]; }
+    prop nativeLibs { return ["build/libfeyrn_qt.so"]; }
+    prop depends { return ["ProGiple/FeyrnLogger@1.0.0"]; }
 }
 ```
 
@@ -398,7 +398,7 @@ props ProjectProps {
 * Вариантность дженериков задаётся метками `*out T` (ковариантность) и `*in T` (контравариантность).
 
 ### Пример кода
-```kinet
+```feyrn
 project-protected contract Repository<*out T> {
     embody field name: string;
     embody findById (T?) {
@@ -448,7 +448,7 @@ class Rect {
 * **Методы расширения:** `string:toInt (int) { -arg head: string; ... }` и статические `class-manage string:fromInt (string) { ... }`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 enum Color {
     RED <- 1;
@@ -496,7 +496,7 @@ class FlowDemo {
 Позволяет переопределять стандартные операторы (`+`, `-`, `*`, `/`, `%`, `[]`, `==`, `!=`, `<`, `>`, `<C> operatorCAST (C)`) для `class` и `frame`.
 
 ### Пример кода
-```kinet
+```feyrn
 frame Vec2 {
     field x: int = 0;
     field y: int = 0;
@@ -527,7 +527,7 @@ frame Vec2 {
 ### Описание
 Система `mark` / `mark-processor` объединяет compile-time метапрограммирование (Spring + Lombok без рефлексии и прокси) и рантайм-интроспекцию в **единой иерархии контрактов**:
 
-1. **Единые read-only контракты рефлексии (`kinet.core`):**
+1. **Единые read-only контракты рефлексии (`feyrn.core`):**
    * `ReflectTarget`: `name (string)`, `markCount (int)`, `hasMark <- classOf(M)`, `getMark <- classOf(M)`, `getMarks <- classOf(M)`
    * `TypeMeta` (наследует `ReflectTarget`): `fqn`, `namespaceName`, `fields`, `methods`, `constructors`, `parents`, `contracts`, `getField <- name`, `getMethod <- name`, `getMethods <- name`, `isFrame`, `isContract`, `isEnum`, `isSealed`, `isPacked`, `isLock`, `isNoGc`, `sizeOf`
    * `FieldMeta` (наследует `ReflectTarget`): `owner`, `type (Class)`, `isLock`, `isClassManage`, `isEmbody`, `hasInitializer`, `memoryColor (MemoryColor)`
@@ -549,7 +549,7 @@ frame Vec2 {
    * На объявление `mark` можно вешать другие метки (мета-метки как `@RestController` в Spring), а `compileFinish { -arg project: CompileProject; }` даёт межклассовый проход (`project.classesWithMark <- classOf(Service)`, `project.subtypesOf <- classOf(Repository)`).
 
 ### Пример кода: генерация метода через `CompileArgument` и `methodBuilder`
-```kinet
+```feyrn
 *applicate <- Application.CLASS
 public mark WithCalculator {}
 
@@ -580,7 +580,7 @@ public mark-processor WithCalculatorProcessor {
 ```
 
 ### Пример кода: генерация класса в `compileFinish` и AOP-редактирование
-```kinet
+```feyrn
 *applicate <- Application.METHOD
 public mark Timed {}
 
@@ -616,17 +616,17 @@ public mark-processor RepoGenerator {
 
 ### Как это работает внутри
 * **Нулевой оверхед `.select`:** во время подстановки AST-шаблона компилятор сворачивает `arg.select <- method` и `field.select <- method` напрямую в `IdentExpr` целевого параметра или поля — в итоговом байткоде нет никаких вызовов рефлексии.
-* **Отсутствие хардкода:** все стандартные метки языка (`*no-gc`, `*packed`, `*setter`, `*full-split`, `*auto-providing`, `*check-require`, `*async-thread`) написаны на самом Kinet в `stdlib/kinet/core/Processors.kn`.
+* **Отсутствие хардкода:** все стандартные метки языка (`*no-gc`, `*packed`, `*setter`, `*full-split`, `*auto-providing`, `*check-require`, `*async-thread`) написаны на самом Feyrn в `stdlib/feyrn/core/Processors.fy`.
 
 ### `*runtime` метки и `runtimeExecute`
-* **Политика хранения (Retention):** только метки, помеченные `*runtime`, сохраняют значения своих полей в `.kbc` и материализуются с ними в `getMark` / `getMarks`. Метки без `*runtime` сохраняют в рантайме лишь имя (значения их полей обнуляются).
+* **Политика хранения (Retention):** только метки, помеченные `*runtime`, сохраняют значения своих полей в `.fbc` и материализуются с ними в `getMark` / `getMarks`. Метки без `*runtime` сохраняют в рантайме лишь имя (значения их полей обнуляются).
 * **`runtimeExecute` в `mark-processor`:** зеркально `compileExecute` принимает ровно 2 параметра: `-arg m: MyMark;` (где `MyMark` обязан быть `*runtime`) и `-arg target: Class | RuntimeField | RuntimeMethod | RuntimeParam | ReflectTarget`. ВМ автоматически вызывает `runtimeExecute` один раз при старте (после `$module_init`, до `main`) для каждой цели с данной меткой, в порядке возрастания `*order`.
 * **Рантайм-поиск и инстанциация (`Class.newInstance`):**
   * `Types.classesWithMark <- classOf(M)` (`Class[]`) — все классы, отмеченные меткой `M`.
   * `cls.fieldsWithMark <- classOf(M)` (`RuntimeField[]`) и `cls.methodsWithMark <- classOf(M)` (`RuntimeMethod[]`).
   * `cls.newInstance` — создаёт экземпляр через конструктор без параметров и проверяет совместимость с ожидаемым nullable-типом `T?` (`h: CommandHandler? = c.newInstance;`). Вызов без явного целевого nullable-типа запрещён.
 
-```kinet
+```feyrn
 *runtime
 *applicate <- Application.CLASS
 public mark Command { field name: string = ""; }
@@ -656,10 +656,10 @@ class Registry {
 ## Глава 8. Умная перегрузка методов и унификаторы (`^`)
 
 ### Описание
-Сигнатура метода в Kinet определяется четырьмя компонентами: именем, списком параметров, **унификатором** (`^0` по умолчанию, `^1`, `^"name"`) и **возвращаемым типом**.
+Сигнатура метода в Feyrn определяется четырьмя компонентами: именем, списком параметров, **унификатором** (`^0` по умолчанию, `^1`, `^"name"`) и **возвращаемым типом**.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class Overloads {
     value (int)    { return 10; }
@@ -686,7 +686,7 @@ class Overloads {
 ## Глава 9. Исключения, `try` и `Exceptional<T>` (`T~`)
 
 ### Описание
-Kinet сочетает классический `try` с раскруткой стека и типобезопасный контейнер `Exceptional<T>` (синтаксический сахар `T~`), который позволяет обрабатывать ошибки как значения без накладных расходов на исключения.
+Feyrn сочетает классический `try` с раскруткой стека и типобезопасный контейнер `Exceptional<T>` (синтаксический сахар `T~`), который позволяет обрабатывать ошибки как значения без накладных расходов на исключения.
 
 * `try err { ... } else-if err as ChildEx e { ... } else { ... } after { ... }` — перехват в заранее объявленную переменную `err: Exception? = null;`.
 * `try { ... } else { ... } after { ... }` — форма без переменной.
@@ -694,7 +694,7 @@ Kinet сочетает классический `try` с раскруткой с
 * `CheckedException` и классы/переменные с меткой `*check-require` обязаны быть проверены или обработаны до выхода из скоупа.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class ParseError {
     parent this public CheckedException;
@@ -745,7 +745,7 @@ class ErrDemo {
 Нетипизированные числовые адреса удалены из языка. Для прикладного кода используется безопасный `link`, а для низкоуровневого C/C++ FFI — строго типизированный `RawPointer<T>`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class FfiBuffer {
     writeBytes {
@@ -759,7 +759,7 @@ class FfiBuffer {
 ```
 
 ### Ограничения и нюансы
-* Поскольку GC в Kinet **неперемещающий**, адреса объектов стабильны, однако передача GC-объектов в C-код требует удержания корня на время вызова.
+* Поскольку GC в Feyrn **неперемещающий**, адреса объектов стабильны, однако передача GC-объектов в C-код требует удержания корня на время вызова.
 
 ---
 
@@ -769,7 +769,7 @@ class FfiBuffer {
 `Prototype<T>` — расширяемые прокси-объекты с перехватом вызовов методов (`onCallMethod`), создаваемые через `Prototype.of <- target, classOf(Handler)`.
 
 ### Пример кода
-```kinet
+```feyrn
 class LoggingPrototype {
     extend this public Prototype<int>;
 
@@ -793,7 +793,7 @@ class LoggingPrototype {
 Обобщённые классы и методы поддерживают ограничения через `parent`, `contract` и `extend` как в теле класса, так и внутри метода.
 
 ### Пример кода
-```kinet
+```feyrn
 class Sorter<T> {
     contract T public Comparable<T>;
 
@@ -813,7 +813,7 @@ class Sorter<T> {
 ## Глава 13. Множественное наследование (Family Tree) и `chain field`
 
 ### Описание
-Kinet использует модель **Family Tree extending**: класс может наследовать несколько независимых классов (`parent` / `extend`) и любое число `contract`.
+Feyrn использует модель **Family Tree extending**: класс может наследовать несколько независимых классов (`parent` / `extend`) и любое число `contract`.
 
 * **Запрет классовых ромбов:** два родительских класса не могут иметь общего классового предка (общие `contract` и `template` разрешены).
 * **Конфликты методов:** требуется явный общий `override m`; при необходимости можно переопределить `override Base.m` и вызывать точечно `obj.Base.m`.
@@ -821,7 +821,7 @@ Kinet использует модель **Family Tree extending**: класс м
 * **Конструкторы:** в `constructor` разрешено писать код *до* вызова `construct Base <- args;`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class First  { field code: int = 11; onUse (string) { return "F"; } }
 *no-gc
@@ -857,7 +857,7 @@ class Combined {
 `lambda-contract` — контракт, который можно реализовать лямбда-выражением (с одним или несколькими методами). В `[x] => ...` квадратные скобки содержат **параметры лямбды**. Модификатор `lock lambda-contract` запрещает реализацию контракта обычными классами — только лямбдами.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 lambda-contract IntMapper {
     embody apply (int) { -arg x: int; }
@@ -893,7 +893,7 @@ class LambdaDemo {
 Структурная (утиная) типизация в стиле Go: любой класс, обладающий нужными полями и методами с совместимыми сигнатурами, автоматически удовлетворяет `template` без явного `contract`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 template Printable {
     embody label (string);
@@ -919,7 +919,7 @@ class Demo {
 `lock` перед типом переменной или параметра запрещает полиморфизм: принимается строго указанный класс, но не его наследники.
 
 ### Пример кода
-```kinet
+```feyrn
 class Base {}
 class Child { parent this public Base; }
 
@@ -944,7 +944,7 @@ class ExactDemo {
 * `ensure cond;` — проверка инварианта в любой точке метода (`EnsureMaskThrownException`).
 
 ### Пример кода
-```kinet
+```feyrn
 class Account {
     withdraw (int) {
         -arg balance: int;
@@ -969,7 +969,7 @@ class Account {
 * `defer exception` — только при раскрутке стека из-за исключения.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class DeferDemo {
     work (int) {
@@ -999,7 +999,7 @@ class DeferDemo {
 Compile-time композиция value-типов `frame` через вычитание полей/фреймов (`-`) и сложение фреймов (`+`).
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 frame UserEntity {
     field id: int = 7;
@@ -1023,7 +1023,7 @@ frame PublicUser = UserEntity - password - email;
 
 ### Инициализация полей при создании и копировании (`new { ... }` и `copy { ... }`)
 Для `frame` и `class` поддерживается блок инициализации полей прямо при создании (`new`) или копировании (`copy`):
-```kinet
+```feyrn
 u1: UserDTO = new UserDTO { username = "Alex", role = "owner", active = true };
 u2: UserDTO = copy u1 { role = "viewer", active = false };
 ```
@@ -1043,7 +1043,7 @@ u2: UserDTO = copy u1 { role = "viewer", active = false };
 ## Глава 20. Трёхцветная модель памяти (`safe`, `scoped`, `manual`) и GC
 
 ### Описание
-Каждый ссылочный объект в Kinet принадлежит ровно одному аллокатору:
+Каждый ссылочный объект в Feyrn принадлежит ровно одному аллокатору:
 * **`safe`** — управляется GC. Ручной `delete` запрещён (ошибка компиляции). Цвет по умолчанию вне `*no-gc`.
 * **`scoped`** — детерминированное RAII-владение: при выходе из скоупа вызывается `destructor`, освобождаются все `scoped field` (в обратном порядке объявления) и память возвращается аллокатору. Поддерживает move-семантику и досрочный `delete`.
 * **`manual`** — ручное управление через `delete`, не отслеживается GC.
@@ -1051,7 +1051,7 @@ u2: UserDTO = copy u1 { role = "viewer", active = false };
 * **Переход между цветами** всегда требует явного `copy`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 scoped class Handle {
     field tag: string = "";
@@ -1066,7 +1066,7 @@ scoped class Pipeline {
 }
 ```
 
-### Как работает GC и аллокатор внутри (`kinet-vm`)
+### Как работает GC и аллокатор внутри (`feyrn-vm`)
 * **Go-style `SlabAllocator`:** объекты до 256 байт выделяются и освобождаются за $O(1)$ через интрузивный `freelist` из ленивых 16 КБ страниц.
 * **Трёхцветный инкрементальный Mark-and-Sweep GC:** работает порциями по `kMarkBudget = 64` / `kSweepBudget = 64` объектов, с адаптивным порогом `2x`, точными Stack Maps (`refRegSlots`, `unionRegSlots`, `refFieldMask`), режимом allocate-black и гибридным write barrier (Dijkstra + Yuasa).
 
@@ -1078,7 +1078,7 @@ scoped class Pipeline {
 Объединение нескольких типов `T1 || T2 || ...`. Общие по сигнатуре методы всех вариантов можно вызывать напрямую без проверки; специфичные — после сужения через `as` или `when`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class Dog { speak (string) { return "Woof"; } fetch (string) { return "ball"; } }
 *no-gc
@@ -1110,11 +1110,11 @@ class UnionDemo {
 * Встроенные compile-time операторы:
   * `nameOf(ident)` — строковое имя символа с проверкой существования на этапе компиляции;
   * `classOf(Type)` — объект `Class` (работает для классов, контрактов, фреймов, enum и примитивов);
-  * `wordOf(keyword)` — токен ключевого слова для `props.kn`;
+  * `wordOf(keyword)` — токен ключевого слова для `props.fy`;
   * `sizeOf(Type)` — точный размер типа в байтах (compile-time `int`, учитывает битовую упаковку `*packed`).
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class BuiltinsDemo {
     main {
@@ -1133,7 +1133,7 @@ class BuiltinsDemo {
 `when` работает и как инструкция, и как выражение (возврат значения через `=> expr;` или `that expr;` внутри блока `{ ... }`). Поддерживает литералы, перечисления через запятую (`1, 2, 3`), диапазоны (`4..10`, `0..<10`), гарды `if cond`, проверки типов `as Type alias`, фазы `as @Phase`, `sealed`-иерархии, `enum` и union-типы.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class WhenDemo {
     classify (string) {
@@ -1157,10 +1157,10 @@ class WhenDemo {
 ## Глава 24. C/C++ FFI
 
 ### Описание
-Прямой импорт C-заголовков (`import "math_ext.h" from cpp "libmath_ext.so";`), явные `extern "C"` объявления методов (`class-manage extern "C" ["lib.so"] name (Ret) { -arg ...; }` или через `lock`-константу пути `extern "C" [LIB_PATH]`) через `dlopen`/`dlsym`, а также автоматическая генерация C++-мостов командой `kn bind <header.hpp> [--lib lib.so] [--out-dir dir]` (создаёт `<name>_bridge.cpp` с `extern "C"` обёртками и `<name>_bridge.kn` со `scoped class` и `RawPointer<ubyte>`).
+Прямой импорт C-заголовков (`import "math_ext.h" from cpp "libmath_ext.so";`), явные `extern "C"` объявления методов (`class-manage extern "C" ["lib.so"] name (Ret) { -arg ...; }` или через `lock`-константу пути `extern "C" [LIB_PATH]`) через `dlopen`/`dlsym`, а также автоматическая генерация C++-мостов командой `fy bind <header.hpp> [--lib lib.so] [--out-dir dir]` (создаёт `<name>_bridge.cpp` с `extern "C"` обёртками и `<name>_bridge.fy` со `scoped class` и `RawPointer<ubyte>`).
 
 ### Пример кода
-```kinet
+```feyrn
 import "math_ext.h" from cpp;
 
 class NativeMath {
@@ -1182,7 +1182,7 @@ class NativeMath {
 * `Channel<T>` — типобезопасная передача данных и перемещение `scoped`/`phase`-объектов между потоками с проверкой `use-after-move`.
 
 ### Пример кода
-```kinet
+```feyrn
 class Worker {
     contract this public ChannelThread<string>;
     field ch: Channel<string>;
@@ -1207,11 +1207,11 @@ class Worker {
 Поддерживаются многострочные литералы `"""..."""`, симметричное `+` / `+=` с автоприведением к строке и интерполяция `"User $[name], score=$[x * 2]"`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class StrDemo {
     main {
-        name: string = "Kinet";
+        name: string = "Feyrn";
         ver: int = 6;
         Console.log <- "Lang=$[name], v0.$[ver]";
     }
@@ -1230,7 +1230,7 @@ class StrDemo {
 * `*auto-providing` (нативный `AutoProvidingProcessor`) — автоматически пробрасывает `provided`-требования вызываемых методов наверх.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 frame Config { field port: int = 8080; }
 
@@ -1260,7 +1260,7 @@ class Server {
 `arena <sizeExpr> { ... }` создаёт временную чанковую кучу (bump-pointer аллокатор). Все `new` и массивы внутри блока выделяются за $O(1)$ внутри арены, не нагружают GC и мгновенно сбрасываются при выходе из блока (включая `return`, `break`, `proceed` и `throw`).
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class Node { field v: int = 0; constructor { -arg x: int; v = x; } }
 
@@ -1285,7 +1285,7 @@ class ArenaDemo {
 
 ---
 
-## Глава 29. Битовые типы (`bit[N]`, `sbit[N]`), `*packed` и `kinet.util.Bits`
+## Глава 29. Битовые типы (`bit[N]`, `sbit[N]`), `*packed` и `feyrn.util.Bits`
 
 ### Описание
 Типы `bit[N]` и `sbit[N]` работают как полноценные числа фиксированной ширины **и внутри `*packed frame`, и самостоятельно** (локальные переменные, параметры, поля обычных классов/фреймов):
@@ -1304,8 +1304,8 @@ class ArenaDemo {
   * `x[i]` читает `i`-й бит (`i = 0` — младший) и возвращает `bit[1]` без аллокации массива.
   * `x[i] = v` устанавливает `i`-й бит (строго `0`, `1` или `bool`). Выход индекса за `[0, N - 1]` даёт ошибку компиляции для константных индексов и runtime-исключение для динамических.
 
-### Учебный и утилитный хелпер `kinet.util.Bits`
-Модуль [Bits.kn](stdlib/kinet/util/Bits.kn) предоставляет готовые инструменты для битовых операций и обучения АЛОВТ:
+### Учебный и утилитный хелпер `feyrn.util.Bits`
+Модуль [Bits.fy](stdlib/feyrn/util/Bits.fy) предоставляет готовые инструменты для битовых операций и обучения АЛОВТ:
 * Битовые операции: `mask`, `getBit`, `testBit`, `setBit`, `clearBit`, `toggleBit`, `xor`, `notBits`, `popCount`, `leadingZeros`, `trailingZeros`, `rotl`, `rotr`.
 * Преобразование в массив битов: `minBitWidth`, `toBits` (LSB-first, минимальная длина), `toBitsWidth`, `fromBits`.
 * Системы счисления (2..36): `toBin`, `toBinGrouped`, `toBase`, `fromBase`, `explainToBase`, `explainFromBase`.
@@ -1313,7 +1313,7 @@ class ArenaDemo {
 * Булева алгебра: `truthTable`, `buildSdnf` (СДНФ), `buildSknf` (СКНФ), `karnaughMap` (карты Карно 2–4 переменных).
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 *packed
 frame PacketHeader {
@@ -1338,15 +1338,15 @@ class PackedDemo {
 
 ---
 
-## Глава 30. Оптимизационный компилятор и `.kbc`
+## Глава 30. Оптимизационный компилятор и `.fbc`
 
 ### Описание
 Многопроходный оптимизатор (`Optimizer.hpp`) выполняет AST-свёртку констант (`60 * 1000L -> 60000L`, `2 ** 10 -> 1024`), удаление мёртвых веток (`if true` / `if false`), статический расчёт начального размера чанков `arena`, дедупликацию `ConstantPool` за $O(1)$ и peephole-оптимизацию байткода с пересчётом переходов и таблиц исключений.
 
-Скомпилированный модуль сохраняется в бинарный формат `.kbc` (`kn build app.kn`) и запускается напрямую в ВМ без повторного разбора исходников (`kn run app.kbc`).
+Скомпилированный модуль сохраняется в бинарный формат `.fbc` (`fy build app.fy`) и запускается напрямую в ВМ без повторного разбора исходников (`fy run app.fbc`).
 
 ### Пример кода
-```kinet
+```feyrn
 class OptDemo {
     constTimeout (long) {
         return 60L * 1000L; // сворачивается в константу на этапе компиляции
@@ -1364,7 +1364,7 @@ class OptDemo {
 * `lazy class-manage x: T = ...;` — инициализируется один раз при первом вызове метода после прохождения `require` (может использовать аргументы метода в инициализаторе).
 
 ### Пример кода
-```kinet
+```feyrn
 class CacheDemo {
     getClient {
         -arg url: string;
@@ -1389,7 +1389,7 @@ class CacheDemo {
 * **`shared phase`:** потокобезопасный режим. Все методы с переходом обязаны возвращать `T~`; ВМ выполняет атомарный 16-битный `std::atomic_ref` CAS (`OpCode::PhaseCas`) над `ObjectHeader::phaseState` и при конфликте возвращает `PhaseConflictException` в `T~`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class SqlTransaction {
     phase Opened, Active, Committed, RolledBack;
@@ -1413,7 +1413,7 @@ class SharedTx {
 
 ---
 
-## Глава 33. Сетевой стек и HTTP (`kinet.net.http`)
+## Глава 33. Сетевой стек и HTTP (`feyrn.net.http`)
 
 ### Описание
 Высокопроизводительный асинхронный HTTP-стек поверх M:N планировщика (`io_uring` / `epoll` / `IOCP` / `kqueue`), TLS через C-ABI и zero-copy парсера поверх 24B `StringFrame`.
@@ -1422,7 +1422,7 @@ class SharedTx {
 * **Per-request `arena`:** каждый запрос обрабатывается в переиспользуемой арене, сбрасываемой сразу после отправки ответа.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 class ApiServer {
     start {
@@ -1437,7 +1437,7 @@ class ApiServer {
 
 ---
 
-## Глава 34. CLI-инструмент `kn`, режимы исполнения (`VM` / `JIT` / `AOT`) и профили сборки
+## Глава 34. CLI-инструмент `fy`, режимы исполнения (`VM` / `JIT` / `AOT`) и профили сборки
 
 ### 1. Профили сборки CMake (`CMakePresets.json`)
 Сборка проекта и тестового набора (`193/193` тестов) выполняется через пресеты:
@@ -1448,28 +1448,28 @@ class ApiServer {
 * **RelWithDebInfo (`build/relwithdebinfo/`):**
   `cmake --preset relwithdebinfo && cmake --build --preset relwithdebinfo -j$(nproc)`
 * **Прогон тестов:**
-  `./build/release/kn_tests` или `ctest --preset release`
+  `./build/release/fy_tests` или `ctest --preset release`
 
-### 2. Команды CLI `kn`
-* `kn run <files...> [flags] [-- args...]` (или сокращённо `kn <file.kn|file.kbc|app.kar>`) — скомпилировать и выполнить программу.
-* `kn build <files...> [flags]` — собрать `.kbc` байткод, `.ll` (LLVM IR) или автономный нативный ELF-бинарник.
-* `kn check <files...> [--no-color]` — выполнить только лексический, синтаксический и семантический анализ.
-* `kn init [dir] [--force|-f]` — создать шаблон нового проекта (`props.kn`, `src/main.kn`, `AGENTS.md`, `.gitignore`).
-* `kn clean [dir] [--all|-a]` — удалить артефакты сборки (`build/`, `.kinet/cache/`, а с `--all` весь `.kinet/`).
-* `kn install [dir|props.kn] [--update|-u] [--quiet|-q]` — загрузить и закэшировать удалённые зависимости из `props.kn` (включая транзитивные).
-* `kn doc [query]` — вывести список модулей стандартной библиотеки или найти документацию по имени/запросу.
-* `kn bind <header.hpp> [--out-dir dir] [--name lib] [--ns ns] [--std c++20] [--no-build]` — сгенерировать C++ FFI-мост и `scoped`-обёртку на Kinet.
-* `kn targets` / `kn target list | add <target> [--sysroot P] [--force|-f] | remove <target>` — просмотр и управление кросс-платформенными рантаймами.
-* `kn version` / `--version` / `-v` — показать версию CLI, доступные бэкенды и путь к `stdlib`.
-* `kn help` / `--help` / `-h` — показать краткую справку по командам и флагам.
-* `kn --explain <E-code>` — показать справку по коду ошибки.
+### 2. Команды CLI `fy`
+* `fy run <files...> [flags] [-- args...]` (или сокращённо `fy <file.fy|file.fbc|app.far>`) — скомпилировать и выполнить программу.
+* `fy build <files...> [flags]` — собрать `.fbc` байткод, `.ll` (LLVM IR) или автономный нативный ELF-бинарник.
+* `fy check <files...> [--no-color]` — выполнить только лексический, синтаксический и семантический анализ.
+* `fy init [dir] [--force|-f]` — создать шаблон нового проекта (`props.fy`, `src/main.fy`, `AGENTS.md`, `.gitignore`).
+* `fy clean [dir] [--all|-a]` — удалить артефакты сборки (`build/`, `.feyrn/cache/`, а с `--all` весь `.feyrn/`).
+* `fy install [dir|props.fy] [--update|-u] [--quiet|-q]` — загрузить и закэшировать удалённые зависимости из `props.fy` (включая транзитивные).
+* `fy doc [query]` — вывести список модулей стандартной библиотеки или найти документацию по имени/запросу.
+* `fy bind <header.hpp> [--out-dir dir] [--name lib] [--ns ns] [--std c++20] [--no-build]` — сгенерировать C++ FFI-мост и `scoped`-обёртку на Feyrn.
+* `fy targets` / `fy target list | add <target> [--sysroot P] [--force|-f] | remove <target>` — просмотр и управление кросс-платформенными рантаймами.
+* `fy version` / `--version` / `-v` — показать версию CLI, доступные бэкенды и путь к `stdlib`.
+* `fy help` / `--help` / `-h` — показать краткую справку по командам и флагам.
+* `fy --explain <E-code>` — показать справку по коду ошибки.
 
 ### 3. Флаги режимов исполнения и отладки
 * `--vm` — принудительный запуск на байткод-ВМ (по умолчанию).
 * `--jit` — нативный x86-64 JIT-движок (`JitEngine`) с автоматическим переключением на ВМ при использовании полного рантайма.
-* `--aot` — компиляция в автономный нативный ELF-бинарник (LLVM IR `.ll` через `clang++` + `libkinet-rt.a` для числовых модулей или встроенный `.kbc` + `libkinet-rt.a` для полных программ).
-* `--emit-llvm` — выгрузить сгенерированный LLVM IR в `.ll` файл (используется с `kn build`).
-* `-o <path>` / `--out <path>` — задать путь выходного файла при `kn build`.
+* `--aot` — компиляция в автономный нативный ELF-бинарник (LLVM IR `.ll` через `clang++` + `libfeyrn-rt.a` для числовых модулей или встроенный `.fbc` + `libfeyrn-rt.a` для полных программ).
+* `--emit-llvm` — выгрузить сгенерированный LLVM IR в `.ll` файл (используется с `fy build`).
+* `-o <path>` / `--out <path>` — задать путь выходного файла при `fy build`.
 * `--target <spec>` / `--sysroot <path>` — задать целевую платформу и sysroot при сборке.
 * `--update` / `-u` — принудительно обновить закэшированные зависимости.
 * `--entry Class::method` — указать точку входа (если отличается от `main`).
@@ -1480,8 +1480,8 @@ class ApiServer {
 * `--no-color` — отключить ANSI-цвета в выводе.
 * `--` — передать все последующие аргументы напрямую в пользовательскую программу (`programArgs`).
 
-### 4. Выбор режима по умолчанию в `props.kn`
-```kinet
+### 4. Выбор режима по умолчанию в `props.fy`
+```feyrn
 props ProjectProps {
     prop targetMode {
         link -arg m: any;
@@ -1492,40 +1492,40 @@ props ProjectProps {
 
 ---
 
-## Глава 35. Архивы `.kar`, `kinet-std.kar` и менеджер зависимостей
+## Глава 35. Архивы `.far`, `feyrn-std.far` и менеджер зависимостей
 
 ### Описание
-Формат **`.kar` (Kinet Archive, магия `KAR1`)** объединяет исходники, скомпилированный байткод, ресурсы и нативные библиотеки в один переносимый файл:
-* `META-INF/manifest.json` — метаданные пакета (`name`, `version`, `kind`, `entry`, `kinetVersion`).
-* `classes.kbc` — скомпилированный `BytecodeModule` для мгновенного запуска через `kn run app.kar`.
-* `sources/...` — модули `.kn` для подключения библиотеки в `depends`/`plugins`.
+Формат **`.far` (Feyrn Archive, магия `FAR1`)** объединяет исходники, скомпилированный байткод, ресурсы и нативные библиотеки в один переносимый файл:
+* `META-INF/manifest.json` — метаданные пакета (`name`, `version`, `kind`, `entry`, `feyrnVersion`).
+* `classes.fbc` — скомпилированный `BytecodeModule` для мгновенного запуска через `fy run app.far`.
+* `sources/...` — модули `.fy` для подключения библиотеки в `depends`/`plugins`.
 * `resources/...` — стили (`.qss`), иконки, конфиги из `prop resources`.
 * `native/<os>-<arch>/...` — нативные `.so`/`.dll`/`.dylib` из `prop nativeLibs`.
 
-### Иммутабельная стандартная библиотека (`kinet-std.kar`)
-* Команда `kn pack --stdlib` упаковывает `stdlib` в неизменяемый архив `~/.kinet/lib/kinet-std.kar`, защищая стандартные модули от случайного изменения и делая установку `kn` переносимой.
+### Иммутабельная стандартная библиотека (`feyrn-std.far`)
+* Команда `fy pack --stdlib` упаковывает `stdlib` в неизменяемый архив `~/.feyrn/lib/feyrn-std.far`, защищая стандартные модули от случайного изменения и делая установку `fy` переносимой.
 
 ### Умный поиск зависимостей (`.m2` + доверенные репозитории)
-1. **Локальный путь** (`./lib`, `../KinetUI`, `*.kar`).
-2. **Локальный репозиторий `~/.kinet/repo/`** (аналог `.m2`, переопределяется `KINET_REPO_DIR`): проверяются `<name>/<version>/<name>-<version>.kar` и закэшированные пакеты `<cacheKey>`.
-3. **Доверенные GitHub-репозитории** (`ProGiple/*` + кэшируемый список из `KINET_TRUSTED_URL`, по умолчанию `https://raw.githubusercontent.com/ProGiple/kinet-registry/main/trusted.txt`): подтягиваются автоматически с кэшированием в `~/.kinet/repo/` без явного указания `prop repositories`.
-4. **Недоверенные репозитории**: загрузка с GitHub/Git запрещена, пока URL/организация явно не добавлены в `prop repositories` в `props.kn`.
+1. **Локальный путь** (`./lib`, `../FeyrnUI`, `*.far`).
+2. **Локальный репозиторий `~/.feyrn/repo/`** (аналог `.m2`, переопределяется `FEYRN_REPO_DIR`): проверяются `<name>/<version>/<name>-<version>.far` и закэшированные пакеты `<cacheKey>`.
+3. **Доверенные GitHub-репозитории** (`ProGiple/*` + кэшируемый список из `FEYRN_TRUSTED_URL`, по умолчанию `https://raw.githubusercontent.com/ProGiple/feyrn-registry/main/trusted.txt`): подтягиваются автоматически с кэшированием в `~/.feyrn/repo/` без явного указания `prop repositories`.
+4. **Недоверенные репозитории**: загрузка с GitHub/Git запрещена, пока URL/организация явно не добавлены в `prop repositories` в `props.fy`.
 
-### Безопасность архивов `.kar` и загрузки зависимостей
-* `KarArchive` проверяет пути записей на Zip-Slip (`isSafeEntryPath`), валидирует размеры/счётчики перед выделением памяти и контролирует целостность чтения.
-* `PackageFetcher` запускает внешние процессы напрямую без оболочки (`fork`/`execvp` на POSIX, `CreateProcessA` на Windows), валидирует относительные пути и git-ссылки, а загрузку списка доверенных репозиториев `KINET_TRUSTED_URL` ограничивает протоколом `https://` с уникальным временным файлом на процесс.
+### Безопасность архивов `.far` и загрузки зависимостей
+* `FarArchive` проверяет пути записей на Zip-Slip (`isSafeEntryPath`), валидирует размеры/счётчики перед выделением памяти и контролирует целостность чтения.
+* `PackageFetcher` запускает внешние процессы напрямую без оболочки (`fork`/`execvp` на POSIX, `CreateProcessA` на Windows), валидирует относительные пути и git-ссылки, а загрузку списка доверенных репозиториев `FEYRN_TRUSTED_URL` ограничивает протоколом `https://` с уникальным временным файлом на процесс.
 
 ### Команды упаковки и запуска
-* `kn pack [dir|props.kn] [-o out.kar] [--install]` — собрать `.kar` (с `--install` установить в `~/.kinet/repo/`).
-* `kn pack --stdlib [-o path]` — собрать иммутабельный `kinet-std.kar`.
-* `kn run app.kar` — запустить упакованное приложение напрямую из байткода `classes.kbc`.
+* `fy pack [dir|props.fy] [-o out.far] [--install]` — собрать `.far` (с `--install` установить в `~/.feyrn/repo/`).
+* `fy pack --stdlib [-o path]` — собрать иммутабельный `feyrn-std.far`.
+* `fy run app.far` — запустить упакованное приложение напрямую из байткода `classes.fbc`.
 
 ---
 
-## Глава 36. Событийная система (`kinet.util.Events`)
+## Глава 36. Событийная система (`feyrn.util.Events`)
 
 ### Описание
-Модуль `kinet.util` (`Events.kn`) предоставляет потокобезопасную событийную шину `EventBus` и глобальный ленивый фасад `EventManager` с маршрутизацией за $O(1)$ по ключу класса события (`HashMap<string, EventBucket>`):
+Модуль `feyrn.util` (`Events.fy`) предоставляет потокобезопасную событийную шину `EventBus` и глобальный ленивый фасад `EventManager` с маршрутизацией за $O(1)$ по ключу класса события (`HashMap<string, EventBucket>`):
 * **`Event`** — базовый контракт события (`id: string`, `timestamp: long`).
 * **`CancellableEvent`** — расширяет `Event`, добавляя `isCancelled (bool)` и `setCancelled { -arg value: bool; }`.
 * **`EventPriority`** — приоритеты `LOWEST`, `LOW`, `NORMAL`, `HIGH`, `HIGHEST`, `MONITOR`.
@@ -1538,14 +1538,14 @@ props ProjectProps {
 ## Глава 37. Кроссплатформенная разработка (`Platform`, `*target`, Linux/macOS/Windows/Android/iOS)
 
 ### Описание
-Архитектура Kinet спроектирована так, чтобы один и тот же код без костылей собирался и исполнялся на **Linux**, **macOS**, **Windows**, **Android** и **iOS**:
+Архитектура Feyrn спроектирована так, чтобы один и тот же код без костылей собирался и исполнялся на **Linux**, **macOS**, **Windows**, **Android** и **iOS**:
 
-1. **Единый PAL (`kinet/core/Target.hpp`, `kinet/core/Platform.hpp`):**
+1. **Единый PAL (`feyrn/core/Target.hpp`, `feyrn/core/Platform.hpp`):**
    * `TargetSpec` инкапсулирует целевую ОС (`Linux`, `MacOS`, `Windows`, `Android`, `IOS`), архитектуру (`X86_64`, `Arm64`, `X86`, `Arm32`, `Wasm32`), ABI/окружение, LLVM triple, LLVM datalayout, расширения библиотек (`.so`/`.dylib`/`.dll`), разделители путей и строк.
-   * `kinet::core::platform` предоставляет единые обёртки над динамической загрузкой библиотек (`openLibrary`/`findSymbol`/`closeLibrary`), исполняемой памятью JIT (`allocExecMem`/`freeExecMem` с `MAP_JIT` и `pthread_jit_write_protect_np` на macOS, `VirtualAlloc` на Windows и безопасным отключением на iOS), путями и переменными окружения.
-   * В `CMakeLists.txt` опции `-DKINET_BUILD_CLI=OFF -DKINET_BUILD_TESTS=OFF` позволяют кросс-компилировать `libkinet-rt` + `libkinet-vm` как чистую библиотеку для Android NDK и iOS Xcode.
+   * `feyrn::core::platform` предоставляет единые обёртки над динамической загрузкой библиотек (`openLibrary`/`findSymbol`/`closeLibrary`), исполняемой памятью JIT (`allocExecMem`/`freeExecMem` с `MAP_JIT` и `pthread_jit_write_protect_np` на macOS, `VirtualAlloc` на Windows и безопасным отключением на iOS), путями и переменными окружения.
+   * В `CMakeLists.txt` опции `-DFEYRN_BUILD_CLI=OFF -DFEYRN_BUILD_TESTS=OFF` позволяют кросс-компилировать `libfeyrn-rt` + `libfeyrn-vm` как чистую библиотеку для Android NDK и iOS Xcode.
 
-2. **Стандартный API `kinet.core.Platform`:**
+2. **Стандартный API `feyrn.core.Platform`:**
    * Перечисления `TargetOS` (`LINUX`, `MACOS`, `WINDOWS`, `ANDROID`, `IOS`) и `TargetArch` (`X86_64`, `ARM64`, `X86`, `ARM32`, `WASM32`).
    * Класс `Platform` с `class-manage` свойствами: `os`, `arch`, `osName`, `archName`, `triple`, `pointerSize`, `pathSeparator`, `lineSeparator`, `isLinux`, `isMacOS`, `isWindows`, `isAndroid`, `isIOS`, `isDesktop`, `isMobile`, `isPosix`, `isApple`, `env <- "NAME"`.
 
@@ -1553,11 +1553,11 @@ props ProjectProps {
    * Метка `*target <- TargetOS.LINUX, TargetOS.MACOS` на `class`, `frame`, `contract`, `enum`, поле или методе исключает объявление на этапе семантического анализа для неподходящих ОС. Одноимённые реализации под разные платформы могут свободно сосуществовать в одном неймспейсе без конфликта имён.
 
 4. **Конфигурация и кросс-компиляция AOT:**
-   * В `props.kn`: `prop target { return "android-arm64"; }`, `prop targets { return ["linux-x64", "windows-x64", "android-arm64", "ios-arm64"]; }`, `prop sysroot { return "/opt/android-ndk/..."; }`.
-   * В CLI: `kn targets` выводит все встроенные таргеты; `kn build --aot --target <spec> [--sysroot <path>]` передаёт `--target=<triple>`, `--sysroot`, платформенные флаги линковщика и генерирует LLVM IR с нужными `target datalayout` и `target triple`.
+   * В `props.fy`: `prop target { return "android-arm64"; }`, `prop targets { return ["linux-x64", "windows-x64", "android-arm64", "ios-arm64"]; }`, `prop sysroot { return "/opt/android-ndk/..."; }`.
+   * В CLI: `fy targets` выводит все встроенные таргеты; `fy build --aot --target <spec> [--sysroot <path>]` передаёт `--target=<triple>`, `--sysroot`, платформенные флаги линковщика и генерирует LLVM IR с нужными `target datalayout` и `target triple`.
 
 ### Пример кода
-```kinet
+```feyrn
 *no-gc
 *target <- TargetOS.LINUX, TargetOS.MACOS
 class NativeAudio {
@@ -1593,41 +1593,41 @@ class App {
 ### Описание
 Помимо модулей, подробно рассмотренных в отдельных главах (`Platform`, `Http`, `Events`, `Concurrency`, `Reflect`, `Marks`/`Processors`), стандартная библиотека включает следующие пакеты:
 
-* **`kinet.core.StringUtil`** — статические утилиты для строк (`isNullOrEmpty`, `isNullOrBlank`, `defaultIfEmpty`, `defaultIfBlank`, `reverse`, `padLeft`, `padRight`, `center`, `truncate`, `capitalize`, `uncapitalize`, `camelToSnake`, `snakeToCamel`, `countOccurrences`, `removePrefix`, `removeSuffix`, `join`, `substringBetween`, `isDigits`, `isAlpha`, `isAlphaNumeric`, `parseInt`, `parseLong`).
-* **`kinet.crypto`** — кодирование `Base64` (`encode`, `decode`, `encodeUrl`, `decodeUrl`) и криптография `Crypto` (`sha1`, `sha1Base64`, `sha256`, `sha512`, `hmacSha256`, `pbkdf2Sha256`, `bcryptHash`, `bcryptVerify`, `randomHex`, `constantTimeEquals`).
-* **`kinet.io.File`** — файловый ввод-вывод с `scoped`-ресурсами: `File`, `FileReader`, `FileWriter`, `PrintWriter`, `Scanner`, `IOException`.
-* **`kinet.net.Socket`** — фазовый TCP-сокет `scoped class TcpSocket` (`connect`, `isOpen`, `send`, `recv`, `close` с фазами `Open` / `Closed`) и `SocketException`.
-* **`kinet.db.Sql`** — унифицированный драйвер СУБД для **SQLite** (включая WAL), **MySQL** и **PostgreSQL**: `Database` (`openSqlite`, `openSqliteWal`, `openMysql`, `openPostgres`, `open`), `DbConfig`, фазовые `Connection`, `PreparedStatement`, `ResultSet`, `Transaction` (включая `savepoint`, `rollbackTo`, `releaseSavepoint`), `IsolationLevel`, `TxCallback`, `Transactions.inTransaction` и `SqlException`.
-* **`kinet.util.Collections`** — контракты `Collection<T>`, `List<T>`, `Set<T>`, `Queue<T>`, `Map<K, V>`, утилиты `Arrays`, `scoped`-реализации `ArrayList<T>`, `ArrayDeque<T>`, `HashSet<T>`, `HashMap<K, V>`, `Stack<T>`, итераторы `ListIterator`, `DequeIterator`, `SetIterator`, а также потокобезопасные `ConcurrentList<T>`, `ConcurrentSet<T>`, `ConcurrentMap<K, V>`, `ConcurrentQueue<T>`.
-* **`kinet.util.Stream`** — конвейерная обработка данных: `Stream<T>`, `ParallelStream<T>`, `LiveStream<T>`, `ParallelLiveStream<T>` и фабрика `Streams` (`of`, `liveOf`, `range`). Поддерживаются промежуточные (`map`, `filter`, `peek`, `limit`, `skip`, `distinct`, `mapTo<R>`) и терминальные (`toList`, `toSet`, `count`, `forEach`, `reduce`, `anyMatch`, `allMatch`, `noneMatch`, `findFirst`) операции.
-* **`kinet.util.Json`** — zero-dependency парсер и валидатор JSON (`JsonType`, `Json`: `escape`, `isValid`, `getString`, `getInt`, `getBool`) с защитой от глубокой рекурсии (`MAX_DEPTH = 128`) и строгой проверкой управляющих символов, ведущих нулей и разделителей.
-* **`kinet.util.Color`** — побитовая арифметика цвета `ColorMath` (`pack`, `packRgba`, `red`, `green`, `blue`, `alpha`, `fromHex`, `fromHsv` с нормализацией оттенка `% 360.0`, `mixAverage`, `lerp`, `brighten`, `darken`, `grayscale`, `invert`, безопасные `shiftLeft`/`shiftRight`, `luminance`, `isDark`, `toHex`, `toRgbaHex`, `toRgbText`, `toBin24`) и value-тип `*no-gc public frame Color` с `lock`-полями `r`, `g`, `b`, `a`.
-* **`kinet.util.Math`** — константы (`PI`, `E`, `TAU`, `LN2`, `LN10`, `SQRT2`, `DEG_TO_RAD`, `RAD_TO_DEG`) и перегруженные функции (`abs`, `min`, `max`, `clamp`, `sign`, `toRadians`, `toDegrees`, `lerp`, `isEven`, `isOdd`, `gcd`, `lcm`, `factorial`, `sqrt` и др.).
-* **`kinet.util.Time`** — работа со временем: `Time`, `Duration`, `Instant`, `Stopwatch`.
+* **`feyrn.core.StringUtil`** — статические утилиты для строк (`isNullOrEmpty`, `isNullOrBlank`, `defaultIfEmpty`, `defaultIfBlank`, `reverse`, `padLeft`, `padRight`, `center`, `truncate`, `capitalize`, `uncapitalize`, `camelToSnake`, `snakeToCamel`, `countOccurrences`, `removePrefix`, `removeSuffix`, `join`, `substringBetween`, `isDigits`, `isAlpha`, `isAlphaNumeric`, `parseInt`, `parseLong`).
+* **`feyrn.crypto`** — кодирование `Base64` (`encode`, `decode`, `encodeUrl`, `decodeUrl`) и криптография `Crypto` (`sha1`, `sha1Base64`, `sha256`, `sha512`, `hmacSha256`, `pbkdf2Sha256`, `bcryptHash`, `bcryptVerify`, `randomHex`, `constantTimeEquals`).
+* **`feyrn.io.File`** — файловый ввод-вывод с `scoped`-ресурсами: `File`, `FileReader`, `FileWriter`, `PrintWriter`, `Scanner`, `IOException`.
+* **`feyrn.net.Socket`** — фазовый TCP-сокет `scoped class TcpSocket` (`connect`, `isOpen`, `send`, `recv`, `close` с фазами `Open` / `Closed`) и `SocketException`.
+* **`feyrn.db.Sql`** — унифицированный драйвер СУБД для **SQLite** (включая WAL), **MySQL** и **PostgreSQL**: `Database` (`openSqlite`, `openSqliteWal`, `openMysql`, `openPostgres`, `open`), `DbConfig`, фазовые `Connection`, `PreparedStatement`, `ResultSet`, `Transaction` (включая `savepoint`, `rollbackTo`, `releaseSavepoint`), `IsolationLevel`, `TxCallback`, `Transactions.inTransaction` и `SqlException`.
+* **`feyrn.util.Collections`** — контракты `Collection<T>`, `List<T>`, `Set<T>`, `Queue<T>`, `Map<K, V>`, утилиты `Arrays`, `scoped`-реализации `ArrayList<T>`, `ArrayDeque<T>`, `HashSet<T>`, `HashMap<K, V>`, `Stack<T>`, итераторы `ListIterator`, `DequeIterator`, `SetIterator`, а также потокобезопасные `ConcurrentList<T>`, `ConcurrentSet<T>`, `ConcurrentMap<K, V>`, `ConcurrentQueue<T>`.
+* **`feyrn.util.Stream`** — конвейерная обработка данных: `Stream<T>`, `ParallelStream<T>`, `LiveStream<T>`, `ParallelLiveStream<T>` и фабрика `Streams` (`of`, `liveOf`, `range`). Поддерживаются промежуточные (`map`, `filter`, `peek`, `limit`, `skip`, `distinct`, `mapTo<R>`) и терминальные (`toList`, `toSet`, `count`, `forEach`, `reduce`, `anyMatch`, `allMatch`, `noneMatch`, `findFirst`) операции.
+* **`feyrn.util.Json`** — zero-dependency парсер и валидатор JSON (`JsonType`, `Json`: `escape`, `isValid`, `getString`, `getInt`, `getBool`) с защитой от глубокой рекурсии (`MAX_DEPTH = 128`) и строгой проверкой управляющих символов, ведущих нулей и разделителей.
+* **`feyrn.util.Color`** — побитовая арифметика цвета `ColorMath` (`pack`, `packRgba`, `red`, `green`, `blue`, `alpha`, `fromHex`, `fromHsv` с нормализацией оттенка `% 360.0`, `mixAverage`, `lerp`, `brighten`, `darken`, `grayscale`, `invert`, безопасные `shiftLeft`/`shiftRight`, `luminance`, `isDark`, `toHex`, `toRgbaHex`, `toRgbText`, `toBin24`) и value-тип `*no-gc public frame Color` с `lock`-полями `r`, `g`, `b`, `a`.
+* **`feyrn.util.Math`** — константы (`PI`, `E`, `TAU`, `LN2`, `LN10`, `SQRT2`, `DEG_TO_RAD`, `RAD_TO_DEG`) и перегруженные функции (`abs`, `min`, `max`, `clamp`, `sign`, `toRadians`, `toDegrees`, `lerp`, `isEven`, `isOdd`, `gcd`, `lcm`, `factorial`, `sqrt` и др.).
+* **`feyrn.util.Time`** — работа со временем: `Time`, `Duration`, `Instant`, `Stopwatch`.
 
 ---
 
 ## Глава 39. История изменений (Changelog)
 
 ### v1.6.0
-* **Исполняемые `props.kn` (`PropsExecutor`):** добавлено выполнение настоящего Kinet-кода внутри `props { ... }` в реальной ВМ (условия, циклы, вспомогательные поля/методы, `Platform.os`/`Platform.env`, интерполяция строк); добавлен `enum ProjectKind` в `stdlib/kinet/core/Props.kn`.
+* **Исполняемые `props.fy` (`PropsExecutor`):** добавлено выполнение настоящего Feyrn-кода внутри `props { ... }` в реальной ВМ (условия, циклы, вспомогательные поля/методы, `Platform.os`/`Platform.env`, интерполяция строк); добавлен `enum ProjectKind` в `stdlib/feyrn/core/Props.fy`.
 * **Краткий синтаксис (`=>`, `..`, голые лямбды):** добавлен одиночный `..` как завершитель потокового вызова `<-` (без оборачивания в `(...)`), однострочные тела `=> stmt;` для `if`/`for`/`while ... do`, выражения-методы `name (Ret) => expr;` и лямбды `[x] => expr` без внешних скобок.
 * **Строгие правила `lock`-полей:** запрещена перезапись `lock`-полей в `{ ... }` при наличии явного конструктора (`new` и `copy`); при отсутствии конструктора нестатические `lock`-поля без инициализатора обязательны в `new T { ... }`.
-* **Укрепление безопасности и stdlib:** `Color` переведён в `*no-gc public frame Color`; добавлены проверки глубины и формата в `Json`, нормализация `% 360.0` в `ColorMath.fromHsv`, защита от Zip-Slip в `KarArchive`, отказ от `std::system()` в `PackageFetcher`, валидация `Content-Length`/`Transfer-Encoding` в `HttpEngine`, очистка буфера в `CryptoEngine.randomHex` и проверки границ параметров в SQL-драйверах.
+* **Укрепление безопасности и stdlib:** `Color` переведён в `*no-gc public frame Color`; добавлены проверки глубины и формата в `Json`, нормализация `% 360.0` в `ColorMath.fromHsv`, защита от Zip-Slip в `FarArchive`, отказ от `std::system()` в `PackageFetcher`, валидация `Content-Length`/`Transfer-Encoding` в `HttpEngine`, очистка буфера в `CryptoEngine.randomHex` и проверки границ параметров в SQL-драйверах.
 * **IR-исправление:** `includeCoreEnums_ = true` в `Compiler.cpp` — базовые перечисления (`TargetOS`, `TargetArch`, `DependencyScope`) всегда доступны при генерации IR.
-* **Документация:** добавлены правила `=>`, `..`, `lock`-полей, недостающие команды `kn`, дескрипторы `props.kn` (`stdlib/kinet/core/Props.kn`) и полный обзор модулей `stdlib`.
-* **Кроссплатформенная архитектура (Linux, macOS, Windows, Android, iOS):** добавлены `TargetSpec` и единый PAL (`Target.hpp`, `Platform.hpp`), стандартный модуль `stdlib/kinet/core/Platform.kn` (`TargetOS`, `TargetArch`, `Platform`), условная компиляция `*target`, свойства `target`/`targets`/`sysroot` в `props.kn`, команда `kn targets` и флаги `--target`/`--sysroot` в `kn build`/`kn run`, а также `target datalayout`/`target triple` в `LlvmAotEmitter`.
+* **Документация:** добавлены правила `=>`, `..`, `lock`-полей, недостающие команды `fy`, дескрипторы `props.fy` (`stdlib/feyrn/core/Props.fy`) и полный обзор модулей `stdlib`.
+* **Кроссплатформенная архитектура (Linux, macOS, Windows, Android, iOS):** добавлены `TargetSpec` и единый PAL (`Target.hpp`, `Platform.hpp`), стандартный модуль `stdlib/feyrn/core/Platform.fy` (`TargetOS`, `TargetArch`, `Platform`), условная компиляция `*target`, свойства `target`/`targets`/`sysroot` в `props.fy`, команда `fy targets` и флаги `--target`/`--sysroot` в `fy build`/`fy run`, а также `target datalayout`/`target triple` в `LlvmAotEmitter`.
 * **Diamond `<>` и Target-Typed `new`:** добавлен вывод дженерик-аргументов через `new ArrayList<>` (включая вывод по контрактам-подтипам `List<T>`, `Map<K, V>`) и сокращённый `new <- args` / `new { ... }` при известном целевом типе.
 * **Полный анализатор бесконечных циклов:** добавлены проверка `while true` даже при наличии вызовов, анализ недостижимого кода после `proceed`/`break`/`return`/`.throw`, фильтрация фиктивных мутаций (`x = x`, `x += 0`, `x *= 1`), обнаружение монотонной дивергенции и `step 0`, инвариантность незахваченных локалов и метка `*allow-infinite`.
 * **Документация:** актуализирована спецификация (`..` каскады, `<>`, target-typed `new`, flow-sensitive null narrowing, кроссплатформенная разработка, исправлена нумерация глав).
 
 ### v1.5.0
-* **Событийная система (`stdlib/kinet/util/Events.kn`):** добавлены `Event`, `CancellableEvent`, `EventPriority`, `EventHandler`, `EventListener`, `EventSubscription`, `EventBus` ($O(1)$ диспетчеризация по классу события через `HashMap<string, EventBucket>`) и ленивый `EventManager` (`0 leaks` при `clear`).
-* **Архивы `.kar` и `kinet-std.kar`:** реализованы `KarArchive.hpp`, команды `kn pack`, `kn pack --install`, `kn pack --stdlib` (`~/.kinet/lib/kinet-std.kar`), а также запуск `kn run app.kar`.
-* **Менеджер зависимостей (`PackageFetcher.hpp`):** добавлен локальный кэш `~/.kinet/repo/` (по аналогии с `.m2`), автоматическое разрешение доверенных репозиториев `ProGiple/*` (с кэшируемым `trusted.txt`) и требование явного `prop repositories` для сторонних источников.
-* **Расширение `props.kn` (`PropsConfig.hpp`):** добавлены свойства `name`, `version`, `kinetVersion`, `kind` (`App | Library | Plugin`), `resources`, `nativeLibs`, `optLevel`, `gcThreshold`, `noGcLint`.
+* **Событийная система (`stdlib/feyrn/util/Events.fy`):** добавлены `Event`, `CancellableEvent`, `EventPriority`, `EventHandler`, `EventListener`, `EventSubscription`, `EventBus` ($O(1)$ диспетчеризация по классу события через `HashMap<string, EventBucket>`) и ленивый `EventManager` (`0 leaks` при `clear`).
+* **Архивы `.far` и `feyrn-std.far`:** реализованы `FarArchive.hpp`, команды `fy pack`, `fy pack --install`, `fy pack --stdlib` (`~/.feyrn/lib/feyrn-std.far`), а также запуск `fy run app.far`.
+* **Менеджер зависимостей (`PackageFetcher.hpp`):** добавлен локальный кэш `~/.feyrn/repo/` (по аналогии с `.m2`), автоматическое разрешение доверенных репозиториев `ProGiple/*` (с кэшируемым `trusted.txt`) и требование явного `prop repositories` для сторонних источников.
+* **Расширение `props.fy` (`PropsConfig.hpp`):** добавлены свойства `name`, `version`, `feyrnVersion`, `kind` (`App | Library | Plugin`), `resources`, `nativeLibs`, `optLevel`, `gcThreshold`, `noGcLint`.
 * **GC и `Owned`-контейнеры (`Heap.hpp`):** сборщик мусора теперь трассирует `Safe`-элементы, хранящиеся внутри `Owned` (`scoped`/`manual`) контейнеров (`ArrayList`, `HashMap`, `EventBus`), исключая преждевременную сборку объектов.
-* **Семантика (`TypeChecker.cpp`):** подбор ожидаемых типов параметров для лямбда-аргументов теперь корректно учитывает методы с параметрами по умолчанию; `Math.kn` перегружен по `abs`/`min`/`max`/`clamp`/`sign`.
+* **Семантика (`TypeChecker.cpp`):** подбор ожидаемых типов параметров для лямбда-аргументов теперь корректно учитывает методы с параметрами по умолчанию; `Math.fy` перегружен по `abs`/`min`/`max`/`clamp`/`sign`.
 
 ### v1.4.0
 * **Рекомендательный `*no-gc`:** удалён глобальный флаг `disableGC`; `*no-gc` переведён в режим предупреждающего линта (`noGcLint`), разрешены `equals`/`hashCode`/`toString` и вызовы `lambda-contract` внутри `*no-gc`.

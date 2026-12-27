@@ -1,0 +1,304 @@
+#pragma once
+
+#include "feyrn/core/Diagnostics.hpp"
+#include "feyrn/core/FarArchive.hpp"
+#include "feyrn/core/Platform.hpp"
+#include "feyrn/frontend/Lexer.hpp"
+#include "feyrn/frontend/Parser.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+namespace feyrn::core {
+
+struct LoadedUnit {
+    std::string filename;
+    std::string source;
+    frontend::Program program;
+    std::vector<Diagnostic> diagnostics;
+    bool ok = false;
+    double lexMs = 0.0;
+    double parseMs = 0.0;
+    size_t tokenCount = 0;
+};
+
+inline double msSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+inline LoadedUnit loadSource(std::string filename, std::string source, uint16_t fileId = 0) {
+    LoadedUnit unit;
+    unit.filename = std::move(filename);
+    unit.source = std::move(source);
+
+    const auto tLex = std::chrono::steady_clock::now();
+    frontend::Lexer lex(unit.source, fileId);
+    const auto lexRes = lex.tokenize();
+    unit.lexMs = msSince(tLex);
+    unit.tokenCount = lexRes.tokens.size();
+
+    if (!lexRes.errors.empty()) {
+        for (const auto& e : lexRes.errors) {
+            unit.diagnostics.push_back(Diagnostic{
+                .severity = DiagSeverity::Error,
+                .code = "E0001",
+                .message = e.message,
+                .hint = DiagnosticRenderer::inferHint(e.message),
+                .filename = unit.filename,
+                .span = e.span
+            });
+        }
+        return unit;
+    }
+
+    const auto tParse = std::chrono::steady_clock::now();
+    frontend::Parser parser(lexRes.tokens, unit.source);
+    unit.program = parser.parseProgram();
+    unit.parseMs = msSince(tParse);
+
+    if (parser.hasErrors()) {
+        for (const auto& e : parser.errors()) {
+            unit.diagnostics.push_back(Diagnostic{
+                .severity = DiagSeverity::Error,
+                .code = "E1001",
+                .message = e.message,
+                .hint = DiagnosticRenderer::inferHint(e.message),
+                .filename = unit.filename,
+                .span = e.span
+            });
+        }
+        return unit;
+    }
+
+    unit.ok = true;
+    return unit;
+}
+
+inline LoadedUnit loadFile(const std::filesystem::path& path, uint16_t fileId = 0) {
+    std::ifstream in(path);
+    if (!in) {
+        LoadedUnit unit;
+        unit.filename = path.string();
+        const int errNo = errno;
+        unit.diagnostics.push_back(Diagnostic{
+            .severity = DiagSeverity::Error,
+            .code = "E0000",
+            .message = "Cannot open file '" + path.string() + "': " + std::strerror(errNo),
+            .hint = "Current directory: " + std::filesystem::current_path().string() +
+                    ". Verify the path and rebuild if FEYRN_STDLIB_DIR changed.",
+            .filename = path.string(),
+            .span = {}
+        });
+        return unit;
+    }
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    LoadedUnit unit = loadSource(path.filename().string(), buf.str(), fileId);
+    unit.program.sourcePath = path.string();
+    return unit;
+}
+
+inline std::vector<LoadedUnit> loadCoreStdlib(const std::filesystem::path& dir, uint16_t startFileId = 0x8000u) {
+    std::vector<std::filesystem::path> files;
+    if (std::filesystem::exists(dir) && std::filesystem::is_directory(dir)) {
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".fy") {
+                files.push_back(entry.path());
+            }
+        }
+    }
+    std::sort(files.begin(), files.end());
+
+    std::vector<LoadedUnit> units;
+    units.reserve(files.size());
+    uint16_t fid = startFileId;
+    for (const auto& f : files) {
+        units.push_back(loadFile(f, fid++));
+    }
+    return units;
+}
+
+inline bool loadAllStdlib(const std::filesystem::path& stdlibRoot,
+                          const DiagnosticRenderer& renderer,
+                          std::vector<LoadedUnit>& outUnits,
+                          std::vector<const frontend::Program*>& outProgs) {
+    uint16_t nextFid = 0x8000u;
+    outUnits = loadCoreStdlib(stdlibRoot / "feyrn" / "core", nextFid);
+    if (outUnits.empty()) {
+        std::cerr << "[FATAL] No core stdlib files found in " << (stdlibRoot / "feyrn" / "core") << "\n";
+        return false;
+    }
+    nextFid = static_cast<uint16_t>(0x8000u + outUnits.size());
+    for (auto& iu : loadCoreStdlib(stdlibRoot / "feyrn" / "io", nextFid)) {
+        outUnits.push_back(std::move(iu));
+        ++nextFid;
+    }
+    for (auto& hu : loadCoreStdlib(stdlibRoot / "feyrn" / "net" / "http", nextFid)) {
+        outUnits.push_back(std::move(hu));
+        ++nextFid;
+    }
+    for (auto& nu : loadCoreStdlib(stdlibRoot / "feyrn" / "net", nextFid)) {
+        outUnits.push_back(std::move(nu));
+        ++nextFid;
+    }
+    for (auto& cu : loadCoreStdlib(stdlibRoot / "feyrn" / "crypto", nextFid)) {
+        outUnits.push_back(std::move(cu));
+        ++nextFid;
+    }
+    for (auto& uu : loadCoreStdlib(stdlibRoot / "feyrn" / "util", nextFid)) {
+        outUnits.push_back(std::move(uu));
+        ++nextFid;
+    }
+    for (auto& du : loadCoreStdlib(stdlibRoot / "feyrn" / "db", nextFid)) {
+        outUnits.push_back(std::move(du));
+        ++nextFid;
+    }
+    outProgs.reserve(outUnits.size());
+    for (const auto& u : outUnits) {
+        if (!u.ok) {
+            for (const auto& d : u.diagnostics) {
+                std::cerr << renderer.render(d, u.source);
+            }
+            return false;
+        }
+        outProgs.push_back(&u.program);
+    }
+    return true;
+}
+
+inline bool loadAllStdlibFromFar(const std::filesystem::path& farPath,
+                                 const DiagnosticRenderer& renderer,
+                                 std::vector<LoadedUnit>& outUnits,
+                                 std::vector<const frontend::Program*>& outProgs) {
+    std::string err;
+    auto arch = FarArchive::readFromFile(farPath, &err);
+    if (!arch) return false;
+
+    const auto srcEntries = arch->entriesWithPrefix("sources/");
+    if (srcEntries.empty()) return false;
+
+    // Preserve stdlib load order: core -> io -> net/http -> util -> db
+    const std::string_view order[] = {
+        "sources/feyrn/core/",
+        "sources/feyrn/io/",
+        "sources/feyrn/crypto/",
+        "sources/feyrn/net/",
+        "sources/feyrn/net/http/",
+        "sources/feyrn/util/",
+        "sources/feyrn/db/"
+    };
+    uint16_t nextFid = 0x8000u;
+    std::unordered_set<std::string> loadedPaths;
+    for (const auto& pref : order) {
+        for (const FarEntry* e : srcEntries) {
+            if (!e->path.starts_with(pref) || !e->path.ends_with(".fy")) continue;
+            if (!loadedPaths.insert(e->path).second) continue;
+            std::string src(e->data.begin(), e->data.end());
+            std::string fname = std::filesystem::path(e->path).filename().string();
+            LoadedUnit u = loadSource(std::move(fname), std::move(src), nextFid++);
+            u.program.sourcePath = farPath.string() + "!" + e->path;
+            outUnits.push_back(std::move(u));
+        }
+    }
+    if (outUnits.empty()) return false;
+
+    outProgs.reserve(outUnits.size());
+    for (const auto& u : outUnits) {
+        if (!u.ok) {
+            for (const auto& d : u.diagnostics) {
+                std::cerr << renderer.render(d, u.source);
+            }
+            return false;
+        }
+        outProgs.push_back(&u.program);
+    }
+    return true;
+}
+
+inline std::filesystem::path resolveStdlibFar(const char* argv0) {
+    std::error_code ec;
+    if (const char* envFar = std::getenv("FEYRN_STDLIB_FAR"); envFar && *envFar) {
+        const std::filesystem::path p(envFar);
+        if (std::filesystem::is_regular_file(p, ec)) return std::filesystem::weakly_canonical(p, ec);
+    }
+    std::filesystem::path exePath;
+    const std::filesystem::path procExe("/proc/self/exe");
+    if (std::filesystem::exists(procExe, ec)) {
+        exePath = std::filesystem::read_symlink(procExe, ec);
+    }
+    if (exePath.empty() && argv0 && *argv0) {
+        const std::filesystem::path a0(argv0);
+        if (a0.is_absolute() || a0.has_parent_path()) exePath = std::filesystem::weakly_canonical(a0, ec);
+    }
+    if (!exePath.empty()) {
+        const std::filesystem::path exeDir = exePath.parent_path();
+        const std::filesystem::path cands[] = {
+            exeDir / ".." / "lib" / "feyrn-std.far",
+            exeDir / "feyrn-std.far"
+        };
+        for (const auto& c : cands) {
+            if (std::filesystem::is_regular_file(c, ec)) return std::filesystem::weakly_canonical(c, ec);
+        }
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+        const std::filesystem::path homeFar = std::filesystem::path(home) / ".feyrn" / "lib" / "feyrn-std.far";
+        if (std::filesystem::is_regular_file(homeFar, ec)) return std::filesystem::weakly_canonical(homeFar, ec);
+    }
+    return {};
+}
+
+inline std::filesystem::path resolveStdlibDir(const char* argv0,
+                                              const std::filesystem::path& compileTimeFallback = {}) {
+    std::error_code ec;
+    auto isValidStdlib = [&](const std::filesystem::path& p) {
+        return !p.empty() && std::filesystem::is_directory(p / "feyrn" / "core", ec);
+    };
+
+    if (const char* envDir = std::getenv("FEYRN_STDLIB_DIR"); envDir && *envDir) {
+        const std::filesystem::path p(envDir);
+        if (isValidStdlib(p)) return std::filesystem::weakly_canonical(p, ec);
+    }
+
+    std::filesystem::path exePath = platform::executablePath(argv0);
+    if (!exePath.empty()) {
+        const std::filesystem::path exeDir = exePath.parent_path();
+        const std::filesystem::path candidates[] = {
+            exeDir / ".." / "share" / "feyrn" / "stdlib",
+            exeDir / ".." / "stdlib",
+            exeDir / ".." / ".." / "stdlib"
+        };
+        for (const auto& cand : candidates) {
+            if (isValidStdlib(cand)) return std::filesystem::weakly_canonical(cand, ec);
+        }
+    }
+
+    if (const std::filesystem::path home = platform::homeDir(); !home.empty()) {
+        const std::filesystem::path homeStdlib = home / ".feyrn" / "stdlib";
+        if (isValidStdlib(homeStdlib)) return std::filesystem::weakly_canonical(homeStdlib, ec);
+    }
+
+    const std::filesystem::path sysCandidates[] = {
+        "/usr/local/share/feyrn/stdlib",
+        "/usr/share/feyrn/stdlib"
+    };
+    for (const auto& cand : sysCandidates) {
+        if (isValidStdlib(cand)) return std::filesystem::weakly_canonical(cand, ec);
+    }
+
+    if (isValidStdlib(compileTimeFallback)) {
+        return std::filesystem::weakly_canonical(compileTimeFallback, ec);
+    }
+    return compileTimeFallback;
+}
+
+}

@@ -1,0 +1,1 @@
+/usr/bin/c++ -O3 -DNDEBUG -Wl,--dependency-file=CMakeFiles/fy_tests.dir/link.d CMakeFiles/fy_tests.dir/tests/main.cpp.o -o fy_tests  libfeyrn-backend.a libfeyrn-rt.a libfeyrn-vm.a libfeyrn-ir.a libfeyrn-sema.a libfeyrn-frontend.a -ldl /usr/lib/libcrypto.so /usr/lib/libsodium.so /usr/lib/libcrypt.so

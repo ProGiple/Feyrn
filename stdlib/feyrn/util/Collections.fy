@@ -1,0 +1,1478 @@
+namespace feyrn.util;
+
+// === Collection Contracts ===
+
+/// Base contract for finite containers that track element count and membership.
+/// Extends `Iterable<T>` so any collection can be traversed with `for item in col`.
+*no-gc
+public contract Collection<T> {
+    extend this public Iterable<T>;
+    embody size (int);
+    embody isEmpty (bool);
+    embody contains (bool) { -arg value: T; }
+    embody random (T?);
+    embody clear;
+}
+
+/// Ordered, index-addressable sequence contract supporting `add`, `get`, `set`, and `removeAt`.
+*no-gc
+public contract List<T> {
+    extend this public Collection<T>;
+    embody add { -arg value: T; }
+    embody get (T) { -arg index: int; }
+    embody set { -arg index: int; -arg value: T; }
+    embody removeAt (T) { -arg index: int; }
+    embody randomIndex (int);
+}
+
+/// Unordered unique-element collection contract supporting `add`, `remove`, and membership queries.
+*no-gc
+public contract Set<T> {
+    extend this public Collection<T>;
+    embody add (bool) { -arg value: T; }
+    embody remove (bool) { -arg value: T; }
+}
+
+/// FIFO / deque collection contract supporting `offer`, `poll`, and `peek`.
+*no-gc
+public contract Queue<T> {
+    extend this public Collection<T>;
+    embody offer (bool) { -arg value: T; }
+    embody poll (T?);
+    embody peek (T?);
+}
+
+/// Double-ended queue contract extending `Queue<T>` with head and tail insertion/removal/peeking.
+*no-gc
+public contract Deque<T> {
+    extend this public Queue<T>;
+    embody addFirst { -arg value: T; }
+    embody addLast { -arg value: T; }
+    embody pollFirst (T?);
+    embody pollLast (T?);
+    embody peekFirst (T?);
+    embody peekLast (T?);
+}
+
+/// Key-value associative dictionary contract supporting `put`, `get`, `getOrDefault`, `containsKey`, and `remove`.
+*no-gc
+public contract Map<K, V> {
+    embody put { -arg key: K; -arg value: V; }
+    embody get (V?) { -arg key: K; }
+    embody getOrDefault (V) { -arg key: K; -arg fallback: V; }
+    embody containsKey (bool) { -arg key: K; }
+    embody remove (bool) { -arg key: K; }
+    embody size (int);
+    embody isEmpty (bool);
+    embody clear;
+    embody keys (Collection<K>);
+}
+
+// === Array Utilities ===
+
+/// Static array utilities including native `memmove`-backed `arraycopy`, `fillInt`/`fillLong`/`fillDouble`, and hybrid quicksort `sortInt`.
+*no-gc
+public class Arrays {
+    *native
+    public class-manage arraycopy {
+        link -arg src: any;
+
+        -arg srcPos: int;
+        link -arg dst: any;
+
+        -arg dstPos: int;
+        -arg len: int;
+
+    }
+
+    public class-manage fillInt {
+        link -arg arr: int[];
+
+        -arg value: int;
+        for i in 0 ..< arr.len => arr[i] = value;
+    }
+
+    public class-manage fillLong {
+        link -arg arr: long[];
+
+        -arg value: long;
+        for i in 0 ..< arr.len => arr[i] = value;
+    }
+
+    public class-manage fillDouble {
+        link -arg arr: double[];
+
+        -arg value: double;
+        for i in 0 ..< arr.len => arr[i] = value;
+    }
+
+    public class-manage sortInt {
+        link -arg arr: int[];
+
+        if arr.len > 1 => sortIntRange <- arr, 0, arr.len - 1;
+    }
+
+    class-manage sortIntRange {
+        link -arg arr: int[];
+
+        -arg lo: int;
+        -arg hi: int;
+
+        if lo >= hi => return;
+        if hi - lo < 16 {
+            for i in (lo + 1) .. hi {
+                key: int = arr[i];
+                j: int = i - 1;
+                while j >= lo && arr[j] > key do {
+                    arr[j + 1] = arr[j];
+                    j = j - 1;
+                }
+                arr[j + 1] = key;
+            }
+            return;
+        }
+        pivot: int = arr[lo + (hi - lo) / 2];
+        i: int = lo;
+        j: int = hi;
+        while i <= j do {
+            while i <= hi && arr[i] < pivot do => i = i + 1;
+            while j >= lo && arr[j] > pivot do => j = j - 1;
+            if i <= j {
+                tmp: int = arr[i];
+                arr[i] = arr[j];
+                arr[j] = tmp;
+                i = i + 1;
+                j = j - 1;
+            }
+        }
+        if lo < j => sortIntRange <- arr, lo, j;
+        if i < hi => sortIntRange <- arr, i, hi;
+    }
+
+    public class-manage randomIndex<T> (int) {
+        link -arg arr: T[];
+
+        if arr.len == 0 => return -1;
+        return Random.nextInt <- arr.len;
+    }
+
+    public class-manage random<T> (T?) {
+        link -arg arr: T[];
+
+        idx: int = randomIndex<T> <- arr;
+        if idx < 0 => return null;
+        return arr[idx];
+    }
+
+    public class-manage shuffle<T> {
+        link -arg arr: T[];
+
+        i: int = arr.len - 1;
+        while i > 0 do {
+            j: int = Random.nextInt <- (i + 1);
+            tmp: T = arr[i];
+            arr[i] = arr[j];
+            arr[j] = tmp;
+            i--;
+        }
+    }
+}
+
+// === ArrayList & ListIterator ===
+
+/// Forward `Iterator<T>` over any `List<T>` implementation, tracking the current element index.
+*no-gc
+public scoped class ListIterator<T> {
+    contract this public Iterator<T>;
+    field list: List<T>;
+    field index: int = 0;
+
+    constructor {
+        link -arg target: List<T>;
+
+        list = target;
+    }
+
+    public hasNext (bool) => index < list.size;
+
+    public next (T) {
+        item: T = list.get <- index;
+        index = index + 1;
+        return item;
+    }
+
+    destructor {}
+}
+
+/// Resizable contiguous dynamic array implementing `List<T>` with deterministic `scoped` ownership.
+/// Supports initial capacity and copy constructors, bulk `Arrays.arraycopy` growth, `ensureCapacity`, `trimToSize`, `removeIf`, `subList`, and `toArray`.
+*no-gc
+public scoped class ArrayList<T> {
+    contract this public List<T>;
+    scoped field data: T[] = new T[8];
+    field count: int = 0;
+
+    constructor {
+        -arg initialCapacity: int = 8;
+
+        cap: int = initialCapacity;
+        if cap < 1 => cap = 1;
+        if cap != 8 => data = new T[cap];
+    }
+
+    constructor {
+        link -arg other: Collection<T>;
+
+        cap: int = other.size;
+        if cap < 8 => cap = 8;
+        if cap != 8 => data = new T[cap];
+        for item in other {
+            data[count] = item;
+            count = count + 1;
+        }
+    }
+
+    grow {
+        newCap: int = 2147483647;
+        if data.len <= 1073741823 => newCap = data.len * 2;
+        else-if data.len >= 2147483647 => return;
+        if newCap < 8 => newCap = 8;
+        nextData: T[] = new T[newCap];
+        if count > 0 => Arrays.arraycopy <- data, 0, nextData, 0, count;
+        data = nextData;
+    }
+
+    public ensureCapacity {
+        -arg minCapacity: int;
+
+        if minCapacity <= data.len => return;
+        newCap: int = 2147483647;
+        if data.len <= 1073741823 => newCap = data.len * 2;
+        if newCap < minCapacity => newCap = minCapacity;
+        nextData: T[] = new T[newCap];
+        if count > 0 => Arrays.arraycopy <- data, 0, nextData, 0, count;
+        data = nextData;
+    }
+
+    public trimToSize {
+        if count < data.len {
+            cap: int = count;
+            if cap < 1 => cap = 1;
+            nextData: T[] = new T[cap];
+            if count > 0 => Arrays.arraycopy <- data, 0, nextData, 0, count;
+            data = nextData;
+        }
+    }
+
+    public capacity (int) => data.len;
+
+    public add {
+        -arg value: T;
+
+        if count >= data.len => grow;
+        if count >= data.len => return;
+        data[count] = value;
+        count = count + 1;
+    }
+
+    public addAll {
+        link -arg other: Collection<T>;
+
+        addCount: int = other.size;
+        if addCount <= 0 => return;
+        ensureCapacity <- count + addCount;
+        added: int = 0;
+        for item in other {
+            if added >= addCount => break;
+            data[count] = item;
+            count = count + 1;
+            added = added + 1;
+        }
+    }
+
+    public get (T) {
+        -arg index: int;
+
+        if index < 0 || index >= count => return data[-1];
+        return data[index];
+    }
+
+    public set {
+        -arg index: int;
+
+        -arg value: T;
+        if index < 0 || index >= count {
+            data[-1] = value;
+            return;
+        }
+        data[index] = value;
+    }
+
+    public indexOf (int) {
+        -arg value: T;
+
+        for i in 0 ..< count => if data[i].equals <- value => return i;
+        return -1;
+    }
+
+    public lastIndexOf (int) {
+        -arg value: T;
+
+        i: int = count - 1;
+        while i >= 0 do {
+            if data[i].equals <- value => return i;
+            i = i - 1;
+        }
+        return -1;
+    }
+
+    public remove (bool) {
+        -arg value: T;
+
+        idx: int = indexOf <- value;
+        if idx < 0 => return false;
+        removeAt <- idx;
+        return true;
+    }
+
+    public removeAt (T) {
+        -arg index: int;
+
+        if index < 0 || index >= count => return data[-1];
+        removed: T = data[index];
+        tailLen: int = count - index - 1;
+        if tailLen > 0 => Arrays.arraycopy <- data, index + 1, data, index, tailLen;
+        count = count - 1;
+        return removed;
+    }
+
+    public removeIf (int) {
+        -arg pred: Predicate<T>;
+
+        removedCount: int = 0;
+        writeIdx: int = 0;
+        for readIdx in 0 ..< count {
+            item: T = data[readIdx];
+            if pred.test <- item => removedCount = removedCount + 1; else {
+                if writeIdx != readIdx => data[writeIdx] = item;
+                writeIdx = writeIdx + 1;
+            }
+        }
+        count = writeIdx;
+        return removedCount;
+    }
+
+    public forEach {
+        -arg action: Consumer<T>;
+
+        for i in 0 ..< count => action.accept <- data[i];
+    }
+
+    public subList (ArrayList<T>) {
+        -arg fromIndex: int;
+        -arg toIndex: int;
+
+        start: int = fromIndex;
+        end: int = toIndex;
+        if start < 0 => start = 0;
+        if end > count => end = count;
+
+        len: int = end - start;
+        if len <= 0 => return new ArrayList<T> <- 1;
+
+        res: ArrayList<T> = new ArrayList<T> <- len;
+        Arrays.arraycopy <- data, start, res.data, 0, len;
+        res.count = len;
+        return res;
+    }
+
+    public toArray (T[]) {
+        res: T[] = new T[count];
+        if count > 0 => Arrays.arraycopy <- data, 0, res, 0, count;
+        return res;
+    }
+
+    public size (int) => count;
+    public isEmpty (bool) => count == 0;
+
+    public contains (bool) {
+        -arg value: T;
+
+        return indexOf <- value .. >= 0;
+    }
+
+    public randomIndex (int) {
+        if count == 0 => return -1;
+        return Random.nextInt <- count;
+    }
+
+    public random (T?) {
+        idx: int = randomIndex;
+        if idx < 0 => return null;
+        return data[idx];
+    }
+
+    public shuffle {
+        i: int = count - 1;
+        while i > 0 do {
+            j: int = Random.nextInt <- (i + 1);
+            tmp: T = data[i];
+            data[i] = data[j];
+            data[j] = tmp;
+            i--;
+        }
+    }
+
+    public clear { count = 0; }
+    public iterator (Iterator<T>) => new ListIterator<T> <- this;
+    public stream (Stream<T>) {
+        arr: T[] = toArray;
+        return new Stream<T> <- arr, count;
+    }
+    public parallelStream (ParallelStream<T>) {
+        arr: T[] = toArray;
+        return new ParallelStream<T> <- arr, count;
+    }
+    public liveStream (LiveStream<T>) {
+        arr: T[] = toArray;
+        return new LiveStream<T> <- arr, count;
+    }
+    public parallelLiveStream (ParallelLiveStream<T>) {
+        arr: T[] = toArray;
+        return new ParallelLiveStream<T> <- arr, count;
+    }
+    destructor {}
+}
+
+// === ArrayDeque & DequeIterator ===
+
+/// Circular-buffer `Iterator<T>` used by `ArrayDeque<T>` to traverse elements in FIFO order.
+*no-gc
+public scoped class DequeIterator<T> {
+    contract this public Iterator<T>;
+    field data: T[];
+    field head: int;
+    field count: int;
+    field offset: int = 0;
+
+    constructor {
+        link -arg buf: T[];
+
+        -arg h: int;
+        -arg c: int;
+
+        data = buf;
+        head = h;
+        count = c;
+    }
+
+    public hasNext (bool) => offset < count;
+
+    public next (T) {
+        idx: int = (head + offset) % data.len;
+        offset = offset + 1;
+        return data[idx];
+    }
+
+    destructor {}
+}
+
+/// Resizable circular ring-buffer double-ended queue implementing `Deque<T>` with O(1) amortized `addFirst`/`addLast`/`pollFirst`/`pollLast`.
+*no-gc
+public scoped class ArrayDeque<T> {
+    contract this public Deque<T>;
+    scoped field data: T[] = new T[8];
+    field head: int = 0;
+    field count: int = 0;
+
+    constructor {
+        -arg initialCapacity: int = 8;
+
+        cap: int = initialCapacity;
+        if cap < 1 => cap = 1;
+        if cap != 8 => data = new T[cap];
+    }
+
+    grow {
+        cap: int = data.len;
+        if cap > 1073741823 => return;
+        nextData: T[] = new T[cap * 2];
+        if count > 0 {
+            rightLen: int = cap - head;
+            if rightLen >= count => Arrays.arraycopy <- data, head, nextData, 0, count; else {
+                Arrays.arraycopy <- data, head, nextData, 0, rightLen;
+                Arrays.arraycopy <- data, 0, nextData, rightLen, count - rightLen;
+            }
+        }
+        data = nextData;
+        head = 0;
+    }
+
+    public offer (bool) {
+        -arg value: T;
+
+        if count >= data.len => grow;
+        tail: int = (head + count) % data.len;
+        data[tail] = value;
+        count = count + 1;
+        return true;
+    }
+
+    public addFirst {
+        -arg value: T;
+
+        if count >= data.len => grow;
+        cap: int = data.len;
+        head = (head - 1 + cap) % cap;
+        data[head] = value;
+        count = count + 1;
+    }
+
+    public addLast {
+        -arg value: T;
+
+        offer <- value;
+    }
+
+    public poll (T?) {
+        if count == 0 => return null;
+        val: T = data[head];
+        head = (head + 1) % data.len;
+        count = count - 1;
+        return val;
+    }
+
+    public pollFirst (T?) => poll;
+
+    public pollLast (T?) {
+        if count == 0 => return null;
+        cap: int = data.len;
+        tailIdx: int = (head + count - 1) % cap;
+        val: T = data[tailIdx];
+        count = count - 1;
+        return val;
+    }
+
+    public peek (T?) {
+        if count == 0 => return null;
+        return data[head];
+    }
+
+    public peekFirst (T?) => peek;
+
+    public peekLast (T?) {
+        if count == 0 => return null;
+        cap: int = data.len;
+        return data[(head + count - 1) % cap];
+    }
+
+    public forEach {
+        -arg action: Consumer<T>;
+
+        cap: int = data.len;
+        for i in 0 ..< count => action.accept <- data[(head + i) % cap];
+    }
+
+    public size (int) => count;
+    public isEmpty (bool) => count == 0;
+
+    public contains (bool) {
+        -arg value: T;
+
+        cap: int = data.len;
+        for i in 0 ..< count => if data[(head + i) % cap].equals <- value => return true;
+        return false;
+    }
+
+    public random (T?) {
+        if count == 0 => return null;
+        offset: int = Random.nextInt <- count;
+        return data[(head + offset) % data.len];
+    }
+
+    public clear {
+        head = 0;
+        count = 0;
+    }
+
+    public iterator (Iterator<T>) => new DequeIterator<T> <- data, head, count;
+    destructor {}
+}
+
+// === HashSet & SetIterator ===
+
+/// `Iterator<T>` over occupied slots in an open-addressed `HashSet<T>`.
+*no-gc
+public scoped class SetIterator<T> {
+    contract this public Iterator<T>;
+    field keys: T[];
+    field states: int[];
+    field pos: int = 0;
+
+    constructor {
+        link -arg k: T[];
+
+        link -arg s: int[];
+        keys = k;
+        states = s;
+        advance;
+    }
+
+    advance {
+        while pos < states.len && states[pos] != 1 do => pos = pos + 1;
+    }
+
+    public hasNext (bool) => pos < states.len;
+
+    public next (T) {
+        item: T = keys[pos];
+        pos = pos + 1;
+        advance;
+        return item;
+    }
+
+    destructor {}
+}
+
+/// Open-addressed hash set with linear probing and tombstone deletion implementing `Set<T>`.
+/// Uses universal `.hashCode` and `.equals` and automatically rehashes when load factor reaches 75 percent.
+*no-gc
+public scoped class HashSet<T> {
+    contract this public Set<T>;
+    scoped field keys: T[] = new T[16];
+    scoped field states: int[] = new int[16];
+    field count: int = 0;
+    field used: int = 0;
+
+    constructor {
+        -arg initialCapacity: int = 16;
+
+        cap: int = initialCapacity;
+        if cap < 8 => cap = 8;
+        if cap != 16 {
+            keys = new T[cap];
+            states = new int[cap];
+        }
+    }
+
+    constructor {
+        link -arg other: Collection<T>;
+
+        cap: int = other.size * 2;
+        if cap < 16 => cap = 16;
+        if cap != 16 {
+            keys = new T[cap];
+            states = new int[cap];
+        }
+        for item in other => add <- copy item;
+    }
+
+    public addAll (bool) {
+        link -arg other: Collection<T>;
+
+        changed: bool = false;
+        for item in other => if add <- copy item => changed = true;
+        return changed;
+    }
+
+    public containsAll (bool) {
+        link -arg other: Collection<T>;
+
+        for item in other => if !(contains <- copy item) => return false;
+        return true;
+    }
+
+    public forEach {
+        -arg action: Consumer<T>;
+
+        for i in 0 ..< states.len => if states[i] == 1 => action.accept <- keys[i];
+    }
+
+    bucketIndex (int) {
+        -arg value: T;
+
+        -arg cap: int;
+        h: long = value.hashCode;
+        posH: long = h & 2147483647L;
+        return (posH % (cap as long)) as int;
+    }
+
+    rehash {
+        oldCap: int = keys.len;
+        newCap: int = oldCap;
+        if (count as long) * 4L >= (oldCap as long) * 3L {
+            if oldCap > 1073741823 => return;
+            newCap = oldCap * 2;
+        }
+        newKeys: T[] = new T[newCap];
+        newStates: int[] = new int[newCap];
+        newCount: int = 0;
+        for i in 0 ..< oldCap {
+            if states[i] == 1 {
+                k: T = keys[i];
+                idx: int = bucketIndex <- k, newCap;
+                for probe in 0 ..< newCap {
+                    if newStates[idx] != 1 => break;
+                    idx = (idx + 1) % newCap;
+                }
+                newKeys[idx] = k;
+                newStates[idx] = 1;
+                newCount = newCount + 1;
+            }
+        }
+        keys = newKeys;
+        states = newStates;
+        count = newCount;
+        used = newCount;
+    }
+
+    public add (bool) {
+        -arg value: T;
+
+        if ((used as long) + 1L) * 4L >= (keys.len as long) * 3L => rehash;
+        cap: int = keys.len;
+        idx: int = bucketIndex <- value, cap;
+        firstTomb: int = -1;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 {
+                if keys[idx].equals <- value => return false;
+            } else => if firstTomb < 0 => firstTomb = idx;
+            idx = (idx + 1) % cap;
+        }
+        target: int = idx;
+        if firstTomb >= 0 => target = firstTomb;
+        else => used = used + 1;
+        keys[target] = value;
+        states[target] = 1;
+        count = count + 1;
+        return true;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+
+        cap: int = keys.len;
+        idx: int = bucketIndex <- value, cap;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 && (keys[idx].equals <- value) => return true;
+            idx = (idx + 1) % cap;
+        }
+        return false;
+    }
+
+    public remove (bool) {
+        -arg value: T;
+
+        cap: int = keys.len;
+        idx: int = bucketIndex <- value, cap;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 && (keys[idx].equals <- value) {
+                states[idx] = 2;
+                count = count - 1;
+                return true;
+            }
+            idx = (idx + 1) % cap;
+        }
+        return false;
+    }
+
+    public size (int) => count;
+    public isEmpty (bool) => count == 0;
+
+    /// Returns a uniformly random element in O(1) expected time via rejection sampling,
+    /// falling back to a single scan over occupied slots when the table is sparse or heavily tombstoned.
+    public random (T?) {
+        if count == 0 => return null;
+        cap: int = states.len;
+        for attempt in 0 ..< 16 {
+            idx: int = Random.nextInt <- cap;
+            if states[idx] == 1 => return keys[idx];
+        }
+        target: int = Random.nextInt <- count;
+        seen: int = 0;
+        for i in 0 ..< cap {
+            if states[i] == 1 {
+                if seen == target => return keys[i];
+                seen++;
+            }
+        }
+        return null;
+    }
+
+    public clear {
+        for i in 0 ..< states.len => states[i] = 0;
+        count = 0;
+        used = 0;
+    }
+
+    public iterator (Iterator<T>) => new SetIterator<T> <- keys, states;
+
+    collectSetArray (T[]) {
+        arr: T[] = new T[count];
+        idx: int = 0;
+        for i in 0 ..< keys.len {
+            if states[i] == 1 {
+                arr[idx] = keys[i];
+                idx = idx + 1;
+            }
+        }
+        return arr;
+    }
+
+    public stream (Stream<T>) {
+        arr: T[] = collectSetArray;
+        return new Stream<T> <- arr, count;
+    }
+
+    public parallelStream (ParallelStream<T>) {
+        arr: T[] = collectSetArray;
+        return new ParallelStream<T> <- arr, count;
+    }
+
+    public liveStream (LiveStream<T>) {
+        arr: T[] = collectSetArray;
+        return new LiveStream<T> <- arr, count;
+    }
+
+    public parallelLiveStream (ParallelLiveStream<T>) {
+        arr: T[] = collectSetArray;
+        return new ParallelLiveStream<T> <- arr, count;
+    }
+
+    destructor {}
+}
+
+// === HashMap ===
+
+/// Open-addressed hash table with linear probing and tombstone deletion implementing `Map<K, V>`.
+/// Uses `.hashCode`/`.equals` for keys and provides `putIfAbsent`, `replace`, `keysList`, and `valuesList`.
+*no-gc
+public scoped class HashMap<K, V> {
+    contract this public Map<K, V>;
+    scoped field keys: K[] = new K[16];
+    scoped field vals: V[] = new V[16];
+    scoped field states: int[] = new int[16];
+    field count: int = 0;
+    field used: int = 0;
+
+    constructor {
+        -arg initialCapacity: int = 16;
+
+        cap: int = initialCapacity;
+        if cap < 8 => cap = 8;
+        if cap != 16 {
+            keys = new K[cap];
+            vals = new V[cap];
+            states = new int[cap];
+        }
+    }
+
+    public putIfAbsent (V?) {
+        -arg key: K;
+
+        -arg value: V;
+        existing: V? = get <- key;
+        if existing != null => return existing;
+        put <- key, value;
+        return null;
+    }
+
+    public replace (bool) {
+        -arg key: K;
+
+        -arg value: V;
+        if !(containsKey <- key) => return false;
+        put <- key, value;
+        return true;
+    }
+
+    public override keys (ArrayList<K>) {
+        res: ArrayList<K> = new ArrayList<K> <- count;
+        for i in 0 ..< states.len => if states[i] == 1 => res.add <- keys[i];
+        return res;
+    }
+
+    public valuesList (ArrayList<V>) {
+        res: ArrayList<V> = new ArrayList<V> <- count;
+        for i in 0 ..< states.len => if states[i] == 1 => res.add <- vals[i];
+        return res;
+    }
+
+    bucketIndex (int) {
+        -arg key: K;
+
+        -arg cap: int;
+        h: long = key.hashCode;
+        posH: long = h & 2147483647L;
+        return (posH % (cap as long)) as int;
+    }
+
+    rehash {
+        oldCap: int = keys.len;
+        newCap: int = oldCap;
+        if (count as long) * 4L >= (oldCap as long) * 3L {
+            if oldCap > 1073741823 => return;
+            newCap = oldCap * 2;
+        }
+        newKeys: K[] = new K[newCap];
+        newVals: V[] = new V[newCap];
+        newStates: int[] = new int[newCap];
+        newCount: int = 0;
+        for i in 0 ..< oldCap {
+            if states[i] == 1 {
+                k: K = keys[i];
+                v: V = vals[i];
+                idx: int = bucketIndex <- k, newCap;
+                for probe in 0 ..< newCap {
+                    if newStates[idx] != 1 => break;
+                    idx = (idx + 1) % newCap;
+                }
+                newKeys[idx] = k;
+                newVals[idx] = v;
+                newStates[idx] = 1;
+                newCount = newCount + 1;
+            }
+        }
+        keys = newKeys;
+        vals = newVals;
+        states = newStates;
+        count = newCount;
+        used = newCount;
+    }
+
+    public put {
+        -arg key: K;
+
+        -arg value: V;
+        if ((used as long) + 1L) * 4L >= (keys.len as long) * 3L => rehash;
+        cap: int = keys.len;
+        idx: int = bucketIndex <- key, cap;
+        firstTomb: int = -1;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 {
+                if keys[idx].equals <- key {
+                    vals[idx] = value;
+                    return;
+                }
+            } else => if firstTomb < 0 => firstTomb = idx;
+            idx = (idx + 1) % cap;
+        }
+        target: int = idx;
+        if firstTomb >= 0 => target = firstTomb;
+        else => used = used + 1;
+        keys[target] = key;
+        vals[target] = value;
+        states[target] = 1;
+        count = count + 1;
+    }
+
+    public get (V?) {
+        -arg key: K;
+
+        cap: int = keys.len;
+        idx: int = bucketIndex <- key, cap;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 && (keys[idx].equals <- key) => return vals[idx];
+            idx = (idx + 1) % cap;
+        }
+        return null;
+    }
+
+    public getOrDefault (V) {
+        -arg key: K;
+
+        -arg fallback: V;
+        cap: int = keys.len;
+        idx: int = bucketIndex <- key, cap;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 && (keys[idx].equals <- key) => return vals[idx];
+            idx = (idx + 1) % cap;
+        }
+        return fallback;
+    }
+
+    public containsKey (bool) {
+        -arg key: K;
+
+        cap: int = keys.len;
+        idx: int = bucketIndex <- key, cap;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 && (keys[idx].equals <- key) => return true;
+            idx = (idx + 1) % cap;
+        }
+        return false;
+    }
+
+    public remove (bool) {
+        -arg key: K;
+
+        cap: int = keys.len;
+        idx: int = bucketIndex <- key, cap;
+        for probe in 0 ..< cap {
+            if states[idx] == 0 => break;
+            if states[idx] == 1 && (keys[idx].equals <- key) {
+                states[idx] = 2;
+                count = count - 1;
+                return true;
+            }
+            idx = (idx + 1) % cap;
+        }
+        return false;
+    }
+
+    public size (int) => count;
+    public isEmpty (bool) => count == 0;
+
+    randomSlot (int) {
+        if count == 0 => return -1;
+        cap: int = states.len;
+        for attempt in 0 ..< 16 {
+            idx: int = Random.nextInt <- cap;
+            if states[idx] == 1 => return idx;
+        }
+        target: int = Random.nextInt <- count;
+        seen: int = 0;
+        for i in 0 ..< cap {
+            if states[i] == 1 {
+                if seen == target => return i;
+                seen++;
+            }
+        }
+        return -1;
+    }
+
+    public randomKey (K?) {
+        idx: int = randomSlot;
+        if idx < 0 => return null;
+        return keys[idx];
+    }
+
+    public randomValue (V?) {
+        idx: int = randomSlot;
+        if idx < 0 => return null;
+        return vals[idx];
+    }
+
+    public clear {
+        for i in 0 ..< states.len => states[i] = 0;
+        count = 0;
+        used = 0;
+    }
+
+    destructor {}
+}
+
+// === Stack ===
+
+/// LIFO stack backed by `ArrayList<T>` providing `push`, `pop`, `peek`, and 1-based `search`.
+*no-gc
+public scoped class Stack<T> {
+    contract this public Iterable<T>;
+    scoped field buf: ArrayList<T> = new ArrayList<T>;
+
+    constructor {
+        -arg initialCapacity: int = 8;
+
+        if initialCapacity > 8 => buf.ensureCapacity <- initialCapacity;
+    }
+
+    public push {
+        -arg value: T;
+
+        buf.add <- value;
+    }
+
+    public pop (T) => buf.removeAt <- buf.size - 1;
+
+    public peek (T) => buf.get <- buf.size - 1;
+
+    public search (int) {
+        -arg value: T;
+
+        idx: int = buf.lastIndexOf <- value;
+        if idx < 0 => return -1;
+        return buf.size - idx;
+    }
+
+    public size (int) => buf.size;
+    public isEmpty (bool) => buf.isEmpty;
+    public random (T?) => buf.random;
+    public clear { buf.clear; }
+    public iterator (Iterator<T>) => buf.iterator;
+    destructor {}
+}
+
+// === Thread-Safe Concurrent Collections ===
+
+/// Thread-safe `List<T>` wrapper protecting an internal `ArrayList<T>` with a `MutexLock`.
+*no-gc
+public scoped class ConcurrentList<T> {
+    contract this public List<T>;
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field inner: ArrayList<T> = new ArrayList<T>;
+
+    constructor {
+        -arg initialCapacity: int = 8;
+
+        if initialCapacity > 8 => inner.ensureCapacity <- initialCapacity;
+    }
+
+    public add {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        inner.add <- value;
+    }
+
+    public get (T) {
+        -arg index: int;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.get <- index;
+    }
+
+    public set {
+        -arg index: int;
+
+        -arg value: T;
+        guard.acquire;
+        defer always { guard.release; }
+        inner.set <- index, value;
+    }
+
+    public removeAt (T) {
+        -arg index: int;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.removeAt <- index;
+    }
+
+    public size (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.size;
+    }
+
+    public isEmpty (bool) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.isEmpty;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.contains <- value;
+    }
+
+    public randomIndex (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.randomIndex;
+    }
+
+    public random (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.random;
+    }
+
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+        inner.clear;
+    }
+
+    public iterator (Iterator<T>) => new ListIterator<T> <- this;
+    destructor {}
+}
+
+/// Thread-safe `Set<T>` wrapper protecting an internal `HashSet<T>` with a `MutexLock`.
+*no-gc
+public scoped class ConcurrentSet<T> {
+    contract this public Set<T>;
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field inner: HashSet<T> = new HashSet<T>;
+
+    constructor {
+        -arg initialCapacity: int = 16;
+
+        if initialCapacity != 16 => inner = new HashSet<T> <- initialCapacity;
+    }
+
+    public add (bool) {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.add <- value;
+    }
+
+    public remove (bool) {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.remove <- value;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.contains <- value;
+    }
+
+    public size (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.size;
+    }
+
+    public isEmpty (bool) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.isEmpty;
+    }
+
+    public random (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.random;
+    }
+
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+        inner.clear;
+    }
+
+    public iterator (Iterator<T>) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.iterator;
+    }
+
+    destructor {}
+}
+
+/// Thread-safe `Map<K, V>` wrapper protecting an internal `HashMap<K, V>` with a `MutexLock`.
+*no-gc
+public scoped class ConcurrentMap<K, V> {
+    contract this public Map<K, V>;
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field inner: HashMap<K, V> = new HashMap<K, V>;
+
+    constructor {
+        -arg initialCapacity: int = 16;
+
+        if initialCapacity != 16 => inner = new HashMap<K, V> <- initialCapacity;
+    }
+
+    public override keys (ArrayList<K>) {
+        guard.acquire;
+        defer always { guard.release; }
+        return fun inner.keys;
+    }
+
+    public put {
+        -arg key: K;
+
+        -arg value: V;
+        guard.acquire;
+        defer always { guard.release; }
+        inner.put <- key, value;
+    }
+
+    public get (V?) {
+        -arg key: K;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.get <- key;
+    }
+
+    public getOrDefault (V) {
+        -arg key: K;
+
+        -arg fallback: V;
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.getOrDefault <- key, fallback;
+    }
+
+    public containsKey (bool) {
+        -arg key: K;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.containsKey <- key;
+    }
+
+    public remove (bool) {
+        -arg key: K;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.remove <- key;
+    }
+
+    public size (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.size;
+    }
+
+    public isEmpty (bool) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.isEmpty;
+    }
+
+    public randomKey (K?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.randomKey;
+    }
+
+    public randomValue (V?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.randomValue;
+    }
+
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+        inner.clear;
+    }
+
+    destructor {}
+}
+
+/// Thread-safe `Deque<T>` wrapper protecting an internal `ArrayDeque<T>` with a `MutexLock`.
+*no-gc
+public scoped class ConcurrentQueue<T> {
+    contract this public Deque<T>;
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field inner: ArrayDeque<T> = new ArrayDeque<T>;
+
+    constructor {
+        -arg initialCapacity: int = 8;
+
+        if initialCapacity != 8 => inner = new ArrayDeque<T> <- initialCapacity;
+    }
+
+    public offer (bool) {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.offer <- value;
+    }
+
+    public addFirst {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        inner.addFirst <- value;
+    }
+
+    public addLast {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        inner.addLast <- value;
+    }
+
+    public poll (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.poll;
+    }
+
+    public pollFirst (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.pollFirst;
+    }
+
+    public pollLast (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.pollLast;
+    }
+
+    public peek (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.peek;
+    }
+
+    public peekFirst (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.peekFirst;
+    }
+
+    public peekLast (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.peekLast;
+    }
+
+    public size (int) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.size;
+    }
+
+    public isEmpty (bool) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.isEmpty;
+    }
+
+    public contains (bool) {
+        -arg value: T;
+
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.contains <- value;
+    }
+
+    public random (T?) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.random;
+    }
+
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+        inner.clear;
+    }
+
+    public iterator (Iterator<T>) {
+        guard.acquire;
+        defer always { guard.release; }
+        return inner.iterator;
+    }
+
+    destructor {}
+}

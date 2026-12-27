@@ -1,0 +1,2 @@
+/usr/bin/ar qc libfeyrn-vm.a "CMakeFiles/feyrn-vm.dir/libs/feyrn-vm/src/Vm.cpp.o"
+/usr/bin/ranlib libfeyrn-vm.a

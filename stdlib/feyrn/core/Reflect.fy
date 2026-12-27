@@ -1,0 +1,358 @@
+namespace feyrn.core;
+
+/// Visibility access modifier levels supported in Feyrn (`PUBLIC`, `PRIVATE`, `PROTECTED`, `PACKAGE_PROTECTED`, `PROJECT_PROTECTED`, `API_PROTECTED`).
+*no-gc
+public enum Access {
+    PUBLIC;
+    PRIVATE;
+    PROTECTED;
+    PACKAGE_PROTECTED;
+    PROJECT_PROTECTED;
+    API_PROTECTED;
+}
+
+/// Three-color memory classification (`SAFE`, `SCOPED`, `MANUAL`, `ARENA`, `VALUE`).
+*no-gc
+public enum MemoryColor {
+    VALUE;
+    SAFE;
+    SCOPED;
+    MANUAL;
+    ARENA;
+    BORROW_LINK;
+}
+
+/// Execution condition for `defer` blocks (`ALWAYS`, `EXCEPTION`, `RETURN`).
+*no-gc
+public enum DeferKind {
+    ALWAYS;
+    RETURN;
+    EXCEPTION;
+}
+
+/// Compilation and execution backend mode configured in `props.fy` (`VM`, `JIT`, `AOT`).
+*no-gc
+public enum TargetMode {
+    VM;
+    JIT;
+    AOT;
+}
+
+/// Program entry-point (`startProgram`) return status / runtime request.
+*no-gc
+public enum ProgramRequest {
+    NONE;
+    OK;
+    EXIT_OK;
+    EXIT_ERROR;
+    RESTART;
+    KEEP_ALIVE;
+    RELOAD_CONFIG;
+}
+
+/// Marker base contract implemented by all Feyrn `*mark` types.
+public contract Mark {}
+
+/// Shared read-only reflection base contract for both compile-time `CompileTarget` and runtime reflection targets.
+public contract ReflectTarget {
+    embody name (string);
+    embody markCount (int);
+    embody hasMark (bool) {
+        -arg markName: string;
+    }
+    embody hasMark (bool) {
+        -arg markType: Class;
+    }
+    embody getMark (Mark?) {
+        -arg markName: string;
+    }
+    embody getMark (Mark?) {
+        -arg markType: Class;
+    }
+    embody getMarks (Mark[]);
+    embody getMarks (Mark[]) {
+        -arg markType: Class;
+    }
+}
+
+/// Shared read-only metadata contract describing a method parameter (`type`, `memoryColor`, `isLink`, `isProvided`).
+public contract ParamMeta {
+    contract this public ReflectTarget;
+
+    embody type (Class);
+    embody typeName (string);
+    embody memoryColor (MemoryColor);
+    embody isLock (bool);
+    embody isLink (bool);
+    embody isProvided (bool);
+    embody hasDefault (bool);
+}
+
+/// Shared read-only metadata contract describing a class or frame field (`type`, `access`, `memoryColor`, `isChain`).
+public contract FieldMeta {
+    contract this public ReflectTarget;
+
+    embody ownerClass (Class);
+    embody type (Class);
+    embody typeName (string);
+    embody access (Access);
+    embody memoryColor (MemoryColor);
+    embody isLock (bool);
+    embody isEmbody (bool);
+    embody isClassManage (bool);
+    embody isChain (bool);
+    embody hasInitializer (bool);
+}
+
+/// Shared read-only metadata contract describing a method signature (`returnType`, `params`, `access`, `isLazy`).
+public contract MethodMeta {
+    contract this public ReflectTarget;
+
+    embody ownerClass (Class);
+    embody returnType (Class);
+    embody returnTypeName (string);
+    embody access (Access);
+    embody unifier (string);
+    embody paramCount (int);
+    embody params (ParamMeta[]);
+    embody isLock (bool);
+    embody isEmbody (bool);
+    embody isClassManage (bool);
+    embody isNoGc (bool);
+    embody isAsync (bool);
+    embody isLazy (bool);
+    embody isConstructor (bool);
+    embody isDestructor (bool);
+}
+
+/// Shared read-only metadata contract describing a type (`fqn`, `fields`, `methods`, `isClass`, `isFrame`, `isContract`, `isUnion`).
+public contract TypeMeta {
+    contract this public ReflectTarget;
+
+    embody fqn (string);
+    embody namespaceName (string);
+    embody access (Access);
+    embody fields (FieldMeta[]);
+    embody methods (MethodMeta[]);
+    embody constructors (MethodMeta[]);
+    embody parents (TypeMeta[]);
+    embody contracts (TypeMeta[]);
+    embody fieldCount (int);
+    embody methodCount (int);
+    embody hasField (bool) {
+        -arg fieldName: string;
+    }
+    embody hasMethod (bool) {
+        -arg methodName: string;
+    }
+    embody getField (FieldMeta?) {
+        -arg fieldName: string;
+    }
+    embody getMethod (MethodMeta?) {
+        -arg methodName: string;
+    }
+    embody getMethods (MethodMeta[]) {
+        -arg methodName: string;
+    }
+    embody isFrame (bool);
+    embody isContract (bool);
+    embody isEnum (bool);
+    embody isSealed (bool);
+    embody isAbstract (bool);
+    embody isPacked (bool);
+    embody isLock (bool);
+    embody isNoGc (bool);
+    embody isPrimitive (bool);
+    embody sizeOf (int);
+}
+
+*no-gc
+public lock class RuntimeParam {
+    contract this public ParamMeta;
+
+    public override name (string) => "";
+    public override markCount (int) => 0;
+    public override hasMark (bool) { -arg markName: string; return false; }
+    public override hasMark (bool) { -arg markType: Class; return false; }
+    public override getMark (Mark?) { -arg markName: string; return null; }
+    public override getMark (Mark?) { -arg markType: Class; return null; }
+    public override getMarks (Mark[]) => [];
+    public override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    public override type (Class) => classOf(none);
+    public override typeName (string) => "";
+    public override memoryColor (MemoryColor) => MemoryColor.SAFE;
+    public override isLock (bool) => false;
+    public override isLink (bool) => false;
+    public override isProvided (bool) => false;
+    public override hasDefault (bool) => false;
+}
+
+*no-gc
+public lock class RuntimeField {
+    contract this public FieldMeta;
+
+    public override name (string) => "";
+    public override markCount (int) => 0;
+    public override hasMark (bool) { -arg markName: string; return false; }
+    public override hasMark (bool) { -arg markType: Class; return false; }
+    public override getMark (Mark?) { -arg markName: string; return null; }
+    public override getMark (Mark?) { -arg markType: Class; return null; }
+    public override getMarks (Mark[]) => [];
+    public override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    public override ownerClass (Class) => classOf(none);
+    public override type (Class) => classOf(none);
+    public override typeName (string) => "";
+    public override access (Access) => Access.PUBLIC;
+    public override memoryColor (MemoryColor) => MemoryColor.SAFE;
+    public override isLock (bool) => false;
+    public override isEmbody (bool) => false;
+    public override isClassManage (bool) => false;
+    public override isChain (bool) => false;
+    public override hasInitializer (bool) => false;
+    public getValue (any?) { -arg target: any; return null; }
+    public setValue (bool) { -arg target: any; -arg value: any?; return false; }
+    public getString (string) { -arg target: any; return ""; }
+    public setString (bool) { -arg target: any; -arg value: string; return false; }
+}
+
+*no-gc
+public lock class RuntimeMethod {
+    contract this public MethodMeta;
+
+    public override name (string) => "";
+    public override markCount (int) => 0;
+    public override hasMark (bool) { -arg markName: string; return false; }
+    public override hasMark (bool) { -arg markType: Class; return false; }
+    public override getMark (Mark?) { -arg markName: string; return null; }
+    public override getMark (Mark?) { -arg markType: Class; return null; }
+    public override getMarks (Mark[]) => [];
+    public override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    public override ownerClass (Class) => classOf(none);
+    public override returnType (Class) => classOf(none);
+    public override returnTypeName (string) => "";
+    public override access (Access) => Access.PUBLIC;
+    public override unifier (string) => "0";
+    public override paramCount (int) => 0;
+    public override params (RuntimeParam[]) => [];
+    public override isLock (bool) => false;
+    public override isEmbody (bool) => false;
+    public override isClassManage (bool) => false;
+    public override isNoGc (bool) => false;
+    public override isAsync (bool) => false;
+    public override isLazy (bool) => false;
+    public override isConstructor (bool) => false;
+    public override isDestructor (bool) => false;
+    public newInstance (any?) { -arg args: any[]; return null; }
+    public invoke (any?) { -arg target: any?; -arg args: any[] = []; return null; }
+    public invokeStr (any?) { -arg target: any?; -arg arg0: string; return null; }
+    public invokeReturnStr (string) { -arg target: any?; -arg args: any[] = []; return ""; }
+}
+
+*no-gc
+public lock class Class {
+    contract this public TypeMeta;
+
+    public override name (string) => "";
+    public override markCount (int) => 0;
+    public override hasMark (bool) { -arg markName: string; return false; }
+    public override hasMark (bool) { -arg markType: Class; return false; }
+    public override getMark (Mark?) { -arg markName: string; return null; }
+    public override getMark (Mark?) { -arg markType: Class; return null; }
+    public override getMarks (Mark[]) => [];
+    public override getMarks (Mark[]) { -arg markType: Class; return []; }
+
+    public override fqn (string) => "";
+    public override namespaceName (string) => "";
+    public override access (Access) => Access.PUBLIC;
+    public override fields (RuntimeField[]) => [];
+    public override methods (RuntimeMethod[]) => [];
+    public override constructors (RuntimeMethod[]) => [];
+    public override parents (Class[]) => [];
+    public override contracts (Class[]) => [];
+    public override fieldCount (int) => 0;
+    public override methodCount (int) => 0;
+    public override hasField (bool) { -arg fieldName: string; return false; }
+    public override hasMethod (bool) { -arg methodName: string; return false; }
+    public override getField (RuntimeField?) { -arg fieldName: string; return null; }
+    public override getMethod (RuntimeMethod?) { -arg methodName: string; return null; }
+    public override getMethods (RuntimeMethod[]) { -arg methodName: string; return []; }
+    public override isFrame (bool) => false;
+    public override isContract (bool) => false;
+    public override isEnum (bool) => false;
+    public override isSealed (bool) => false;
+    public override isAbstract (bool) => false;
+    public override isPacked (bool) => false;
+    public override isLock (bool) => false;
+    public override isNoGc (bool) => false;
+    public override isPrimitive (bool) => false;
+    public override sizeOf (int) => 0;
+
+    public nullable (Class) => this;
+    public array (Class) => this;
+    public exceptional (Class) => this;
+    public exact (Class) => this;
+    public or (Class) { -arg other: Class; return this; }
+    public atPhase (Class) { -arg phaseNames: string[]; return this; }
+
+    public isNullable (bool) => false;
+    public isArray (bool) => false;
+    public isExceptional (bool) => false;
+    public isExact (bool) => false;
+    public isUnion (bool) => false;
+    public isTuple (bool) => false;
+    public isPhased (bool) => false;
+    public innerType (Class?) => null;
+    public elementTypes (Class[]) => [];
+    public equals (bool) { -arg other: Class; return false; }
+
+    public fieldsWithMark (RuntimeField[]) { -arg markType: Class; return []; }
+    public methodsWithMark (RuntimeMethod[]) { -arg markType: Class; return []; }
+    public newInstance (any?) => null;
+
+    /// Creates a dynamic runtime prototype implementing this contract or extending this abstract class,
+    /// dispatching every abstract/virtual method call to `handler.invoke(methodName, rawArgs, strArgs)`.
+    /// Returns `null` if this type is not a `contract` or `abstract class`.
+    public newPrototype (any?) {
+        -arg handler: PrototypeHandler;
+        return null;
+    }
+}
+
+public lambda-contract PrototypeHandler {
+    embody invoke (any?) {
+        -arg methodName: string;
+        -arg rawArgs: any[];
+        -arg strArgs: string[];
+    }
+}
+
+*no-gc
+public lock class Types {
+    public class-manage tuple (Class) {
+        -arg elemTypes: Class[];
+        return classOf(none);
+    }
+
+    public class-manage bit (Class) {
+        -arg width: int;
+        return classOf(int);
+    }
+
+    public class-manage sbit (Class) {
+        -arg width: int;
+        return classOf(int);
+    }
+
+    public class-manage classesWithMark (Class[]) {
+        -arg markType: Class;
+        return [];
+    }
+
+    public class-manage forName (Class?) {
+        -arg name: string;
+        return null;
+    }
+}

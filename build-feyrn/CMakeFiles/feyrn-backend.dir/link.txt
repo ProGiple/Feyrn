@@ -1,0 +1,2 @@
+/usr/bin/ar qc libfeyrn-backend.a "CMakeFiles/feyrn-backend.dir/libs/feyrn-backend/src/JitEngine.cpp.o" "CMakeFiles/feyrn-backend.dir/libs/feyrn-backend/src/LlvmAotEmitter.cpp.o" "CMakeFiles/feyrn-backend.dir/libs/feyrn-backend/src/CrossToolchain.cpp.o"
+/usr/bin/ranlib libfeyrn-backend.a

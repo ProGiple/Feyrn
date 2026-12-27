@@ -1,6 +1,6 @@
-# Kinet
+# Feyrn
 
-> Kinet is a statically typed, compiled and VM-hosted programming language (`.kn` files) with flow-style method calls (`obj.method <- arg1, arg2;`), deterministic + tri-color GC memory management (`safe`, `scoped`, `manual`, `arena`), compile-time `mark-processor` metaprogramming, and VM / JIT / LLVM AOT backends.
+> Feyrn is a statically typed, compiled and VM-hosted programming language (`.fy` files) with flow-style method calls (`obj.method <- arg1, arg2;`), deterministic + tri-color GC memory management (`safe`, `scoped`, `manual`, `arena`), compile-time `mark-processor` metaprogramming, and VM / JIT / LLVM AOT backends.
 
 ## Critical Syntax Rules (Read First!)
 
@@ -10,7 +10,7 @@
    - Parentheses `()` are ONLY for grouping expressions, tuples, return type lists `(int)`, lambdas, and intrinsics (`classOf(...)`, `wordOf(...)`, `nameOf(...)`, `sizeOf(...)`).
 2. **Parameters & Locals:**
    - Parameters use `-arg name: Type;` inside the method body:
-     ```kinet
+     ```feyrn
      public add (int) {
          -arg a: int;
          -arg b: int;
@@ -34,9 +34,9 @@
    - `arena <bytes> { ... }`: bump-pointer region allocation.
    - `*no-gc` mark on a class/method forbids GC allocations and safepoints.
 
-## Project Configuration (`props.kn`)
+## Project Configuration (`props.fy`)
 
-```kinet
+```feyrn
 props ProjectProps {
     prop targetMode { link -arg m: any; m = TargetMode.VM; }
     prop repositories { link -arg list: string[]; list = ["github:myorg"]; }
@@ -52,26 +52,26 @@ props ProjectProps {
 }
 ```
 
-## Standard Library (`stdlib/kinet/`)
+## Standard Library (`stdlib/feyrn/`)
 
-- `kinet.core`: `Console`, `Exceptions`, `Concurrency`, `Functional`, `Marks`, `Processors`, `Reflect`, `CompileTargets`
-- `kinet.io`: `File` (`File.readText`, `File.writeText`, `File.exists`, `Path`)
-- `kinet.net.http`: `HttpClient`, `HttpRequest`, `HttpResponse`, `HttpServer`
-- `kinet.util`: `ArrayList<T>`, `HashMap<K, V>`, `HashSet<T>`, `Arrays`, `Json`, `Math`, `Time`
+- `feyrn.core`: `Console`, `Exceptions`, `Concurrency`, `Functional`, `Marks`, `Processors`, `Reflect`, `CompileTargets`
+- `feyrn.io`: `File` (`File.readText`, `File.writeText`, `File.exists`, `Path`)
+- `feyrn.net.http`: `HttpClient`, `HttpRequest`, `HttpResponse`, `HttpServer`
+- `feyrn.util`: `ArrayList<T>`, `HashMap<K, V>`, `HashSet<T>`, `Arrays`, `Json`, `Math`, `Time`
 
-## CLI (`kn`)
+## CLI (`fy`)
 
-- `kn init [dir]` — scaffold `props.kn`, `src/main.kn`, `AGENTS.md`, `.gitignore`
-- `kn run <file.kn> [--vm|--jit|--aot] [--entry Class::main] [-- args...]` — run program
-- `kn build <file.kn> [--aot|--emit-llvm] [-o path]` — compile to `.kbc` or native executable
-- `kn check <file.kn> [--diag=compact|normal|learn]` — typecheck without executing
-- `kn install [props.kn|dir] [--update|-u]` — fetch GitHub/Git dependencies into `.kinet/deps/`
-- `kn doc [symbol_or_module]` — inspect stdlib classes, methods, and docstrings
-- `kn clean [dir] [--all]` — clean build artifacts (and `.kinet/deps/` with `--all`)
-- `kn --explain <E1001>` — detailed explanation of a compiler diagnostic
+- `fy init [dir]` — scaffold `props.fy`, `src/main.fy`, `AGENTS.md`, `.gitignore`
+- `fy run <file.fy> [--vm|--jit|--aot] [--entry Class::main] [-- args...]` — run program
+- `fy build <file.fy> [--aot|--emit-llvm] [-o path]` — compile to `.fbc` or native executable
+- `fy check <file.fy> [--diag=compact|normal|learn]` — typecheck without executing
+- `fy install [props.fy|dir] [--update|-u]` — fetch GitHub/Git dependencies into `.feyrn/deps/`
+- `fy doc [symbol_or_module]` — inspect stdlib classes, methods, and docstrings
+- `fy clean [dir] [--all]` — clean build artifacts (and `.feyrn/deps/` with `--all`)
+- `fy --explain <E1001>` — detailed explanation of a compiler diagnostic
 
 ## Documentation & Examples
 
 - Full Language Specification: `Specification.md`
 - Project Roadmap: `ROADMAP.md`
-- Examples: `examples/props.kn`, `examples/kinet_cli_app.kn`, `examples/http_check.kn`
+- Examples: `examples/props.fy`, `examples/feyrn_cli_app.fy`, `examples/http_check.fy`

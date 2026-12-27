@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Kinet Toolchain Installer & Version Manager (Linux / macOS)
+# Feyrn Toolchain Installer & Version Manager (Linux / macOS)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/ProGiple/Kinet/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/ProGiple/Feyrn/main/scripts/install.sh | bash
 #   ./scripts/install.sh [options]
 
-KINET_HOME="${KINET_HOME:-$HOME/.kinet}"
-KINET_REPO="${KINET_REPO:-ProGiple/Kinet}"
-KINET_VERSION="${KINET_VERSION:-}"
+FEYRN_HOME="${FEYRN_HOME:-$HOME/.feyrn}"
+FEYRN_REPO="${FEYRN_REPO:-ProGiple/Feyrn}"
+FEYRN_VERSION="${FEYRN_VERSION:-}"
 FORCE_SOURCE=0
 MODIFY_PATH=1
 ACTIVATE=1
@@ -23,16 +23,16 @@ NO_PATH_EXPLICIT=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --prefix)
-      KINET_HOME="$2"
+      FEYRN_HOME="$2"
       PREFIX_EXPLICIT=1
       shift 2
       ;;
     --repo)
-      KINET_REPO="$2"
+      FEYRN_REPO="$2"
       shift 2
       ;;
     --version)
-      KINET_VERSION="$2"
+      FEYRN_VERSION="$2"
       VERSION_EXPLICIT=1
       shift 2
       ;;
@@ -78,24 +78,24 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<EOF
-Kinet Toolchain Installer & Version Manager (Linux / macOS)
+Feyrn Toolchain Installer & Version Manager (Linux / macOS)
 Options:
-  --prefix <dir>       Base install directory (default: \$HOME/.kinet)
-  --repo <o/r>         GitHub repository (default: ProGiple/Kinet)
+  --prefix <dir>       Base install directory (default: \$HOME/.feyrn)
+  --repo <o/r>         GitHub repository (default: ProGiple/Feyrn)
   --version <tag>      Specific release tag to install (e.g. v1.7.0)
   --source             Build from source instead of downloading a prebuilt release
   --no-path            Do not modify shell rc files or ~/.local/bin
   --no-activate        Install side-by-side without switching 'current'
   --vscode             Link the VS Code extension when installing from a local repo
   -y, --yes            Skip interactive setup wizard and use defaults
-  --list               List installed Kinet versions
+  --list               List installed Feyrn versions
   --use <ver>          Switch active 'current' version to an installed version
   --uninstall [<ver>]  Remove a specific version, or all versions if omitted
 EOF
       exit 0
       ;;
     *)
-      echo "[kinet] Unknown option: $1" >&2
+      echo "[feyrn] Unknown option: $1" >&2
       exit 1
       ;;
   esac
@@ -109,8 +109,8 @@ normalize_ver() {
 }
 
 validate_home() {
-  if [[ -z "$KINET_HOME" || "$KINET_HOME" == "/" ]]; then
-    echo "[kinet] Error: unsafe KINET_HOME='$KINET_HOME'" >&2
+  if [[ -z "$FEYRN_HOME" || "$FEYRN_HOME" == "/" ]]; then
+    echo "[feyrn] Error: unsafe FEYRN_HOME='$FEYRN_HOME'" >&2
     exit 1
   fi
 }
@@ -144,45 +144,45 @@ has_tty() {
 
 update_current_link() {
   local ver="$1"
-  local target="$KINET_HOME/versions/$ver"
+  local target="$FEYRN_HOME/versions/$ver"
   if [[ ! -d "$target" ]]; then
-    echo "[kinet] Error: version '$ver' is not installed in $KINET_HOME/versions" >&2
+    echo "[feyrn] Error: version '$ver' is not installed in $FEYRN_HOME/versions" >&2
     exit 1
   fi
-  ln -sfn "$target" "$KINET_HOME/current"
-  echo "[kinet] Active version set to ${C_GREEN}${ver}${C_RESET} ($KINET_HOME/current -> $target)"
+  ln -sfn "$target" "$FEYRN_HOME/current"
+  echo "[feyrn] Active version set to ${C_GREEN}${ver}${C_RESET} ($FEYRN_HOME/current -> $target)"
 }
 
 update_shell_path() {
-  local cur_bin="$KINET_HOME/current/bin"
-  local cur_stdlib="$KINET_HOME/current/stdlib"
+  local cur_bin="$FEYRN_HOME/current/bin"
+  local cur_stdlib="$FEYRN_HOME/current/stdlib"
   mkdir -p "$HOME/.local/bin"
-  if [[ -x "$cur_bin/kn" ]]; then
-    ln -sf "$cur_bin/kn" "$HOME/.local/bin/kn"
+  if [[ -x "$cur_bin/fy" ]]; then
+    ln -sf "$cur_bin/fy" "$HOME/.local/bin/fy"
   fi
   for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
     if [[ -f "$rc" ]]; then
-      if ! grep -q "KINET_HOME=" "$rc" 2>/dev/null; then
+      if ! grep -q "FEYRN_HOME=" "$rc" 2>/dev/null; then
         cat >> "$rc" <<EOF
 
-# Kinet toolchain
-export KINET_HOME="$KINET_HOME"
-export KINET_STDLIB_DIR="\$KINET_HOME/current/stdlib"
-export PATH="\$KINET_HOME/current/bin:\$PATH"
+# Feyrn toolchain
+export FEYRN_HOME="$FEYRN_HOME"
+export FEYRN_STDLIB_DIR="\$FEYRN_HOME/current/stdlib"
+export PATH="\$FEYRN_HOME/current/bin:\$PATH"
 EOF
       fi
     fi
   done
-  echo "[kinet] Linked $HOME/.local/bin/kn -> $cur_bin/kn"
+  echo "[feyrn] Linked $HOME/.local/bin/fy -> $cur_bin/fy"
 }
 
 list_installed() {
-  local versions_dir="$KINET_HOME/versions"
+  local versions_dir="$FEYRN_HOME/versions"
   local active=""
-  if [[ -L "$KINET_HOME/current" ]]; then
-    active="$(basename "$(readlink "$KINET_HOME/current")")"
+  if [[ -L "$FEYRN_HOME/current" ]]; then
+    active="$(basename "$(readlink "$FEYRN_HOME/current")")"
   fi
-  echo "${C_BOLD}Installed Kinet versions in $KINET_HOME/versions:${C_RESET}"
+  echo "${C_BOLD}Installed Feyrn versions in $FEYRN_HOME/versions:${C_RESET}"
   if [[ ! -d "$versions_dir" ]]; then
     echo "  (none)"
     return 0
@@ -221,18 +221,18 @@ fi
 if [[ "$ACTION" == "uninstall" ]]; then
   if [[ -n "$ACTION_ARG" ]]; then
     target_ver="$(normalize_ver "$ACTION_ARG")"
-    rm -rf "$KINET_HOME/versions/$target_ver"
-    echo "[kinet] Removed version $target_ver from $KINET_HOME/versions"
-    if [[ -L "$KINET_HOME/current" && "$(basename "$(readlink "$KINET_HOME/current")")" == "$target_ver" ]]; then
-      rm -f "$KINET_HOME/current"
-      echo "[kinet] Cleared active 'current' link (was pointing to $target_ver)"
+    rm -rf "$FEYRN_HOME/versions/$target_ver"
+    echo "[feyrn] Removed version $target_ver from $FEYRN_HOME/versions"
+    if [[ -L "$FEYRN_HOME/current" && "$(basename "$(readlink "$FEYRN_HOME/current")")" == "$target_ver" ]]; then
+      rm -f "$FEYRN_HOME/current"
+      echo "[feyrn] Cleared active 'current' link (was pointing to $target_ver)"
     fi
   else
-    rm -rf "$KINET_HOME/versions" "$KINET_HOME/current" "$KINET_HOME/bin/kn" "$KINET_HOME/stdlib"
-    if [[ -L "$HOME/.local/bin/kn" ]]; then
-      rm -f "$HOME/.local/bin/kn"
+    rm -rf "$FEYRN_HOME/versions" "$FEYRN_HOME/current" "$FEYRN_HOME/bin/fy" "$FEYRN_HOME/stdlib"
+    if [[ -L "$HOME/.local/bin/fy" ]]; then
+      rm -f "$HOME/.local/bin/fy"
     fi
-    echo "[kinet] Removed Kinet versions from $KINET_HOME"
+    echo "[feyrn] Removed Feyrn versions from $FEYRN_HOME"
   fi
   exit 0
 fi
@@ -246,7 +246,7 @@ if [[ -n "$SCRIPT_SOURCE" && -f "$SCRIPT_SOURCE" ]]; then
 fi
 
 IS_LOCAL_REPO=0
-if [[ -n "$REPO_ROOT" && -f "$REPO_ROOT/CMakeLists.txt" && -d "$REPO_ROOT/stdlib/kinet" ]]; then
+if [[ -n "$REPO_ROOT" && -f "$REPO_ROOT/CMakeLists.txt" && -d "$REPO_ROOT/stdlib/feyrn" ]]; then
   IS_LOCAL_REPO=1
 fi
 
@@ -405,7 +405,7 @@ select_menu() {
         ;;
       q|Q)
         echo "" >/dev/tty
-        echo "[kinet] Cancelled." >/dev/tty
+        echo "[feyrn] Cancelled." >/dev/tty
         exit 0
         ;;
     esac
@@ -537,7 +537,7 @@ select_multi_menu() {
         ;;
       q|Q)
         echo "" >/dev/tty
-        echo "[kinet] Cancelled." >/dev/tty
+        echo "[feyrn] Cancelled." >/dev/tty
         exit 0
         ;;
     esac
@@ -552,12 +552,12 @@ detect_existing_versions() {
   EXISTING_VERS=()
   EXISTING_LABELS=()
   local active=""
-  if [[ -L "$KINET_HOME/current" ]]; then
-    active="$(basename "$(readlink "$KINET_HOME/current")")"
+  if [[ -L "$FEYRN_HOME/current" ]]; then
+    active="$(basename "$(readlink "$FEYRN_HOME/current")")"
   fi
-  if [[ -d "$KINET_HOME/versions" ]]; then
+  if [[ -d "$FEYRN_HOME/versions" ]]; then
     local d name
-    for d in "$KINET_HOME/versions"/*; do
+    for d in "$FEYRN_HOME/versions"/*; do
       [[ -d "$d" ]] || continue
       name="$(basename "$d")"
       EXISTING_VERS+=("$name")
@@ -568,9 +568,9 @@ detect_existing_versions() {
       fi
     done
   fi
-  if [[ -f "$KINET_HOME/bin/kn" || -L "$KINET_HOME/bin/kn" ]]; then
+  if [[ -f "$FEYRN_HOME/bin/fy" || -L "$FEYRN_HOME/bin/fy" ]]; then
     EXISTING_VERS+=("__legacy__")
-    EXISTING_LABELS+=("Legacy install ($KINET_HOME/bin/kn)")
+    EXISTING_LABELS+=("Legacy install ($FEYRN_HOME/bin/fy)")
   fi
 }
 
@@ -579,19 +579,19 @@ remove_selected_versions() {
     return 0
   fi
   local active=""
-  if [[ -L "$KINET_HOME/current" ]]; then
-    active="$(basename "$(readlink "$KINET_HOME/current")")"
+  if [[ -L "$FEYRN_HOME/current" ]]; then
+    active="$(basename "$(readlink "$FEYRN_HOME/current")")"
   fi
   local v
   for v in "${VERSIONS_TO_REMOVE[@]}"; do
     if [[ "$v" == "__legacy__" ]]; then
-      rm -rf "$KINET_HOME/bin/kn" "$KINET_HOME/stdlib"
-      echo "[kinet] Removed legacy install from $KINET_HOME"
+      rm -rf "$FEYRN_HOME/bin/fy" "$FEYRN_HOME/stdlib"
+      echo "[feyrn] Removed legacy install from $FEYRN_HOME"
     else
-      rm -rf "$KINET_HOME/versions/$v"
-      echo "[kinet] Removed version '$v' from $KINET_HOME/versions"
+      rm -rf "$FEYRN_HOME/versions/$v"
+      echo "[feyrn] Removed version '$v' from $FEYRN_HOME/versions"
       if [[ "$v" == "$active" ]]; then
-        rm -f "$KINET_HOME/current"
+        rm -f "$FEYRN_HOME/current"
         active=""
       fi
     fi
@@ -631,7 +631,7 @@ prompt_yes_no() {
 # Interactive Setup Wizard
 run_wizard() {
   echo "" >/dev/tty
-  echo "${C_BOLD}${C_CYAN}=== Kinet Setup Wizard ===${C_RESET}" >/dev/tty
+  echo "${C_BOLD}${C_CYAN}=== Feyrn Setup Wizard ===${C_RESET}" >/dev/tty
   echo "" >/dev/tty
 
   # Step 1: Select version
@@ -645,11 +645,11 @@ run_wizard() {
       values+=("__local__")
     fi
 
-    echo "${C_DIM}Fetching available releases from github.com/${KINET_REPO}...${C_RESET}" >/dev/tty
+    echo "${C_DIM}Fetching available releases from github.com/${FEYRN_REPO}...${C_RESET}" >/dev/tty
     local line
     while IFS= read -r line; do
       [[ -n "$line" ]] && tags+=("$line")
-    done < <(fetch_release_tags "$KINET_REPO")
+    done < <(fetch_release_tags "$FEYRN_REPO")
 
     local idx=0
     for line in "${tags[@]}"; do
@@ -666,21 +666,21 @@ run_wizard() {
     values+=("__source__")
 
     local pick=0
-    select_menu "Step 1/4: Select Kinet version to install:" pick "${labels[@]}"
+    select_menu "Step 1/4: Select Feyrn version to install:" pick "${labels[@]}"
     local chosen="${values[$pick]}"
     echo "${C_GREEN}Selected:${C_RESET} ${labels[$pick]}" >/dev/tty
     echo "" >/dev/tty
 
     if [[ "$chosen" == "__local__" ]]; then
       FORCE_SOURCE=0
-      KINET_VERSION="local"
+      FEYRN_VERSION="local"
     elif [[ "$chosen" == "__source__" ]]; then
       FORCE_SOURCE=1
-      KINET_VERSION=""
+      FEYRN_VERSION=""
       IS_LOCAL_REPO=0
     else
       FORCE_SOURCE=0
-      KINET_VERSION="$chosen"
+      FEYRN_VERSION="$chosen"
       IS_LOCAL_REPO=0
     fi
   fi
@@ -688,13 +688,13 @@ run_wizard() {
   # Step 2: Select install directory
   if [[ "$PREFIX_EXPLICIT" -eq 0 ]]; then
     local chosen_home=""
-    prompt_line "${C_BOLD}Step 2/4: Install directory${C_RESET}" "$KINET_HOME" chosen_home
-    KINET_HOME="$(expand_path "$chosen_home")"
+    prompt_line "${C_BOLD}Step 2/4: Install directory${C_RESET}" "$FEYRN_HOME" chosen_home
+    FEYRN_HOME="$(expand_path "$chosen_home")"
     validate_home
     echo "" >/dev/tty
   fi
 
-  # Optional step: detect existing Kinet installations and offer cleanup
+  # Optional step: detect existing Feyrn installations and offer cleanup
   detect_existing_versions
   if [[ "${#EXISTING_VERS[@]}" -gt 0 ]]; then
     local cleanup_pick=0
@@ -703,7 +703,7 @@ run_wizard() {
       "Remove all existing versions (${#EXISTING_VERS[@]} found)"
       "Select specific versions to uninstall"
     )
-    select_menu "Existing Kinet detected in $KINET_HOME. Clean up?" cleanup_pick "${cleanup_opts[@]}"
+    select_menu "Existing Feyrn detected in $FEYRN_HOME. Clean up?" cleanup_pick "${cleanup_opts[@]}"
     echo "${C_GREEN}Cleanup:${C_RESET} ${cleanup_opts[$cleanup_pick]}" >/dev/tty
     case "$cleanup_pick" in
       1)
@@ -731,7 +731,7 @@ run_wizard() {
     fi
 
     if [[ "$ACTIVATE" -eq 1 ]]; then
-      if prompt_yes_no "Update PATH & KINET_STDLIB_DIR (shell rc & ~/.local/bin/kn)?" 1; then
+      if prompt_yes_no "Update PATH & FEYRN_STDLIB_DIR (shell rc & ~/.local/bin/fy)?" 1; then
         MODIFY_PATH=1
       else
         MODIFY_PATH=0
@@ -740,7 +740,7 @@ run_wizard() {
       MODIFY_PATH=0
     fi
 
-    if [[ "$IS_LOCAL_REPO" -eq 1 && -d "$REPO_ROOT/tools/kinet-vscode" ]]; then
+    if [[ "$IS_LOCAL_REPO" -eq 1 && -d "$REPO_ROOT/tools/feyrn-vscode" ]]; then
       if prompt_yes_no "Link VS Code extension?" 0; then
         INSTALL_VSCODE=1
       fi
@@ -749,13 +749,13 @@ run_wizard() {
   fi
 
   # Step 4: Summary & confirm
-  local ver_label="$KINET_VERSION"
+  local ver_label="$FEYRN_VERSION"
   if [[ -z "$ver_label" ]]; then
     if [[ "$FORCE_SOURCE" -eq 1 ]]; then ver_label="source (main)"; else ver_label="latest release"; fi
   fi
   echo "${C_BOLD}Step 4/4: Ready to install${C_RESET}" >/dev/tty
   echo "  Version:      $ver_label" >/dev/tty
-  echo "  Base dir:     $KINET_HOME" >/dev/tty
+  echo "  Base dir:     $FEYRN_HOME" >/dev/tty
   if [[ "${#VERSIONS_TO_REMOVE[@]}" -gt 0 ]]; then
     echo "  Will remove:  ${VERSIONS_TO_REMOVE[*]/__legacy__/legacy}" >/dev/tty
   fi
@@ -763,7 +763,7 @@ run_wizard() {
   echo "  Update PATH:  $([[ "$MODIFY_PATH" -eq 1 ]] && echo "yes" || echo "no")" >/dev/tty
   echo "" >/dev/tty
   if ! prompt_yes_no "Proceed with installation?" 1; then
-    echo "[kinet] Cancelled." >/dev/tty
+    echo "[feyrn] Cancelled." >/dev/tty
     exit 0
   fi
   echo "" >/dev/tty
@@ -777,14 +777,14 @@ fi
 install_from_local_repo() {
   local root="$1"
   local ver_name="$2"
-  local dest="$KINET_HOME/versions/$ver_name"
+  local dest="$FEYRN_HOME/versions/$ver_name"
   local built_kn=""
 
   if [[ "$FORCE_SOURCE" -eq 0 ]]; then
     for candidate in \
-      "$root/build-release/kn" \
-      "$root/build/release/kn" \
-      "$root/build/kn"; do
+      "$root/build-release/fy" \
+      "$root/build/release/fy" \
+      "$root/build/fy"; do
       if [[ -x "$candidate" ]]; then
         built_kn="$candidate"
         break
@@ -793,7 +793,7 @@ install_from_local_repo() {
   fi
 
   if [[ -z "$built_kn" ]]; then
-    echo "[kinet] Building kn from source in $root..."
+    echo "[feyrn] Building fy from source in $root..."
     local cmake_args=("-S" "$root" "-B" "$root/build-release" "-DCMAKE_BUILD_TYPE=Release")
     if command -v ninja >/dev/null 2>&1; then
       cmake_args+=("-G" "Ninja")
@@ -806,16 +806,16 @@ install_from_local_repo() {
       fi
     fi
     cmake "${cmake_args[@]}"
-    cmake --build "$root/build-release" --target kn -j"$(cpu_count)"
-    built_kn="$root/build-release/kn"
+    cmake --build "$root/build-release" --target fy -j"$(cpu_count)"
+    built_kn="$root/build-release/fy"
   fi
 
   mkdir -p "$dest/bin"
-  cp "$built_kn" "$dest/bin/kn"
-  chmod +x "$dest/bin/kn"
+  cp "$built_kn" "$dest/bin/fy"
+  chmod +x "$dest/bin/fy"
   rm -rf "$dest/stdlib"
   cp -R "$root/stdlib" "$dest/stdlib"
-  echo "[kinet] Installed version '$ver_name' -> $dest"
+  echo "[feyrn] Installed version '$ver_name' -> $dest"
   INSTALLED_VER="$ver_name"
 }
 
@@ -850,38 +850,38 @@ install_from_github() {
   TMPDIR_INSTALL="$(mktemp -d)"
 
   if [[ "$FORCE_SOURCE" -eq 0 ]] && command -v curl >/dev/null 2>&1; then
-    tag="$KINET_VERSION"
+    tag="$FEYRN_VERSION"
     if [[ -z "$tag" ]]; then
       tag="$(resolve_latest_tag "$repo" || true)"
     fi
 
     local candidates=()
     if [[ -n "$tag" ]]; then
-      candidates+=("https://github.com/${repo}/releases/download/${tag}/kinet-${tag}-${os}-${arch}.tar.gz")
-      candidates+=("https://github.com/${repo}/releases/download/${tag}/kinet-${os}-${arch}.tar.gz")
+      candidates+=("https://github.com/${repo}/releases/download/${tag}/feyrn-${tag}-${os}-${arch}.tar.gz")
+      candidates+=("https://github.com/${repo}/releases/download/${tag}/feyrn-${os}-${arch}.tar.gz")
     fi
-    candidates+=("https://github.com/${repo}/releases/latest/download/kinet-${os}-${arch}.tar.gz")
+    candidates+=("https://github.com/${repo}/releases/latest/download/feyrn-${os}-${arch}.tar.gz")
 
     for url in "${candidates[@]}"; do
       asset="$(basename "$url")"
-      echo "[kinet] Checking GitHub Release: $url"
+      echo "[feyrn] Checking GitHub Release: $url"
       if curl -fsSL "$url" -o "$TMPDIR_INSTALL/$asset" 2>/dev/null; then
         mkdir -p "$TMPDIR_INSTALL/extract"
         tar -xzf "$TMPDIR_INSTALL/$asset" -C "$TMPDIR_INSTALL/extract"
 
         local found_kn
-        found_kn="$(find "$TMPDIR_INSTALL/extract" -maxdepth 3 -type f -name kn | head -n 1 || true)"
+        found_kn="$(find "$TMPDIR_INSTALL/extract" -maxdepth 3 -type f -name fy | head -n 1 || true)"
         if [[ -z "$found_kn" ]]; then
-          echo "[kinet] Error: 'kn' binary not found in release archive." >&2
+          echo "[feyrn] Error: 'fy' binary not found in release archive." >&2
           exit 1
         fi
 
         local ver_name
         ver_name="$(normalize_ver "${tag:-latest}")"
-        local dest="$KINET_HOME/versions/$ver_name"
+        local dest="$FEYRN_HOME/versions/$ver_name"
         mkdir -p "$dest/bin"
-        cp "$found_kn" "$dest/bin/kn"
-        chmod +x "$dest/bin/kn"
+        cp "$found_kn" "$dest/bin/fy"
+        chmod +x "$dest/bin/fy"
 
         local found_lib
         found_lib="$(find "$TMPDIR_INSTALL/extract" -maxdepth 3 -type d -name lib | head -n 1 || true)"
@@ -897,27 +897,27 @@ install_from_github() {
           cp -R "$found_stdlib" "$dest/stdlib"
         fi
 
-        if has_missing_shared_libs "$dest/bin/kn"; then
-          echo "[kinet] Warning: prebuilt binary is missing shared libraries on this system:"
-          ldd "$dest/bin/kn" 2>/dev/null | grep "not found" | sed 's/^/  /'
-          echo "[kinet] Falling back to building '${ver_name}' from source..."
+        if has_missing_shared_libs "$dest/bin/fy"; then
+          echo "[feyrn] Warning: prebuilt binary is missing shared libraries on this system:"
+          ldd "$dest/bin/fy" 2>/dev/null | grep "not found" | sed 's/^/  /'
+          echo "[feyrn] Falling back to building '${ver_name}' from source..."
           rm -rf "$dest"
           break
         fi
 
         INSTALLED_VER="$ver_name"
-        echo "[kinet] Installed prebuilt release '${ver_name}' -> $dest"
+        echo "[feyrn] Installed prebuilt release '${ver_name}' -> $dest"
         return 0
       fi
     done
   fi
 
-  echo "[kinet] Cloning and building from https://github.com/${repo}.git..."
+  echo "[feyrn] Cloning and building from https://github.com/${repo}.git..."
   local clone_args=("git" "clone" "--depth" "1")
   local ver_name="main"
-  if [[ -n "$KINET_VERSION" ]]; then
-    clone_args+=("--branch" "$KINET_VERSION")
-    ver_name="$(normalize_ver "$KINET_VERSION")"
+  if [[ -n "$FEYRN_VERSION" ]]; then
+    clone_args+=("--branch" "$FEYRN_VERSION")
+    ver_name="$(normalize_ver "$FEYRN_VERSION")"
   fi
   clone_args+=("https://github.com/${repo}.git" "$TMPDIR_INSTALL/src")
   "${clone_args[@]}"
@@ -927,14 +927,14 @@ install_from_github() {
 if [[ "$IS_LOCAL_REPO" -eq 1 ]]; then
   local_ver="local"
   if [[ -f "$REPO_ROOT/CMakeLists.txt" ]]; then
-    parsed_ver="$(sed -n 's/.*project(kinet VERSION \([0-9.]*\).*/\1/p' "$REPO_ROOT/CMakeLists.txt" | head -n 1 || true)"
+    parsed_ver="$(sed -n 's/.*project(feyrn VERSION \([0-9.]*\).*/\1/p' "$REPO_ROOT/CMakeLists.txt" | head -n 1 || true)"
     if [[ -n "$parsed_ver" ]]; then
       local_ver="$parsed_ver"
     fi
   fi
   install_from_local_repo "$REPO_ROOT" "$local_ver"
 else
-  install_from_github "$KINET_REPO"
+  install_from_github "$FEYRN_REPO"
 fi
 
 if [[ "$ACTIVATE" -eq 1 && -n "$INSTALLED_VER" ]]; then
@@ -945,16 +945,16 @@ if [[ "$MODIFY_PATH" -eq 1 && "$ACTIVATE" -eq 1 ]]; then
   update_shell_path
 fi
 
-if [[ "$INSTALL_VSCODE" -eq 1 && -n "$REPO_ROOT" && -d "$REPO_ROOT/tools/kinet-vscode" ]]; then
+if [[ "$INSTALL_VSCODE" -eq 1 && -n "$REPO_ROOT" && -d "$REPO_ROOT/tools/feyrn-vscode" ]]; then
   mkdir -p "$HOME/.vscode/extensions"
-  ln -sfn "$REPO_ROOT/tools/kinet-vscode" "$HOME/.vscode/extensions/kinet-lang"
-  echo "[kinet] Linked VS Code extension -> $HOME/.vscode/extensions/kinet-lang"
+  ln -sfn "$REPO_ROOT/tools/feyrn-vscode" "$HOME/.vscode/extensions/feyrn-lang"
+  echo "[feyrn] Linked VS Code extension -> $HOME/.vscode/extensions/feyrn-lang"
 fi
 
 echo ""
-echo "${C_GREEN}${C_BOLD}[kinet] Done!${C_RESET}"
+echo "${C_GREEN}${C_BOLD}[feyrn] Done!${C_RESET}"
 echo "  Manage versions:  ./scripts/install.sh --list  |  --use <ver>"
 if [[ "$ACTIVATE" -eq 1 ]]; then
-  echo "  Verify install:   kn version"
-  echo "  Create project:   kn init my-first-app"
+  echo "  Verify install:   fy version"
+  echo "  Create project:   fy init my-first-app"
 fi

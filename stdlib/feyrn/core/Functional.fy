@@ -1,0 +1,68 @@
+namespace feyrn.core;
+
+/// Zero-argument, zero-return functional lambda contract (`[] => { ... }`).
+/// Used for callbacks, deferred actions, and thread/task bodies.
+public lambda-contract Action {
+    embody run;
+}
+
+/// Boolean-valued predicate lambda contract taking one argument of type `T` (`[x] => ...`).
+/// Commonly used for filtering and conditional removal such as `ArrayList.removeIf`.
+public lambda-contract Predicate<T> {
+    embody test (bool) {
+        -arg value: T;
+    }
+}
+
+/// Side-effecting consumer lambda contract accepting one argument of type `T` (`[x] => { ... }`).
+/// Used by collection `forEach` operations to process each element without returning a value.
+public lambda-contract Consumer<T> {
+    embody accept {
+        -arg value: T;
+    }
+}
+
+/// Lazy value-producing lambda contract taking no arguments and returning `T` (`[] => value`).
+/// Useful for deferred computation or factory callbacks.
+public lambda-contract Supplier<T> {
+    embody get (T);
+}
+
+/// Single-argument transformation returning the same type `T` (`[x] => ...`).
+public lambda-contract UnaryOperator<T> {
+    embody apply (T) {
+        -arg value: T;
+    }
+}
+
+/// Two-argument combining operation over type `T` (`[a, b] => ...`).
+/// Useful for reductions, comparators, and numeric combinators.
+public lambda-contract BinaryOperator<T> {
+    embody apply (T) {
+        -arg left: T;
+        -arg right: T;
+    }
+}
+
+/// General mapping lambda contract transforming an input of type `T` into a result of type `R` (`[x] => ...`).
+public lambda-contract Function<T, R> {
+    embody apply (R) {
+        -arg value: T;
+    }
+}
+
+/// Two-argument mapping lambda contract transforming `(T, U)` into `R` (`[a, b] => ...`).
+public lambda-contract BiFunction<T, U, R> {
+    embody apply (R) {
+        -arg first: T;
+        -arg second: U;
+    }
+}
+
+/// Two-argument side-effecting consumer lambda contract accepting `(T, U)` (`[a, b] => { ... }`).
+public lambda-contract BiConsumer<T, U> {
+    embody accept {
+        -arg first: T;
+        -arg second: U;
+    }
+}

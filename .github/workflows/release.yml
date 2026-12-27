@@ -26,16 +26,16 @@ jobs:
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/../lib"
-          cmake --build build-release --target kn -j
+          cmake --build build-release --target fy -j
 
       - name: Package tarball
         run: |
           TAG="${GITHUB_REF_NAME:-v1.7.1}"
-          PKG="kinet-${TAG}-linux-x64"
+          PKG="feyrn-${TAG}-linux-x64"
           mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib"
-          cp build-release/kn "dist/${PKG}/bin/kn"
+          cp build-release/fy "dist/${PKG}/bin/fy"
           # Bundle libsodium so prebuilt binary runs on distros with a different soname (e.g. Arch)
-          SODIUM_SO="$(ldd build-release/kn | awk '/libsodium\.so/ {print $3; exit}')"
+          SODIUM_SO="$(ldd build-release/fy | awk '/libsodium\.so/ {print $3; exit}')"
           if [ -n "$SODIUM_SO" ] && [ -f "$SODIUM_SO" ]; then
             cp -L "$SODIUM_SO" "dist/${PKG}/lib/"
           fi
@@ -67,15 +67,15 @@ jobs:
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/../lib"
-          cmake --build build-release --target kn -j
+          cmake --build build-release --target fy -j
 
       - name: Package tarball
         run: |
           TAG="${GITHUB_REF_NAME:-v1.7.1}"
-          PKG="kinet-${TAG}-linux-arm64"
+          PKG="feyrn-${TAG}-linux-arm64"
           mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib"
-          cp build-release/kn "dist/${PKG}/bin/kn"
-          SODIUM_SO="$(ldd build-release/kn | awk '/libsodium\.so/ {print $3; exit}')"
+          cp build-release/fy "dist/${PKG}/bin/fy"
+          SODIUM_SO="$(ldd build-release/fy | awk '/libsodium\.so/ {print $3; exit}')"
           if [ -n "$SODIUM_SO" ] && [ -f "$SODIUM_SO" ]; then
             cp -L "$SODIUM_SO" "dist/${PKG}/lib/"
           fi
@@ -104,14 +104,14 @@ jobs:
         run: |
           OPENSSL_ROOT="$(brew --prefix openssl)"
           cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="${OPENSSL_ROOT}"
-          cmake --build build-release --target kn -j
+          cmake --build build-release --target fy -j
 
       - name: Package tarball
         run: |
           TAG="${GITHUB_REF_NAME:-v1.7.1}"
-          PKG="kinet-${TAG}-macos-arm64"
+          PKG="feyrn-${TAG}-macos-arm64"
           mkdir -p "dist/${PKG}/bin"
-          cp build-release/kn "dist/${PKG}/bin/kn"
+          cp build-release/fy "dist/${PKG}/bin/fy"
           cp -r stdlib "dist/${PKG}/stdlib"
           cp LICENSE README.md "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
@@ -151,16 +151,16 @@ jobs:
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++"
-          cmake --build build-release --target kn -j
+          cmake --build build-release --target fy -j
 
       - name: Package portable ZIP & .exe installer
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.7.1" }
           $ver = $tag.TrimStart('v')
-          $pkg = "kinet-$tag-windows-x64"
+          $pkg = "feyrn-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg/bin" | Out-Null
-          Copy-Item "build-release/kn.exe" "dist/$pkg/bin/kn.exe"
+          Copy-Item "build-release/fy.exe" "dist/$pkg/bin/fy.exe"
           Copy-Item -Recurse stdlib "dist/$pkg/stdlib"
           Copy-Item LICENSE, README.md "dist/$pkg/"
           # Bundle runtime DLLs from mingw64 if present (for OpenSSL / libsodium)
@@ -178,7 +178,7 @@ jobs:
             "/DSourceDir=$(Resolve-Path "dist/$pkg")" `
             "/DOutputDir=$(Resolve-Path "dist")" `
             "/DOutputBaseName=$pkg-setup" `
-            packaging/windows/kinet.iss
+            packaging/windows/feyrn.iss
 
       - uses: actions/upload-artifact@v4
         with:
@@ -214,16 +214,16 @@ jobs:
         run: |
           cmake -S . -B build-release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-release --target kn -j
+          cmake --build build-release --target fy -j
 
       - name: Package portable ZIP & .exe installer
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.7.1" }
           $ver = $tag.TrimStart('v')
-          $pkg = "kinet-$tag-windows-arm64"
+          $pkg = "feyrn-$tag-windows-arm64"
           New-Item -ItemType Directory -Force -Path "dist/$pkg/bin" | Out-Null
-          Copy-Item "build-release/kn.exe" "dist/$pkg/bin/kn.exe"
+          Copy-Item "build-release/fy.exe" "dist/$pkg/bin/fy.exe"
           Copy-Item -Recurse stdlib "dist/$pkg/stdlib"
           Copy-Item LICENSE, README.md "dist/$pkg/"
           $mingwBin = "D:\a\_temp\msys64\clangarm64\bin"
@@ -241,7 +241,7 @@ jobs:
             "/DSourceDir=$(Resolve-Path "dist/$pkg")" `
             "/DOutputDir=$(Resolve-Path "dist")" `
             "/DOutputBaseName=$pkg-setup" `
-            packaging/windows/kinet.iss
+            packaging/windows/feyrn.iss
 
       - uses: actions/upload-artifact@v4
         with:

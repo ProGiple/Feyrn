@@ -1,0 +1,532 @@
+namespace feyrn.util;
+
+// === Core Event Contracts & Types ===
+
+/// Base contract for all events dispatched through `EventBus` and `EventManager`.
+*no-gc
+public contract Event {
+    embody field id: string;
+    embody field timestamp: long;
+}
+
+/// Event contract supporting cancellation by listeners (checked unless `ignoreCancelled` is true).
+*no-gc
+public contract CancellableEvent {
+    extend this public Event;
+    embody isCancelled (bool);
+    embody setCancelled {
+        -arg value: bool;
+    }
+}
+
+/// Execution priority order for event listeners (LOWEST runs first, MONITOR runs last).
+*no-gc
+public enum EventPriority {
+    LOWEST;
+    LOW;
+    NORMAL;
+    HIGH;
+    HIGHEST;
+    MONITOR;
+}
+
+/// Lambda-friendly handler for events.
+public lambda-contract EventHandler {
+    embody onEvent {
+        link argument event: Event;
+    }
+}
+
+/// Object-oriented listener contract for events.
+*no-gc
+public contract EventListener {
+    embody public handle {
+        link argument event: Event;
+    }
+}
+
+// === Subscriptions & Priority Bucket ===
+
+/// Subscription record returned by `register`/`on` for targeted unsubscription.
+*no-gc
+public class EventSubscription {
+    public field eventFqn: string;
+    public field priority: EventPriority;
+    public field ignoreCancelled: bool;
+    public field once: bool;
+    public field tag: string;
+    public field handler: EventHandler;
+    public field active: bool = true;
+
+    constructor {
+        -arg eventFqn: string;
+        -arg priority: EventPriority;
+        -arg ignoreCancelled: bool;
+        -arg once: bool;
+        -arg tag: string;
+        -arg handler: EventHandler;
+
+        this.eventFqn = eventFqn;
+        this.priority = priority;
+        this.ignoreCancelled = ignoreCancelled;
+        this.once = once;
+        this.tag = tag;
+        this.handler = handler;
+    }
+}
+
+/// Per-event-class priority-sorted listener bucket (O(1) lookup via `HashMap<string, EventBucket>`).
+class EventBucket {
+    public field items: EventSubscription[] = new EventSubscription[4];
+    public field count: int = 0;
+
+    public size (int) => count;
+
+    public getItem (EventSubscription) {
+        -arg idx: int;
+
+        return items[idx];
+    }
+
+    public insertSorted {
+        -arg sub: EventSubscription;
+
+        if count >= items.len {
+            nextCap: int = items.len * 2;
+            grown: EventSubscription[] = new EventSubscription[nextCap];
+            for i in 0..<count => grown[i] = items[i];
+            items = grown;
+        }
+
+        items[count] = sub;
+        idx: int = count;
+        count = count + 1;
+        targetOrd: int = sub.priority.ordinal;
+
+        while idx > 0 do {
+            prev: EventSubscription = items[idx - 1];
+            if prev.priority.ordinal <= targetOrd => break;
+
+            items[idx] = prev;
+            items[idx - 1] = sub;
+            idx = idx - 1;
+        }
+    }
+
+    public removeSub (bool) {
+        -arg sub: EventSubscription;
+
+        for i in 0..<count {
+            if items[i] == sub {
+                items[i].active = false;
+                j: int = i;
+
+                while j + 1 < count do {
+                    items[j] = items[j + 1];
+                    j = j + 1;
+                }
+
+                count = count - 1;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public removeByTag (int) {
+        -arg tag: string;
+
+        removed: int = 0;
+        i: int = count - 1;
+
+        while i >= 0 do {
+            if items[i].tag == tag {
+                items[i].active = false;
+                j: int = i;
+
+                while j + 1 < count do {
+                    items[j] = items[j + 1];
+                    j = j + 1;
+                }
+
+                count = count - 1;
+                removed = removed + 1;
+            }
+
+            i = i - 1;
+        }
+
+        return removed;
+    }
+
+    public deactivateAll {
+        for i in 0..<count => items[i].active = false;
+        count = 0;
+    }
+}
+
+// === Event Bus ===
+
+/// Thread-safe, O(1)-routed, priority-ordered event bus. Use `scoped bus = new EventBus;` for deterministic cleanup.
+public class EventBus {
+    scoped field guard: MutexLock = new MutexLock;
+    scoped field buckets: HashMap<string, EventBucket> = new;
+    private field totalCount: int = 0;
+
+    constructor {}
+
+    /// Subscribe with a lambda `EventHandler` and full options.
+    public on (EventSubscription) {
+        -arg eventType: Class;
+        -arg handler: EventHandler;
+        -arg priority: EventPriority = EventPriority.NORMAL;
+        -arg ignoreCancelled: bool = false;
+        -arg tag: string = "";
+
+        return subscribeInternal <- eventType.fqn, handler, priority, ignoreCancelled, false, tag;
+    }
+
+    /// Subscribe for a single invocation; automatically unregisters after firing once.
+    public once (EventSubscription) {
+        -arg eventType: Class;
+        -arg handler: EventHandler;
+        -arg priority: EventPriority = EventPriority.NORMAL;
+        -arg ignoreCancelled: bool = false;
+        -arg tag: string = "";
+
+        return subscribeInternal <- eventType.fqn, handler, priority, ignoreCancelled, true, tag;
+    }
+
+    /// Subscribe an `EventListener` implementation.
+    public register (EventSubscription) {
+        -arg eventType: Class;
+        -arg listener: EventListener;
+        -arg priority: EventPriority = EventPriority.NORMAL;
+        -arg ignoreCancelled: bool = false;
+        -arg tag: string = "";
+
+        return subscribeInternal <- eventType.fqn, [e] => { listener.handle <- e; }, priority, ignoreCancelled, false, tag;
+    }
+
+    private subscribeInternal (EventSubscription) {
+        -arg fqn: string;
+        -arg handler: EventHandler;
+        -arg priority: EventPriority;
+        -arg ignoreCancelled: bool;
+        -arg once: bool;
+        -arg tag: string;
+
+        sub: EventSubscription = new EventSubscription <- fqn, priority, ignoreCancelled, once, tag, handler;
+
+        guard.acquire;
+        defer always { guard.release; }
+
+        existing: EventBucket? = buckets.get <- fqn;
+
+        if existing != null => existing.insertSorted <- sub;
+        else {
+            nb: EventBucket = new EventBucket;
+            nb.insertSorted <- sub;
+            buckets.put <- fqn, nb;
+        }
+
+        totalCount = totalCount + 1;
+        return sub;
+    }
+
+    /// Unsubscribe a specific subscription handle in O(K_event).
+    public unregister (bool) {
+        -arg sub: EventSubscription;
+
+        guard.acquire;
+        defer always { guard.release; }
+
+        b: EventBucket? = buckets.get <- sub.eventFqn;
+        if b == null => return false;
+
+        if !(b.removeSub <- sub) => return false;
+
+        totalCount = totalCount - 1;
+        if b.size == 0 => buckets.remove <- sub.eventFqn;
+        return true;
+    }
+
+    /// Unsubscribe all listeners matching `tag`; returns count removed.
+    public unregisterByTag (int) {
+        -arg tag: string;
+
+        if tag.len == 0 => return 0;
+
+        guard.acquire;
+        defer always { guard.release; }
+
+        removed: int = 0;
+        scoped list = buckets.valuesList;
+        n: int = list.size;
+
+        for i in 0..<n {
+            b: EventBucket = list.get <- i;
+            removed = removed + (b.removeByTag <- tag);
+        }
+
+        totalCount = totalCount - removed;
+        return removed;
+    }
+
+    /// Unsubscribe all listeners for a given event `Class` in O(1).
+    public unregisterAll (int) {
+        -arg eventType: Class;
+
+        fqn: string = eventType.fqn;
+
+        guard.acquire;
+        defer always { guard.release; }
+
+        b: EventBucket? = buckets.get <- fqn;
+        if b == null => return 0;
+
+        removed: int = b.size;
+        b.deactivateAll;
+        buckets.remove <- fqn;
+        totalCount = totalCount - removed;
+        return removed;
+    }
+
+    /// Remove all registered listeners from this bus.
+    public clear {
+        guard.acquire;
+        defer always { guard.release; }
+
+        scoped list = buckets.valuesList;
+        n: int = list.size;
+
+        for i in 0..<n {
+            b: EventBucket = list.get <- i;
+            b.deactivateAll;
+        }
+
+        buckets.clear;
+        totalCount = 0;
+    }
+
+    /// Number of listeners registered for a specific event `Class` in O(1).
+    public listenerCount (int) {
+        -arg eventType: Class;
+
+        fqn: string = eventType.fqn;
+
+        guard.acquire;
+        defer always { guard.release; }
+
+        b: EventBucket? = buckets.get <- fqn;
+        if b == null => return 0;
+        return b.size;
+    }
+
+    /// Total number of listeners across all event types in O(1).
+    public totalListeners (int) {
+        guard.acquire;
+        defer always { guard.release; }
+
+        return totalCount;
+    }
+
+    public hasListeners (bool) {
+        -arg eventType: Class;
+
+        return listenerCount <- eventType .. > 0;
+    }
+
+    private snapshotListeners (EventSubscription[]) {
+        -arg fqn: string;
+
+        guard.acquire;
+        defer always { guard.release; }
+
+        b: EventBucket? = buckets.get <- fqn;
+        if b == null => return new EventSubscription[0];
+
+        sn: int = b.size;
+        if sn == 0 => return new EventSubscription[0];
+
+        snapshot: EventSubscription[] = new EventSubscription[sn];
+        for i in 0..<sn => snapshot[i] = b.getItem <- i;
+        return snapshot;
+    }
+
+    /// Dispatch an event to matching listeners in priority order (O(1) event-class lookup).
+    /// Returns `true` if not cancelled (or not cancellable), `false` if cancelled.
+    public dispatch (bool) {
+        -arg eventType: Class;
+        link -arg event: Event;
+
+        snapshot: EventSubscription[] = snapshotListeners <- eventType.fqn;
+        sn: int = snapshot.len;
+
+        if sn == 0 {
+            if event as CancellableEvent ce => return !ce.isCancelled;
+            return true;
+        }
+
+        for i in 0..<sn {
+            sub: EventSubscription = snapshot[i];
+            if sub.active {
+                isCancelled: bool = false;
+                if event as CancellableEvent ce => isCancelled = ce.isCancelled;
+
+                if !isCancelled || sub.ignoreCancelled {
+                    fireIt: bool = true;
+                    if sub.once => fireIt = unregister <- sub;
+                    if fireIt => sub.handler.onEvent <- event;
+                }
+            }
+        }
+
+        if event as CancellableEvent ce => return !ce.isCancelled;
+        return true;
+    }
+
+    /// Alias for `dispatch`.
+    public fire (bool) {
+        -arg eventType: Class;
+        link -arg event: Event;
+
+        return dispatch <- eventType, event;
+    }
+
+    destructor {}
+}
+
+// === Global EventManager Facade ===
+
+/// Global lazy-initialized `EventManager` facade (zero allocations until first use).
+public class EventManager {
+    private class-manage manual field bus: EventBus? = null;
+    private class-manage field managerGuard: MutexLock = new MutexLock;
+
+    private class-manage ensureBus {
+        managerGuard.acquire;
+        defer always { managerGuard.release; }
+        if bus != null => return;
+
+        manual nb: EventBus = new EventBus;
+        bus = nb;
+    }
+
+    public class-manage on (EventSubscription) {
+        -arg eventType: Class;
+        -arg handler: EventHandler;
+        -arg priority: EventPriority = EventPriority.NORMAL;
+        -arg ignoreCancelled: bool = false;
+        -arg tag: string = "";
+
+        ensureBus;
+        link b: EventBus? = bus;
+
+        if b != null => return b.on <- eventType, handler, priority, ignoreCancelled, tag;
+        return new EventSubscription <- eventType.fqn, priority, ignoreCancelled, false, tag, handler;
+    }
+
+    public class-manage once (EventSubscription) {
+        -arg eventType: Class;
+        -arg handler: EventHandler;
+        -arg priority: EventPriority = EventPriority.NORMAL;
+        -arg ignoreCancelled: bool = false;
+        -arg tag: string = "";
+
+        ensureBus;
+        link b: EventBus? = bus;
+
+        if b != null => return b.once <- eventType, handler, priority, ignoreCancelled, tag;
+        return new EventSubscription <- eventType.fqn, priority, ignoreCancelled, true, tag, handler;
+    }
+
+    public class-manage register (EventSubscription) {
+        -arg eventType: Class;
+        -arg listener: EventListener;
+        -arg priority: EventPriority = EventPriority.NORMAL;
+        -arg ignoreCancelled: bool = false;
+        -arg tag: string = "";
+
+        ensureBus;
+        link b: EventBus? = bus;
+
+        if b != null => return b.register <- eventType, listener, priority, ignoreCancelled, tag;
+
+        fallbackHandler: EventHandler = [e] => { listener.handle <- e; };
+        return new EventSubscription <- eventType.fqn, priority, ignoreCancelled, false, tag, fallbackHandler;
+    }
+
+    public class-manage unregister (bool) {
+        -arg sub: EventSubscription;
+
+        link b: EventBus? = bus;
+        if b == null => return false;
+        return b.unregister <- sub;
+    }
+
+    public class-manage unregisterByTag (int) {
+        -arg tag: string;
+
+        link b: EventBus? = bus;
+        if b == null => return 0;
+        return b.unregisterByTag <- tag;
+    }
+
+    public class-manage unregisterAll (int) {
+        -arg eventType: Class;
+
+        link b: EventBus? = bus;
+        if b == null => return 0;
+        return b.unregisterAll <- eventType;
+    }
+
+    public class-manage listenerCount (int) {
+        -arg eventType: Class;
+
+        link b: EventBus? = bus;
+        if b == null => return 0;
+        return b.listenerCount <- eventType;
+    }
+
+    public class-manage hasListeners (bool) {
+        -arg eventType: Class;
+
+        link b: EventBus? = bus;
+        if b == null => return false;
+        return b.hasListeners <- eventType;
+    }
+
+    public class-manage dispatch (bool) {
+        -arg eventType: Class;
+        link -arg event: Event;
+
+        link b: EventBus? = bus;
+        if b == null {
+            if event as CancellableEvent ce => return !ce.isCancelled;
+            return true;
+        }
+
+        return b.dispatch <- eventType, event;
+    }
+
+    public class-manage fire (bool) {
+        -arg eventType: Class;
+        link -arg event: Event;
+
+        return dispatch <- eventType, event;
+    }
+
+    public class-manage clear {
+        managerGuard.acquire;
+        defer always { managerGuard.release; }
+
+        link b: EventBus? = bus;
+        if b == null => return;
+
+        b.clear;
+        delete bus;
+        bus = null;
+    }
+}

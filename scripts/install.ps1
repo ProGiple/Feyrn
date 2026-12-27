@@ -1,11 +1,11 @@
-# Kinet Toolchain Installer & Version Manager (Windows PowerShell)
+# Feyrn Toolchain Installer & Version Manager (Windows PowerShell)
 # Usage:
-#   irm https://raw.githubusercontent.com/ProGiple/Kinet/main/scripts/install.ps1 | iex
-#   .\scripts\install.ps1 [-Prefix "$env:USERPROFILE\.kinet"] [-Repo "ProGiple/Kinet"] [-Version "v1.7.0"] [-Source] [-NoPath] [-NoActivate] [-Yes] [-List] [-Use "1.7.0"] [-Uninstall ["1.7.0"]]
+#   irm https://raw.githubusercontent.com/ProGiple/Feyrn/main/scripts/install.ps1 | iex
+#   .\scripts\install.ps1 [-Prefix "$env:USERPROFILE\.feyrn"] [-Repo "ProGiple/Feyrn"] [-Version "v1.7.0"] [-Source] [-NoPath] [-NoActivate] [-Yes] [-List] [-Use "1.7.0"] [-Uninstall ["1.7.0"]]
 
 param(
-    [string]$Prefix = "$env:USERPROFILE\.kinet",
-    [string]$Repo = "ProGiple/Kinet",
+    [string]$Prefix = "$env:USERPROFILE\.feyrn",
+    [string]$Repo = "ProGiple/Feyrn",
     [string]$Version = "",
     [switch]$Source,
     [switch]$NoPath,
@@ -43,7 +43,7 @@ function Set-CurrentVersion([string]$Ver) {
         }
     }
     New-Item -ItemType Junction -Path $CurrentLink -Target $Target | Out-Null
-    Write-Host "[kinet] Active version set to $Ver ($CurrentLink -> $Target)" -ForegroundColor Green
+    Write-Host "[feyrn] Active version set to $Ver ($CurrentLink -> $Target)" -ForegroundColor Green
 }
 
 function Update-UserPath {
@@ -54,15 +54,15 @@ function Update-UserPath {
     if ((";$UserPath;") -notlike "*;$CurBin;*") {
         $NewPath = if ($UserPath) { "$CurBin;$UserPath" } else { $CurBin }
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-        Write-Host "[kinet] Added $CurBin to User PATH (restart terminal to apply)."
+        Write-Host "[feyrn] Added $CurBin to User PATH (restart terminal to apply)."
     }
-    [Environment]::SetEnvironmentVariable("KINET_HOME", $Prefix, "User")
-    [Environment]::SetEnvironmentVariable("KINET_STDLIB_DIR", $CurStdlib, "User")
-    Write-Host "[kinet] Set KINET_HOME=$Prefix and KINET_STDLIB_DIR=$CurStdlib"
+    [Environment]::SetEnvironmentVariable("FEYRN_HOME", $Prefix, "User")
+    [Environment]::SetEnvironmentVariable("FEYRN_STDLIB_DIR", $CurStdlib, "User")
+    Write-Host "[feyrn] Set FEYRN_HOME=$Prefix and FEYRN_STDLIB_DIR=$CurStdlib"
 }
 
 if ($List) {
-    Write-Host "Installed Kinet versions in ${VersionsRoot}:" -ForegroundColor White
+    Write-Host "Installed Feyrn versions in ${VersionsRoot}:" -ForegroundColor White
     if (-not (Test-Path $VersionsRoot)) {
         Write-Host "  (none)"
         return
@@ -101,14 +101,14 @@ if ($PSBoundParameters.ContainsKey("Uninstall")) {
         $Target = Join-Path $VersionsRoot $Ver
         if (Test-Path $Target) {
             Remove-Item $Target -Recurse -Force
-            Write-Host "[kinet] Removed version $Ver from $VersionsRoot"
+            Write-Host "[feyrn] Removed version $Ver from $VersionsRoot"
         }
         if (Test-Path $CurrentLink) {
             $item = Get-Item $CurrentLink -Force
             $activeTarget = if ($item.Target) { Split-Path -Leaf ($item.Target | Select-Object -First 1) } else { "" }
             if ($activeTarget -eq $Ver) {
                 $item.Delete()
-                Write-Host "[kinet] Cleared active 'current' link (was pointing to $Ver)"
+                Write-Host "[feyrn] Cleared active 'current' link (was pointing to $Ver)"
             }
         }
     } else {
@@ -118,14 +118,14 @@ if ($PSBoundParameters.ContainsKey("Uninstall")) {
                 if ($item.LinkType) { $item.Delete() } else { Remove-Item $p -Recurse -Force }
             }
         }
-        Write-Host "[kinet] Removed Kinet versions from $Prefix"
+        Write-Host "[feyrn] Removed Feyrn versions from $Prefix"
     }
     return
 }
 
 $ScriptDir = if ($MyInvocation.MyCommand.Path) { Split-Path -Parent $MyInvocation.MyCommand.Path } else { "" }
 $RepoRoot = if ($ScriptDir) { Resolve-Path (Join-Path $ScriptDir "..") -ErrorAction SilentlyContinue } else { $null }
-$IsLocalRepo = ($RepoRoot -and (Test-Path (Join-Path $RepoRoot "CMakeLists.txt")) -and (Test-Path (Join-Path $RepoRoot "stdlib\kinet")))
+$IsLocalRepo = ($RepoRoot -and (Test-Path (Join-Path $RepoRoot "CMakeLists.txt")) -and (Test-Path (Join-Path $RepoRoot "stdlib\feyrn")))
 
 $VersionExplicit = $PSBoundParameters.ContainsKey("Version") -or $Source.IsPresent
 $PrefixExplicit = $PSBoundParameters.ContainsKey("Prefix")
@@ -134,7 +134,7 @@ $UpdatePath = -not $NoPath.IsPresent
 
 function Fetch-ReleaseTags([string]$TargetRepo) {
     try {
-        $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/$TargetRepo/releases?per_page=30" -Headers @{ "User-Agent" = "kinet-installer" } -TimeoutSec 8
+        $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/$TargetRepo/releases?per_page=30" -Headers @{ "User-Agent" = "feyrn-installer" } -TimeoutSec 8
         return @($rels | Where-Object { -not $_.draft -and $_.tag_name } | ForEach-Object { $_.tag_name })
     } catch {
         return @()
@@ -208,7 +208,7 @@ function Select-Menu([string]$Title, [string[]]$Items) {
                 }
                 "Enter" { return $Selected }
                 "Q" {
-                    Write-Host "[kinet] Cancelled."
+                    Write-Host "[feyrn] Cancelled."
                     exit 0
                 }
             }
@@ -300,7 +300,7 @@ function Select-MultiMenu([string]$Title, [string[]]$Labels) {
                     return $Out
                 }
                 "Q" {
-                    Write-Host "[kinet] Cancelled."
+                    Write-Host "[feyrn] Cancelled."
                     exit 0
                 }
             }
@@ -328,7 +328,7 @@ function Get-ExistingVersions {
             if ($d.Name -eq $Active) { $Labels.Add("$($d.Name) (active)") } else { $Labels.Add($d.Name) }
         }
     }
-    $LegacyBin = Join-Path $Prefix "bin\kn.exe"
+    $LegacyBin = Join-Path $Prefix "bin\fy.exe"
     if (Test-Path $LegacyBin) {
         $Vers.Add("__legacy__")
         $Labels.Add("Legacy install ($LegacyBin)")
@@ -347,14 +347,14 @@ function Remove-SelectedVersions {
     }
     foreach ($v in $script:VersionsToRemove) {
         if ($v -eq "__legacy__") {
-            foreach ($lp in @((Join-Path $Prefix "bin\kn.exe"), (Join-Path $Prefix "stdlib"))) {
+            foreach ($lp in @((Join-Path $Prefix "bin\fy.exe"), (Join-Path $Prefix "stdlib"))) {
                 if (Test-Path $lp) { Remove-Item $lp -Recurse -Force }
             }
-            Write-Host "[kinet] Removed legacy install from $Prefix"
+            Write-Host "[feyrn] Removed legacy install from $Prefix"
         } else {
             $Target = Join-Path $VersionsRoot $v
             if (Test-Path $Target) { Remove-Item $Target -Recurse -Force }
-            Write-Host "[kinet] Removed version '$v' from $VersionsRoot"
+            Write-Host "[feyrn] Removed version '$v' from $VersionsRoot"
             if ($v -eq $Active -and (Test-Path $CurrentLink)) {
                 (Get-Item $CurrentLink -Force).Delete()
                 $Active = ""
@@ -374,7 +374,7 @@ $IsInteractive = (-not $Yes.IsPresent) -and (-not [Console]::IsInputRedirected)
 
 if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
     Write-Host ""
-    Write-Host "=== Kinet Setup Wizard ===" -ForegroundColor Cyan
+    Write-Host "=== Feyrn Setup Wizard ===" -ForegroundColor Cyan
     Write-Host ""
 
     if (-not $VersionExplicit) {
@@ -397,7 +397,7 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
         $Labels.Add("Build from source (main branch)")
         $Values.Add("__source__")
 
-        $Pick = Select-Menu "Step 1/4: Select Kinet version to install:" $Labels.ToArray()
+        $Pick = Select-Menu "Step 1/4: Select Feyrn version to install:" $Labels.ToArray()
         $Chosen = $Values[$Pick]
         Write-Host "Selected: $($Labels[$Pick])" -ForegroundColor Green
         Write-Host ""
@@ -426,7 +426,7 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
         Write-Host ""
     }
 
-    # Optional step: detect existing Kinet installations and offer cleanup
+    # Optional step: detect existing Feyrn installations and offer cleanup
     $Existing = Get-ExistingVersions
     if ($Existing.Vers.Count -gt 0) {
         $CleanupOpts = @(
@@ -434,7 +434,7 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
             "Remove all existing versions ($($Existing.Vers.Count) found)",
             "Select specific versions to uninstall"
         )
-        $CleanupPick = Select-Menu "Existing Kinet detected in $Prefix. Clean up?" $CleanupOpts
+        $CleanupPick = Select-Menu "Existing Feyrn detected in $Prefix. Clean up?" $CleanupOpts
         Write-Host "Cleanup: $($CleanupOpts[$CleanupPick])" -ForegroundColor Green
         if ($CleanupPick -eq 1) {
             $script:VersionsToRemove = $Existing.Vers
@@ -455,7 +455,7 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
     if (-not $NoPath.IsPresent) {
         $Activate = Prompt-YesNo "Step 3/4: Set this version as active ('current')?" $true
         if ($Activate) {
-            $UpdatePath = Prompt-YesNo "Update User PATH & KINET_STDLIB_DIR?" $true
+            $UpdatePath = Prompt-YesNo "Update User PATH & FEYRN_STDLIB_DIR?" $true
         } else {
             $UpdatePath = $false
         }
@@ -474,7 +474,7 @@ if ($IsInteractive -and (-not $VersionExplicit -or -not $PrefixExplicit)) {
     Write-Host "  Update PATH:  $(if ($UpdatePath) { 'yes' } else { 'no' })"
     Write-Host ""
     if (-not (Prompt-YesNo "Proceed with installation?" $true)) {
-        Write-Host "[kinet] Cancelled."
+        Write-Host "[feyrn] Cancelled."
         return
     }
     Write-Host ""
@@ -491,40 +491,40 @@ function Install-FromLocalRepo([string]$Root, [string]$VerName) {
 
     if (-not $Source) {
         foreach ($cand in @(
-            (Join-Path $Root "build-release\kn.exe"),
-            (Join-Path $Root "build-release\Release\kn.exe"),
-            (Join-Path $Root "build\release\kn.exe"),
-            (Join-Path $Root "build\release\Release\kn.exe"),
-            (Join-Path $Root "build\kn.exe")
+            (Join-Path $Root "build-release\fy.exe"),
+            (Join-Path $Root "build-release\Release\fy.exe"),
+            (Join-Path $Root "build\release\fy.exe"),
+            (Join-Path $Root "build\release\Release\fy.exe"),
+            (Join-Path $Root "build\fy.exe")
         )) {
             if (Test-Path $cand) { $BuiltKn = $cand; break }
         }
     }
 
     if (-not $BuiltKn) {
-        Write-Host "[kinet] Building kn from source in $Root..."
+        Write-Host "[feyrn] Building fy from source in $Root..."
         $BuildDir = Join-Path $Root "build-release"
         $CmakeArgs = @("-S", $Root, "-B", $BuildDir, "-DCMAKE_BUILD_TYPE=Release")
         if (Get-Command ninja -ErrorAction SilentlyContinue) {
             $CmakeArgs += @("-G", "Ninja")
         }
         & cmake @CmakeArgs
-        & cmake --build $BuildDir --target kn --config Release
+        & cmake --build $BuildDir --target fy --config Release
         foreach ($cand in @(
-            (Join-Path $BuildDir "Release\kn.exe"),
-            (Join-Path $BuildDir "kn.exe")
+            (Join-Path $BuildDir "Release\fy.exe"),
+            (Join-Path $BuildDir "fy.exe")
         )) {
             if (Test-Path $cand) { $BuiltKn = $cand; break }
         }
-        if (-not $BuiltKn) { throw "Build succeeded but kn.exe was not found." }
+        if (-not $BuiltKn) { throw "Build succeeded but fy.exe was not found." }
     }
 
     New-Item -ItemType Directory -Force -Path $DestBin | Out-Null
-    Copy-Item $BuiltKn (Join-Path $DestBin "kn.exe") -Force
+    Copy-Item $BuiltKn (Join-Path $DestBin "fy.exe") -Force
     if (Test-Path $DestStdlib) { Remove-Item $DestStdlib -Recurse -Force }
     Copy-Item (Join-Path $Root "stdlib") $DestStdlib -Recurse -Force
     $script:InstalledVer = $VerName
-    Write-Host "[kinet] Installed version '$VerName' -> $Dest"
+    Write-Host "[feyrn] Installed version '$VerName' -> $Dest"
 }
 
 function Detect-WindowsArch {
@@ -541,7 +541,7 @@ function Detect-WindowsArch {
 
 function Install-FromGitHub([string]$TargetRepo) {
     $Arch = Detect-WindowsArch
-    $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("kinet_install_" + [Guid]::NewGuid().ToString("N"))
+    $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("feyrn_install_" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
     try {
@@ -549,20 +549,20 @@ function Install-FromGitHub([string]$TargetRepo) {
             $Tag = if ($Version) { $Version } else { (Fetch-ReleaseTags $TargetRepo | Select-Object -First 1) }
             $Urls = @()
             if ($Tag) {
-                $Urls += "https://github.com/$TargetRepo/releases/download/$Tag/kinet-$Tag-windows-$Arch.zip"
-                $Urls += "https://github.com/$TargetRepo/releases/download/$Tag/kinet-windows-$Arch.zip"
+                $Urls += "https://github.com/$TargetRepo/releases/download/$Tag/feyrn-$Tag-windows-$Arch.zip"
+                $Urls += "https://github.com/$TargetRepo/releases/download/$Tag/feyrn-windows-$Arch.zip"
             }
-            $Urls += "https://github.com/$TargetRepo/releases/latest/download/kinet-windows-$Arch.zip"
+            $Urls += "https://github.com/$TargetRepo/releases/latest/download/feyrn-windows-$Arch.zip"
 
             foreach ($Url in $Urls) {
-                Write-Host "[kinet] Checking GitHub Release: $Url"
-                $ZipPath = Join-Path $TmpDir "kinet.zip"
+                Write-Host "[feyrn] Checking GitHub Release: $Url"
+                $ZipPath = Join-Path $TmpDir "feyrn.zip"
                 try {
                     Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
                     $ExtractDir = Join-Path $TmpDir "extract"
                     Expand-Archive -Path $ZipPath -DestinationPath $ExtractDir -Force
-                    $Exe = Get-ChildItem -Path $ExtractDir -Filter "kn.exe" -Recurse | Select-Object -First 1
-                    if (-not $Exe) { throw "kn.exe not found in archive" }
+                    $Exe = Get-ChildItem -Path $ExtractDir -Filter "fy.exe" -Recurse | Select-Object -First 1
+                    if (-not $Exe) { throw "fy.exe not found in archive" }
 
                     $VerName = Normalize-Ver ($(if ($Tag) { $Tag } else { "latest" }))
                     $Dest = Join-Path $VersionsRoot $VerName
@@ -579,7 +579,7 @@ function Install-FromGitHub([string]$TargetRepo) {
                         Copy-Item $ExtractedStdlib.FullName $DestStdlib -Recurse -Force
                     }
                     $script:InstalledVer = $VerName
-                    Write-Host "[kinet] Installed prebuilt release '$VerName' -> $Dest"
+                    Write-Host "[feyrn] Installed prebuilt release '$VerName' -> $Dest"
                     return
                 } catch {
                     # Try next candidate URL
@@ -587,7 +587,7 @@ function Install-FromGitHub([string]$TargetRepo) {
             }
         }
 
-        Write-Host "[kinet] Cloning and building from https://github.com/$TargetRepo.git..."
+        Write-Host "[feyrn] Cloning and building from https://github.com/$TargetRepo.git..."
         $SrcDir = Join-Path $TmpDir "src"
         $CloneArgs = @("clone", "--depth", "1")
         $VerName = "main"
@@ -607,7 +607,7 @@ if ($IsLocalRepo) {
     $LocalVer = "local"
     $CmakeFile = Join-Path $RepoRoot.Path "CMakeLists.txt"
     if (Test-Path $CmakeFile) {
-        $Match = Select-String -Path $CmakeFile -Pattern 'project\(kinet VERSION ([0-9.]+)' | Select-Object -First 1
+        $Match = Select-String -Path $CmakeFile -Pattern 'project\(feyrn VERSION ([0-9.]+)' | Select-Object -First 1
         if ($Match) { $LocalVer = $Match.Matches[0].Groups[1].Value }
     }
     Install-FromLocalRepo $RepoRoot.Path $LocalVer
@@ -624,9 +624,9 @@ if ($UpdatePath -and $Activate) {
 }
 
 Write-Host ""
-Write-Host "[kinet] Done!" -ForegroundColor Green
+Write-Host "[feyrn] Done!" -ForegroundColor Green
 Write-Host "  Manage versions:  .\scripts\install.ps1 -List  |  -Use <ver>"
 if ($Activate) {
-    Write-Host "  Verify install:   kn version"
-    Write-Host "  Create project:   kn init my-first-app"
+    Write-Host "  Verify install:   fy version"
+    Write-Host "  Create project:   fy init my-first-app"
 }

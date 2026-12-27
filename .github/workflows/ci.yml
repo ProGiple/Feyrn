@@ -25,4 +25,4 @@ jobs:
         run: cmake --build build-release -j
 
       - name: Run tests
-        run: ./build-release/kn_tests
+        run: ./build-release/fy_tests

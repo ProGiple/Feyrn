@@ -1,0 +1,2 @@
+/usr/bin/ar qc libfeyrn-rt.a "CMakeFiles/feyrn-rt.dir/libs/feyrn-rt/src/FeyrnRt.cpp.o"
+/usr/bin/ranlib libfeyrn-rt.a

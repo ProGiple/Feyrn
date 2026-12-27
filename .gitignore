@@ -5,6 +5,6 @@ src/build/
 .idea/
 .vscode/
 project.tar
-*.kbc
+*.fbc
 *.o
 examples/*

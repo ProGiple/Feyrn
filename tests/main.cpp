@@ -1,20 +1,21 @@
-#include "kinet/backend/JitEngine.hpp"
-#include "kinet/backend/LlvmAotEmitter.hpp"
-#include "kinet/core/Diagnostics.hpp"
-#include "kinet/core/PackageFetcher.hpp"
-#include "kinet/core/StdlibLoader.hpp"
-#include "kinet/frontend/Lexer.hpp"
-#include "kinet/frontend/Parser.hpp"
-#include "kinet/frontend/CppBridgeGen.hpp"
-#include "kinet/ir/Compiler.hpp"
-#include "kinet/ir/Optimizer.hpp"
-#include "kinet/ir/Serializer.hpp"
-#include "kinet/sema/TypeChecker.hpp"
-#include "kinet/vm/MarkProcessorBridge.hpp"
-#include "kinet/vm/CryptoEngine.hpp"
-#include "kinet/vm/HttpEngine.hpp"
-#include "kinet/vm/PostgresEngine.hpp"
-#include "kinet/vm/Vm.hpp"
+#include "feyrn/backend/JitEngine.hpp"
+#include "feyrn/backend/LlvmAotEmitter.hpp"
+#include "feyrn/core/Diagnostics.hpp"
+#include "feyrn/core/Lockfile.hpp"
+#include "feyrn/core/PackageFetcher.hpp"
+#include "feyrn/core/StdlibLoader.hpp"
+#include "feyrn/frontend/Lexer.hpp"
+#include "feyrn/frontend/Parser.hpp"
+#include "feyrn/frontend/CppBridgeGen.hpp"
+#include "feyrn/ir/Compiler.hpp"
+#include "feyrn/ir/Optimizer.hpp"
+#include "feyrn/ir/Serializer.hpp"
+#include "feyrn/sema/TypeChecker.hpp"
+#include "feyrn/vm/MarkProcessorBridge.hpp"
+#include "feyrn/vm/CryptoEngine.hpp"
+#include "feyrn/vm/HttpEngine.hpp"
+#include "feyrn/vm/PostgresEngine.hpp"
+#include "feyrn/vm/Vm.hpp"
 
 #include <chrono>
 #include <cstdlib>
@@ -28,12 +29,12 @@
 
 namespace {
 
-using namespace kinet::core;
-using namespace kinet::frontend;
-using namespace kinet::sema;
-using namespace kinet::ir;
-using namespace kinet::vm;
-using namespace kinet::backend;
+using namespace feyrn::core;
+using namespace feyrn::frontend;
+using namespace feyrn::sema;
+using namespace feyrn::ir;
+using namespace feyrn::vm;
+using namespace feyrn::backend;
 
 class TestSuite {
 public:
@@ -182,7 +183,7 @@ public:
         pass(name, note);
     }
 
-    void expectKbcRoundTrip(std::string_view name,
+    void expectFbcRoundTrip(std::string_view name,
                             std::string_view src,
                             std::string_view entry,
                             const std::vector<std::string>& expected) {
@@ -203,9 +204,9 @@ public:
         Compiler comp;
         const CompileResult cr = comp.compile(prog, sema);
         if (!cr.ok()) { fail(name, cr.errors.front().message); return; }
-        const auto bytes = KbcSerializer::serialize(cr.module);
+        const auto bytes = FbcSerializer::serialize(cr.module);
         std::string err;
-        const auto loaded = KbcSerializer::deserialize(bytes, &err);
+        const auto loaded = FbcSerializer::deserialize(bytes, &err);
         if (!loaded) { fail(name, "deserialize failed: " + err); return; }
         VirtualMachine vm;
         const VmResult res = vm.execute(*loaded, entry);
@@ -319,7 +320,7 @@ private:
 int runTestSuite(const std::vector<const Program*>& coreProgs, bool useColor) {
     TestSuite t(coreProgs, useColor);
 
-    t.expectVmOutput("01. VM: recursive Fibonacci", R"kn(
+    t.expectVmOutput("01. VM: recursive Fibonacci", R"fy(
 *no-gc
 class Math {
     fib (int) {
@@ -334,9 +335,9 @@ class Math {
         Console.log <- fib <- 10;
     }
 }
-)kn", "Math::main", {"55"});
+)fy", "Math::main", {"55"});
 
-    t.expectVmOutput("02. VM: loops (.., ..<, step, for-reverse, loop^0.break, else, after)", R"kn(
+    t.expectVmOutput("02. VM: loops (.., ..<, step, for-reverse, loop^0.break, else, after)", R"fy(
 *no-gc
 class Loops {
     main {
@@ -374,9 +375,9 @@ class Loops {
         }
     }
 }
-)kn", "Loops::main", {"20", "4321", "8", "empty-range", "after-loop"});
+)fy", "Loops::main", {"20", "4321", "8", "empty-range", "after-loop"});
 
-    t.expectVmOutput("03. VM: 24B StringFrame (SSO + Static .rodata + Heap >23B) + auto concat + as", R"kn(
+    t.expectVmOutput("03. VM: 24B StringFrame (SSO + Static .rodata + Heap >23B) + auto concat + as", R"fy(
 *no-gc
 class Strings {
     main {
@@ -390,14 +391,14 @@ class Strings {
         Console.log <- longStr.len;
     }
 }
-)kn", "Strings::main", {
+)fy", "Strings::main", {
         "val=9.5",
         "7",
         "This string is definitely longer than twenty-three bytes: 1024",
         "62"
     });
 
-    t.expectVmOutput("04. VM: if-after before return + named/default args + loop expressions", R"kn(
+    t.expectVmOutput("04. VM: if-after before return + named/default args + loop expressions", R"fy(
 *no-gc
 class Flow {
     calc (int) {
@@ -422,9 +423,9 @@ class Flow {
         Console.log <- cnt;
     }
 }
-)kn", "Flow::main", {"after-before-return", "30", "after-before-return", "15", "true", "4"});
+)fy", "Flow::main", {"after-before-return", "30", "after-before-return", "15", "true", "4"});
 
-    t.expectVmError("05. VM: require prologue traps at runtime", R"kn(
+    t.expectVmError("05. VM: require prologue traps at runtime", R"fy(
 class Guard {
     check {
         -arg n: int;
@@ -435,9 +436,9 @@ class Guard {
         check <- -5;
     }
 }
-)kn", "Guard::main", "RequireMaskThrownException");
+)fy", "Guard::main", "RequireMaskThrownException");
 
-    t.expectVmError("06. VM: negative exponent in integer power traps at runtime", R"kn(
+    t.expectVmError("06. VM: negative exponent in integer power traps at runtime", R"fy(
 class BadPow {
     powTest (int) {
         -arg a: int;
@@ -448,9 +449,9 @@ class BadPow {
         Console.log <- powTest <- 2, -3;
     }
 }
-)kn", "BadPow::main", "Negative exponent");
+)fy", "BadPow::main", "Negative exponent");
 
-    t.expectSema("07. Mark: NotNull -> *not-null, *repeatable, vararg fields, contextual vars", R"kn(
+    t.expectSema("07. Mark: NotNull -> *not-null, *repeatable, vararg fields, contextual vars", R"fy(
 *applicate <- Application.FIELD, Application.VAR
 *repeatable
 public mark NotNull {
@@ -472,9 +473,9 @@ class Model {
         Console.log <- total;
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectSema("08. Mark: duplicate non-repeatable mark rejected", R"kn(
+    t.expectSema("08. Mark: duplicate non-repeatable mark rejected", R"fy(
 *applicate <- Application.FIELD
 public mark Unique {
     field label: string = "u";
@@ -484,28 +485,28 @@ class Bad {
     *unique
     field x: int = 1;
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("09. Mark: nested mark field inside mark rejected", R"kn(
+    t.expectSema("09. Mark: nested mark field inside mark rejected", R"fy(
 public mark Inner {}
 public mark Outer {
     field sub: Inner;
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("10. Mark: wrong target rejected by *applicate", R"kn(
+    t.expectSema("10. Mark: wrong target rejected by *applicate", R"fy(
 *applicate <- Application.FIELD
 public mark FieldOnly {}
 *field-only
 class WrongTarget {}
-)kn", true);
+)fy", true);
 
-    t.expectSema("11. Mark: unknown mark rejected in strict mode", R"kn(
+    t.expectSema("11. Mark: unknown mark rejected in strict mode", R"fy(
 *non-existent-mark
 class Ghost {}
-)kn", true);
+)fy", true);
 
-    t.expectSema("12. Mark: native Kinet mark-processor mutates local var to lock", R"kn(
+    t.expectSema("12. Mark: native Feyrn mark-processor mutates local var to lock", R"fy(
 *applicate <- Application.VAR, Application.PARAM
 public mark ReadOnly {}
 
@@ -529,24 +530,24 @@ class ProcDemo {
         x = 20;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectParseError("13. Parse: ban () on method calls", R"kn(
+    t.expectParseError("13. Parse: ban () on method calls", R"fy(
 class BadCall {
     foo { Console.log("nope"); }
 }
-)kn");
+)fy");
 
-    t.expectParseError("14. Parse: do-while else branch rejected", R"kn(
+    t.expectParseError("14. Parse: do-while else branch rejected", R"fy(
 class BadDo {
     test {
         j: int = 0;
         do { j++; } while j < 5 else { }
     }
 }
-)kn");
+)fy");
 
-    t.expectSema("15. Sema: scoped -> *no-gc param allowed (via native Prelude NoGcProcessor)", R"kn(
+    t.expectSema("15. Sema: scoped -> *no-gc param allowed (via native Prelude NoGcProcessor)", R"fy(
 class Box {}
 class GoodMem {
     *no-gc
@@ -556,9 +557,9 @@ class GoodMem {
         inspect <- box;
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectSema("16. Sema: scoped -> safe param rejected", R"kn(
+    t.expectSema("16. Sema: scoped -> safe param rejected", R"fy(
 class Box {}
 class BadMem {
     store { -arg b: Box; }
@@ -567,9 +568,9 @@ class BadMem {
         store <- box;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("17. Sema: exact type 'lock Base' rejects child class", R"kn(
+    t.expectSema("17. Sema: exact type 'lock Base' rejects child class", R"fy(
 class Base {}
 class Child {
     parent this public Base;
@@ -578,9 +579,9 @@ class ExactTest {
     take { -arg b: lock Base; }
     caller { take <- new Child; }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("18. Sema: as intersection smart-cast + lock bool + early return", R"kn(
+    t.expectSema("18. Sema: as intersection smart-cast + lock bool + early return", R"fy(
 contract IList {
     embody size (int);
 }
@@ -605,9 +606,9 @@ class SmartCastDemo {
         Console.log <- box.size;
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectSema("19. Sema: strict numeric vars reject int + double", R"kn(
+    t.expectSema("19. Sema: strict numeric vars reject int + double", R"fy(
 class StrictMath {
     test {
         a: int = 5;
@@ -615,17 +616,17 @@ class StrictMath {
         c = a + b;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("20. Sema: obvious infinite loop rejected", R"kn(
+    t.expectSema("20. Sema: obvious infinite loop rejected", R"fy(
 class InfLoop {
     test {
         for i: int = 0, i < 10 { }
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("21. VM: class fields, default init, constructor, this & methods", R"kn(
+    t.expectVmOutput("21. VM: class fields, default init, constructor, this & methods", R"fy(
 *no-gc
 class Player {
     field hp: int = 100;
@@ -651,9 +652,9 @@ class Player {
         Console.log <- p.summary;
     }
 }
-)kn", "Player::main", {"Vlad:75"});
+)fy", "Player::main", {"Vlad:75"});
 
-    t.expectVmOutput("22. VM: inheritance fields & base methods", R"kn(
+    t.expectVmOutput("22. VM: inheritance fields & base methods", R"fy(
 *no-gc
 class Entity {
     public field id: int = 7;
@@ -670,9 +671,9 @@ class Boss {
         Console.log <- b.power;
     }
 }
-)kn", "Boss::main", {"7", "60"});
+)fy", "Boss::main", {"7", "60"});
 
-    t.expectVmOutput("23. VM: arrays ([...], index read/write, .len, for-in, for-reverse)", R"kn(
+    t.expectVmOutput("23. VM: arrays ([...], index read/write, .len, for-in, for-reverse)", R"fy(
 *no-gc
 class ArrDemo {
     main {
@@ -693,9 +694,9 @@ class ArrDemo {
         Console.log <- rev;
     }
 }
-)kn", "ArrDemo::main", {"4", "105", "40,30,25,10,"});
+)fy", "ArrDemo::main", {"4", "105", "40,30,25,10,"});
 
-    t.expectVmOutput("24. VM: string[] array with heap strings (>23B) and zero leaks", R"kn(
+    t.expectVmOutput("24. VM: string[] array with heap strings (>23B) and zero leaks", R"fy(
 *no-gc
 class StrArrDemo {
     main {
@@ -706,9 +707,9 @@ class StrArrDemo {
         }
     }
 }
-)kn", "StrArrDemo::main", {"45", "47"});
+)fy", "StrArrDemo::main", {"45", "47"});
 
-    t.expectVmError("25. VM: array IndexOutOfBoundsException", R"kn(
+    t.expectVmError("25. VM: array IndexOutOfBoundsException", R"fy(
 *no-gc
 class BadIdx {
     main {
@@ -716,9 +717,9 @@ class BadIdx {
         Console.log <- arr[5];
     }
 }
-)kn", "BadIdx::main", "IndexOutOfBoundsException");
+)fy", "BadIdx::main", "IndexOutOfBoundsException");
 
-    t.expectVmOutput("26. VM: manual alloc + explicit delete + scoped return move (0 leaks)", R"kn(
+    t.expectVmOutput("26. VM: manual alloc + explicit delete + scoped return move (0 leaks)", R"fy(
 *no-gc
 class Box {
     field val: int = 0;
@@ -739,9 +740,9 @@ class Box {
         Console.log <- moved.val;
     }
 }
-)kn", "Box::main", {"99", "42"});
+)fy", "Box::main", {"99", "42"});
 
-    t.expectVmOutput("27. VM: Java-like enum with fields, ctor unifier, methods, ordinal & name", R"kn(
+    t.expectVmOutput("27. VM: Java-like enum with fields, ctor unifier, methods, ordinal & name", R"fy(
 *no-gc
 enum Color {
     RED <- 1;
@@ -769,16 +770,16 @@ class EnumRunner {
         Console.log <- Color.BLUE.label;
     }
 }
-)kn", "EnumRunner::main", {"RED#0=1", "GREEN#1=20", "BLUE#2=3"});
+)fy", "EnumRunner::main", {"RED#0=1", "GREEN#1=20", "BLUE#2=3"});
 
-    t.expectSema("28. Sema: cannot instantiate enum with new", R"kn(
+    t.expectSema("28. Sema: cannot instantiate enum with new", R"fy(
 enum Kind { A; B; }
 class BadEnum {
     test { x = new Kind; }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("29. Mark: native Kinet mark-processor inspects target.name & reports error", R"kn(
+    t.expectSema("29. Mark: native Feyrn mark-processor inspects target.name & reports error", R"fy(
 *applicate <- Application.VAR
 public mark NoTmp {}
 
@@ -799,9 +800,9 @@ class LintDemo {
         Console.log <- tmp;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("30. Mark: *async-thread on -arg via native Prelude AsyncThreadProcessor", R"kn(
+    t.expectSema("30. Mark: *async-thread on -arg via native Prelude AsyncThreadProcessor", R"fy(
 class Worker {}
 class AsyncDemo {
     async save {
@@ -810,9 +811,9 @@ class AsyncDemo {
         Console.log <- 1;
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectSema("31. Mark: *check-require on RuntimeException class forces try/T~ on throw", R"kn(
+    t.expectSema("31. Mark: *check-require on RuntimeException class forces try/T~ on throw", R"fy(
 *check-require
 class CriticalBugException {
     parent this public RuntimeException;
@@ -824,9 +825,9 @@ class UnhandledThrow {
         ex.throw;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("32. Mark: *check-require on RuntimeException passes inside try or T~ return", R"kn(
+    t.expectSema("32. Mark: *check-require on RuntimeException passes inside try or T~ return", R"fy(
 *check-require
 class CriticalBugException {
     parent this public RuntimeException;
@@ -849,9 +850,9 @@ class HandledThrow {
         return 1;
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectSema("33. Mark: *check-require on local exception var rejects unchecked var", R"kn(
+    t.expectSema("33. Mark: *check-require on local exception var rejects unchecked var", R"fy(
 class UncheckedVar {
     test {
         *check-require
@@ -859,9 +860,9 @@ class UncheckedVar {
         Console.log <- 1;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("34. Mark: *check-require on local exception var passes when checked in if", R"kn(
+    t.expectSema("34. Mark: *check-require on local exception var passes when checked in if", R"fy(
 class CheckedVar {
     test {
         *check-require
@@ -871,9 +872,9 @@ class CheckedVar {
         }
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectSema("35. Sema: CheckedException throw outside try/T~ rejected by default", R"kn(
+    t.expectSema("35. Sema: CheckedException throw outside try/T~ rejected by default", R"fy(
 class MyIOException {
     parent this public CheckedException;
 }
@@ -883,19 +884,19 @@ class BadIO {
         ex.throw;
     }
 }
-)kn", true);
+)fy", true);
 
     t.expectSemaMulti("36. Imports: explicit FQN, file#Structure, and pkg.*", {
-        R"kn(
+        R"fy(
 namespace app.models;
 public class User { public field id: int = 1; }
 public class Role { public field rank: int = 2; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.util;
 public class Helper { public class-manage ping (int) { return 7; } }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.main;
 import app.models.User;
 import app.models.Models#!Role;
@@ -908,19 +909,19 @@ class Runner {
         Console.log <- u.id + r.rank + Helper.ping;
     }
 }
-)kn"
+)fy"
     }, false);
 
     t.expectSemaMulti("37. Imports: ambiguous wildcard a.b.* vs a.c.* rejected", {
-        R"kn(
+        R"fy(
 namespace app.a;
 public class Item {}
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.b;
 public class Item {}
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.main;
 import app.a.*;
 import app.b.*;
@@ -928,23 +929,23 @@ import app.b.*;
 class Bad {
     test { x: Item = new Item; Console.log <- 1; }
 }
-)kn"
+)fy"
     }, true);
 
     t.expectVmOutputMulti("38. VM Multi-file: explicit # overrides wildcard & runs across modules", {
-        R"kn(
+        R"fy(
 namespace app.a;
 *no-gc
 public class Item { public field v: int = 10; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.b;
 *no-gc
 public class Item { public field v: int = 99; }
 *no-gc
 public class Extra { public field e: int = 32; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.main;
 import *;
 import app.a.Items#!Item;
@@ -957,10 +958,10 @@ class App {
         Console.log <- x.v + y.e;
     }
 }
-)kn"
+)fy"
     }, "App::main", {"42"});
 
-    t.expectSema("39. Mark: *repeatable batch processor (Tag[]) + CompileClass metadata", R"kn(
+    t.expectSema("39. Mark: *repeatable batch processor (Tag[]) + CompileClass metadata", R"fy(
 namespace demo.meta;
 
 *applicate <- Application.CLASS
@@ -989,9 +990,9 @@ class TaggedEntity {
     field id: int = 1;
     field secret: string = "x";
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("40. Mark: *repeatable per-occurrence processor + CompileField (markIndex/markCount/setLock)", R"kn(
+    t.expectSema("40. Mark: *repeatable per-occurrence processor + CompileField (markIndex/markCount/setLock)", R"fy(
 *applicate <- Application.FIELD
 *repeatable
 public mark Audit {
@@ -1017,17 +1018,17 @@ class Audited {
         counter = 20;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("41. Sema: abstract CompileTarget cannot be instantiated with new", R"kn(
+    t.expectSema("41. Sema: abstract CompileTarget cannot be instantiated with new", R"fy(
 class BadTargetNew {
     test {
         t = new CompileTarget;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("42. Mark: CompileMethod rich metadata via `if target as CompileMethod m`", R"kn(
+    t.expectSema("42. Mark: CompileMethod rich metadata via `if target as CompileMethod m`", R"fy(
 *applicate <- Application.METHOD
 public mark RequireParams {}
 
@@ -1049,9 +1050,9 @@ class Service {
         return 42;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("43. Mark: CompileParam rich metadata + setLock via `as`", R"kn(
+    t.expectSema("43. Mark: CompileParam rich metadata + setLock via `as`", R"fy(
 *applicate <- Application.PARAM
 public mark ImmutableDefault {}
 
@@ -1074,9 +1075,9 @@ class ParamTest {
         limit = 10;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("44. Mark: *order controls deterministic processor execution order", R"kn(
+    t.expectSema("44. Mark: *order controls deterministic processor execution order", R"fy(
 *applicate <- Application.CLASS
 *order <- 1
 public mark FirstMark {}
@@ -1106,9 +1107,9 @@ public mark-processor SecondProcessor {
 *second-mark
 *first-mark
 class OrderedDemo {}
-)kn", true);
+)fy", true);
 
-    t.expectSema("45. Mark: `if target as CompileClass` without alias (intersection smart-cast)", R"kn(
+    t.expectSema("45. Mark: `if target as CompileClass` without alias (intersection smart-cast)", R"fy(
 *applicate <- Application.CLASS
 public mark AutoNoGc {}
 
@@ -1132,9 +1133,9 @@ class FastRunner {
         inspect <- b;
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectVmOutput("46. VM 5A: scoped class + scoped field composition destructors in reverse order (0 leaks)", R"kn(
+    t.expectVmOutput("46. VM 5A: scoped class + scoped field composition destructors in reverse order (0 leaks)", R"fy(
 *no-gc
 scoped class Handle {
     field tag: string = "";
@@ -1164,9 +1165,9 @@ class ScopedDemo {
         Console.log <- "running";
     }
 }
-)kn", "ScopedDemo::main", {"open:A", "open:B", "running", "destroy:Pipeline", "close:B", "close:A"});
+)fy", "ScopedDemo::main", {"open:A", "open:B", "running", "destroy:Pipeline", "close:B", "close:A"});
 
-    t.expectSema("47. Sema 5A: scoped class cannot be assigned to safe variable or safe field", R"kn(
+    t.expectSema("47. Sema 5A: scoped class cannot be assigned to safe variable or safe field", R"fy(
 scoped class Socket {}
 class BadSafe {
     safe field s: Socket = new Socket;
@@ -1175,9 +1176,9 @@ class BadSafe {
         Console.log <- 1;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("48. VM 5A: when statement & expression (=>, that, ranges, multi-pattern, guard, other)", R"kn(
+    t.expectVmOutput("48. VM 5A: when statement & expression (=>, that, ranges, multi-pattern, guard, other)", R"fy(
 *no-gc
 class WhenDemo {
     classify (string) {
@@ -1202,9 +1203,9 @@ class WhenDemo {
         Console.log <- classify <- 99;
     }
 }
-)kn", "WhenDemo::main", {"zero", "small", "even-mid", "odd-mid", "big"});
+)fy", "WhenDemo::main", {"zero", "small", "even-mid", "odd-mid", "big"});
 
-    t.expectVmOutput("49. VM 5A: when on sealed hierarchy with runtime IsInstance (`as Sub alias`)", R"kn(
+    t.expectVmOutput("49. VM 5A: when on sealed hierarchy with runtime IsInstance (`as Sub alias`)", R"fy(
 *no-gc
 sealed class Shape {}
 
@@ -1238,9 +1239,9 @@ class SealedWhenDemo {
         Console.log <- area <- r;
     }
 }
-)kn", "SealedWhenDemo::main", {"25", "12"});
+)fy", "SealedWhenDemo::main", {"25", "12"});
 
-    t.expectSema("50. Sema 5A: non-exhaustive when on sealed hierarchy rejected", R"kn(
+    t.expectSema("50. Sema 5A: non-exhaustive when on sealed hierarchy rejected", R"fy(
 sealed class Event {}
 class Click { parent this public Event; }
 class Key { parent this public Event; }
@@ -1253,9 +1254,9 @@ class BadSealed {
         };
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("51. Sema 5A: non-exhaustive when on enum rejected", R"kn(
+    t.expectSema("51. Sema 5A: non-exhaustive when on enum rejected", R"fy(
 enum Dir { NORTH; SOUTH; EAST; }
 class BadEnumWhen {
     handle {
@@ -1266,9 +1267,9 @@ class BadEnumWhen {
         };
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("52. Sema 5A: unreachable when branch after other or duplicate literal rejected", R"kn(
+    t.expectSema("52. Sema 5A: unreachable when branch after other or duplicate literal rejected", R"fy(
 class UnreachableWhen {
     test {
         -arg x: int;
@@ -1280,9 +1281,9 @@ class UnreachableWhen {
         };
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("53. VM 5A: defer always & defer return execute in LIFO order", R"kn(
+    t.expectVmOutput("53. VM 5A: defer always & defer return execute in LIFO order", R"fy(
 *no-gc
 class DeferDemo {
     work (int) {
@@ -1307,12 +1308,12 @@ class DeferDemo {
         Console.log <- work <- false;
     }
 }
-)kn", "DeferDemo::main", {
+)fy", "DeferDemo::main", {
         "early-exit", "always-3", "return-2", "always-1", "1",
         "normal-end", "always-3", "return-2", "always-1", "2"
     });
 
-    t.expectSema("54. Sema 5A: defer cannot reference variable declared after it", R"kn(
+    t.expectSema("54. Sema 5A: defer cannot reference variable declared after it", R"fy(
 class BadDefer {
     test {
         defer always {
@@ -1322,9 +1323,9 @@ class BadDefer {
         Console.log <- laterVar;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("55. VM 5A: Frame Algebra (frame UserDTO = UserEntity - password - email + RoleInfo)", R"kn(
+    t.expectVmOutput("55. VM 5A: Frame Algebra (frame UserDTO = UserEntity - password - email + RoleInfo)", R"fy(
 *no-gc
 frame UserEntity {
     field id: int = 7;
@@ -1354,36 +1355,36 @@ class FrameAlgebraDemo {
         Console.log <- dto.active;
     }
 }
-)kn", "FrameAlgebraDemo::main", {"7", "ProGiple", "admin", "true"});
+)fy", "FrameAlgebraDemo::main", {"7", "ProGiple", "admin", "true"});
 
-    t.expectSema("56. Sema 5A: Frame Algebra field type conflict rejected", R"kn(
+    t.expectSema("56. Sema 5A: Frame Algebra field type conflict rejected", R"fy(
 frame A { field id: int = 1; }
 frame B { field id: string = "1"; }
 frame BadSum = A + B {}
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("57. VM 5A: String interpolation ($[var] & $[expr]) with zero leaks", R"kn(
+    t.expectVmOutput("57. VM 5A: String interpolation ($[var] & $[expr]) with zero leaks", R"fy(
 *no-gc
 class InterpDemo {
     main {
-        name: string = "Kinet";
+        name: string = "Feyrn";
         ver: int = 5;
         msg: string = "Lang=$[name], stage=$[ver]A, calc=$[ver * 10 + 2]!";
         Console.log <- msg;
     }
 }
-)kn", "InterpDemo::main", {"Lang=Kinet, stage=5A, calc=52!"});
+)fy", "InterpDemo::main", {"Lang=Feyrn, stage=5A, calc=52!"});
 
-    t.expectSema("58. Sema 5A: Levenshtein 'did you mean' suggestion on undefined identifier", R"kn(
+    t.expectSema("58. Sema 5A: Levenshtein 'did you mean' suggestion on undefined identifier", R"fy(
 class TypoDemo {
     test {
         counter: int = 10;
         Console.log <- countre;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("59. VM 5A: manual field explicit delete in destructor & via member (0 leaks)", R"kn(
+    t.expectVmOutput("59. VM 5A: manual field explicit delete in destructor & via member (0 leaks)", R"fy(
 *no-gc
 class Buffer {
     field id: int = 0;
@@ -1420,9 +1421,9 @@ class ManualFieldDemo {
         Console.log <- "after-secondary";
     }
 }
-)kn", "ManualFieldDemo::main", {"alloc:1", "alloc:2", "free:2", "after-secondary", "free:1"});
+)fy", "ManualFieldDemo::main", {"alloc:1", "alloc:2", "free:2", "after-secondary", "free:1"});
 
-    t.expectSema("60. Sema 5A: cannot delete safe field (bare or via member)", R"kn(
+    t.expectSema("60. Sema 5A: cannot delete safe field (bare or via member)", R"fy(
 class Item {}
 class Holder {
     safe field item: Item = new Item;
@@ -1434,9 +1435,9 @@ class Holder {
         delete h.item;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("61. VM 5A: manual class defaults to manual alloc & requires explicit delete (0 leaks)", R"kn(
+    t.expectVmOutput("61. VM 5A: manual class defaults to manual alloc & requires explicit delete (0 leaks)", R"fy(
 *no-gc
 manual class RawHandle {
     public field fd: int = 7;
@@ -1453,9 +1454,9 @@ class ManualClassDemo {
         delete h;
     }
 }
-)kn", "ManualClassDemo::main", {"7", "closed-fd:7"});
+)fy", "ManualClassDemo::main", {"7", "closed-fd:7"});
 
-    t.expectSema("62. Sema 5A: manual class cannot be placed in safe variable or safe field", R"kn(
+    t.expectSema("62. Sema 5A: manual class cannot be placed in safe variable or safe field", R"fy(
 manual class RawHandle {}
 class BadManualSafe {
     safe field h: RawHandle = new RawHandle;
@@ -1464,9 +1465,9 @@ class BadManualSafe {
         Console.log <- 1;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("63. Debt: mark-processor reads materialized mark fields (m.prefix & m.minLen)", R"kn(
+    t.expectSema("63. Debt: mark-processor reads materialized mark fields (m.prefix & m.minLen)", R"fy(
 *applicate <- Application.VAR
 public mark NamedRule {
     field prefix: string = "";
@@ -1490,9 +1491,9 @@ class MarkFieldDemo {
         Console.log <- ab;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("64. Debt: *repeatable batch processor reads marks[i].label & marks.len", R"kn(
+    t.expectSema("64. Debt: *repeatable batch processor reads marks[i].label & marks.len", R"fy(
 *applicate <- Application.CLASS
 *repeatable
 public mark Route {
@@ -1512,9 +1513,9 @@ public mark-processor RouteProcessor {
 *route <- "/a"
 *route <- "/b"
 class ApiController {}
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("65. Debt: `copy expr` deep-clones object across memory colors (0 leaks)", R"kn(
+    t.expectVmOutput("65. Debt: `copy expr` deep-clones object across memory colors (0 leaks)", R"fy(
 class Item {
     public field tag: string = "orig";
     public field n: int = 10;
@@ -1540,9 +1541,9 @@ class CopyDemo {
         storeSafe <- copy a;
     }
 }
-)kn", "CopyDemo::main", {"42", "99", "this is a long heap string over 23 bytes:42"});
+)fy", "CopyDemo::main", {"42", "99", "this is a long heap string over 23 bytes:42"});
 
-    t.expectVmOutput("66. Debt: null-coalescing ??, ?= and null-safe obj?member", R"kn(
+    t.expectVmOutput("66. Debt: null-coalescing ??, ?= and null-safe obj?member", R"fy(
 *no-gc
 class Node {
     public field val: int = 77;
@@ -1561,9 +1562,9 @@ class NullOpsDemo {
         Console.log <- y;
     }
 }
-)kn", "NullOpsDemo::main", {"5", "77"});
+)fy", "NullOpsDemo::main", {"5", "77"});
 
-    t.expectVmOutput("67. Debt: overwriting scoped field destroys old object before storing new (0 leaks)", R"kn(
+    t.expectVmOutput("67. Debt: overwriting scoped field destroys old object before storing new (0 leaks)", R"fy(
 *no-gc
 scoped class Res {
     public field id: int = 0;
@@ -1593,9 +1594,9 @@ class ScopedOverwriteDemo {
         Console.log <- "done";
     }
 }
-)kn", "ScopedOverwriteDemo::main", {"new:1", "new:2", "del:1", "done", "del:2"});
+)fy", "ScopedOverwriteDemo::main", {"new:1", "new:2", "del:1", "done", "del:2"});
 
-    t.expectVmOutput("68. Debt: tuple unpacking (full & partial sub-tuple) + tuple[idx]", R"kn(
+    t.expectVmOutput("68. Debt: tuple unpacking (full & partial sub-tuple) + tuple[idx]", R"fy(
 *no-gc
 class TupleDemo {
     triple (int, int, int) {
@@ -1612,9 +1613,9 @@ class TupleDemo {
         Console.log <- tail[1];
     }
 }
-)kn", "TupleDemo::main", {"60", "10", "20", "30"});
+)fy", "TupleDemo::main", {"60", "10", "20", "30"});
 
-    t.expectSema("69. Debt: *full-split rejects partial tuple unpacking", R"kn(
+    t.expectSema("69. Debt: *full-split rejects partial tuple unpacking", R"fy(
 class BadSplit {
     triple (int, int, int) { return 1, 2, 3; }
     test {
@@ -1623,9 +1624,9 @@ class BadSplit {
         Console.log <- a;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("70. VM 5B: Family Tree extending (2 independent bases + secondary base offset specialization)", R"kn(
+    t.expectVmOutput("70. VM 5B: Family Tree extending (2 independent bases + secondary base offset specialization)", R"fy(
 *no-gc
 class Mover {
     field speed: int = 10;
@@ -1658,18 +1659,18 @@ class Hero {
         Console.log <- h.hp;
     }
 }
-)kn", "Hero::main", {"15", "40", "40", "100"});
+)fy", "Hero::main", {"15", "40", "40", "100"});
 
-    t.expectSema("71. Sema 5B: Family Tree bans diamond class inheritance (B and C both inherit A)", R"kn(
+    t.expectSema("71. Sema 5B: Family Tree bans diamond class inheritance (B and C both inherit A)", R"fy(
 class A { field x: int = 1; }
 class B { parent this public A; }
 class C { parent this public A; }
 class D {
     extend this public B, C;
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("72. Sema 5B: Family Tree allows diamond via shared contract", R"kn(
+    t.expectSema("72. Sema 5B: Family Tree allows diamond via shared contract", R"fy(
 contract Identifiable {
     embody id (int);
 }
@@ -1685,17 +1686,17 @@ class Both {
     extend this public Left, Right;
     override id (int) { return 3; }
 }
-)kn", false);
+)fy", false);
 
-    t.expectSema("73. Sema 5B: Ambiguous inherited method without explicit override rejected", R"kn(
+    t.expectSema("73. Sema 5B: Ambiguous inherited method without explicit override rejected", R"fy(
 class I1 { onUse {} }
 class I2 { onUse {} }
 class BadMerge {
     extend this public I1, I2;
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("74. VM 5B: override Base.method + qualified call val.Base.method", R"kn(
+    t.expectVmOutput("74. VM 5B: override Base.method + qualified call val.Base.method", R"fy(
 *no-gc
 class I1 {
     onUse (string) { return "I1-base"; }
@@ -1721,9 +1722,9 @@ class Merged {
         Console.log <- m.I2.onUse;
     }
 }
-)kn", "Merged::main", {"Merged-main", "I1-over", "I2-over"});
+)fy", "Merged::main", {"Merged-main", "I1-over", "I2-over"});
 
-    t.expectVmOutput("75. VM 5B: construct Base <- args in Family Tree constructor", R"kn(
+    t.expectVmOutput("75. VM 5B: construct Base <- args in Family Tree constructor", R"fy(
 *no-gc
 class BaseA {
     public field a: int = 0;
@@ -1759,9 +1760,9 @@ class ChildAB {
         Console.log <- c.b;
     }
 }
-)kn", "ChildAB::main", {"3", "40"});
+)fy", "ChildAB::main", {"3", "40"});
 
-    t.expectVmOutput("76. VM 5B: chain field aliases secondary base slot with zero extra storage", R"kn(
+    t.expectVmOutput("76. VM 5B: chain field aliases secondary base slot with zero extra storage", R"fy(
 *no-gc
 class First {
     public field code: int = 11;
@@ -1785,9 +1786,9 @@ class Combined {
         Console.log <- c.First.code;
     }
 }
-)kn", "Combined::main", {"22", "99", "11"});
+)fy", "Combined::main", {"22", "99", "11"});
 
-    t.expectVmOutput("77. VM 5B: virtual dispatch through base class & contract (CallVirtual)", R"kn(
+    t.expectVmOutput("77. VM 5B: virtual dispatch through base class & contract (CallVirtual)", R"fy(
 *no-gc
 contract Greeter {
     embody greet (string);
@@ -1818,9 +1819,9 @@ class PolyDemo {
         say <- e;
     }
 }
-)kn", "PolyDemo::main", {"Privet", "Hello"});
+)fy", "PolyDemo::main", {"Privet", "Hello"});
 
-    t.expectVmOutput("78. VM 5B: lambda-contract (single & multi-method lambdas)", R"kn(
+    t.expectVmOutput("78. VM 5B: lambda-contract (single & multi-method lambdas)", R"fy(
 *no-gc
 lambda-contract IntMapper {
     embody apply (int) {
@@ -1865,9 +1866,9 @@ class LambdaDemo {
         );
     }
 }
-)kn", "LambdaDemo::main", {"21", "110"});
+)fy", "LambdaDemo::main", {"21", "110"});
 
-    t.expectSema("79. Sema 5B: lock lambda-contract cannot be implemented by a class", R"kn(
+    t.expectSema("79. Sema 5B: lock lambda-contract cannot be implemented by a class", R"fy(
 lock lambda-contract OnlyLambda {
     embody fire;
 }
@@ -1875,9 +1876,9 @@ class BadImpl {
     contract this public OnlyLambda;
     fire {}
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("80. VM 5B: template (Go-style duck typing) dispatches across unrelated classes", R"kn(
+    t.expectVmOutput("80. VM 5B: template (Go-style duck typing) dispatches across unrelated classes", R"fy(
 *no-gc
 template Printable {
     embody label (string);
@@ -1906,9 +1907,9 @@ class TemplateDemo {
         show <- r;
     }
 }
-)kn", "TemplateDemo::main", {"Meow", "Beep"});
+)fy", "TemplateDemo::main", {"Meow", "Beep"});
 
-    t.expectVmCheck("81. VM 5C.1: Tri-color Mark-and-Sweep GC collects unreachable cycles & preserves live roots", R"kn(
+    t.expectVmCheck("81. VM 5C.1: Tri-color Mark-and-Sweep GC collects unreachable cycles & preserves live roots", R"fy(
 class Node {
     public field id: int = 0;
     public field next: Node? = null;
@@ -1934,20 +1935,20 @@ class GcCycleDemo {
         for i in 1..40 {
             makeGarbage;
         }
-        Kinet.gc;
+        Feyrn.gc;
 
         Console.log <- root.id;
         Console.log <- root.next?id ?? -1;
     }
 }
-)kn", "GcCycleDemo::main", {"100", "200"}, [](const VmResult& r, std::string& note) {
+)fy", "GcCycleDemo::main", {"100", "200"}, [](const VmResult& r, std::string& note) {
         note = "collected=" + std::to_string(r.gcObjectsCollected) +
                ", liveGc=" + std::to_string(r.liveGcAfterRun) +
                ", cycles=" + std::to_string(r.gcCycles);
         return r.gcObjectsCollected >= 80 && r.liveGcAfterRun == 2 && r.gcCycles >= 1;
     });
 
-    t.expectVmCheck("82. VM 5C.1: Incremental GC auto-triggers on high allocation volume & traces ref arrays", R"kn(
+    t.expectVmCheck("82. VM 5C.1: Incremental GC auto-triggers on high allocation volume & traces ref arrays", R"fy(
 class Box {
     public field v: int = 0;
     constructor {
@@ -1963,16 +1964,16 @@ class GcAutoDemo {
             tmp: Box = new Box <- i;
             if tmp.v < 0 { Console.log <- tmp.v; }
         }
-        Kinet.gc;
+        Feyrn.gc;
         Console.log <- kept[0].v + kept[1].v + kept[2].v;
     }
 }
-)kn", "GcAutoDemo::main", {"66"}, [](const VmResult& r, std::string& note) {
+)fy", "GcAutoDemo::main", {"66"}, [](const VmResult& r, std::string& note) {
         note = "cycles=" + std::to_string(r.gcCycles) + ", collected=" + std::to_string(r.gcObjectsCollected);
         return r.gcCycles >= 1 && r.gcObjectsCollected >= 250 && r.liveGcAfterRun == 4;
     });
 
-    t.expectVmCheck("83. VM 5C.1: Chunked arena with dynamic size & chunk overflow (zero pointer invalidation)", R"kn(
+    t.expectVmCheck("83. VM 5C.1: Chunked arena with dynamic size & chunk overflow (zero pointer invalidation)", R"fy(
 *no-gc
 class Item {
     public field x: int = 0;
@@ -1998,13 +1999,13 @@ class ArenaDemo {
         }
     }
 }
-)kn", "ArenaDemo::main", {"60", "41"}, [](const VmResult& r, std::string& note) {
+)fy", "ArenaDemo::main", {"60", "41"}, [](const VmResult& r, std::string& note) {
         note = "arenaAllocs=" + std::to_string(r.totalArenaAllocs) +
                ", chunks=" + std::to_string(r.arenaChunksAllocated);
         return r.totalArenaAllocs == 3 && r.arenaChunksAllocated >= 2 && r.liveOwnedAfterRun == 0;
     });
 
-    t.expectVmOutput("84. VM 5C.1: Arena escape via copy (to outer safe) & move (to outer scoped, 0 leaks)", R"kn(
+    t.expectVmOutput("84. VM 5C.1: Arena escape via copy (to outer safe) & move (to outer scoped, 0 leaks)", R"fy(
 class Packet {
     public field code: int = 0;
     public field payload: string = "";
@@ -2031,9 +2032,9 @@ class ArenaEscapeDemo {
         Console.log <- scopedOut?payload ?? "";
     }
 }
-)kn", "ArenaEscapeDemo::main", {"7", "9", "moved-out-of-arena-long-string-value"});
+)fy", "ArenaEscapeDemo::main", {"7", "9", "moved-out-of-arena-long-string-value"});
 
-    t.expectSema("85. Sema 5C.1: Arena escape into outer safe variable without copy rejected", R"kn(
+    t.expectSema("85. Sema 5C.1: Arena escape into outer safe variable without copy rejected", R"fy(
 class Item {}
 class BadArenaSafe {
     test {
@@ -2045,9 +2046,9 @@ class BadArenaSafe {
         Console.log <- 1;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("86. Sema 5C.1: Use-after-move of arena variable moved to outer scoped rejected", R"kn(
+    t.expectSema("86. Sema 5C.1: Use-after-move of arena variable moved to outer scoped rejected", R"fy(
 class Item { field x: int = 1; }
 class BadArenaMove {
     test {
@@ -2059,9 +2060,9 @@ class BadArenaMove {
         }
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("87. VM 5C.2: throw / try with multi-frame stack unwinding, typed catch (as), and after", R"kn(
+    t.expectVmOutput("87. VM 5C.2: throw / try with multi-frame stack unwinding, typed catch (as), and after", R"fy(
 *no-gc
 class AppError {
     parent this public RuntimeException;
@@ -2102,9 +2103,9 @@ class UnwindDemo {
         }
     }
 }
-)kn", "UnwindDemo::main", {"caught:boom-deep", "try-after"});
+)fy", "UnwindDemo::main", {"caught:boom-deep", "try-after"});
 
-    t.expectVmOutput("88. VM 5C.2: defer exception & defer always run in LIFO on unwind (unreached defer skipped, 0 leaks)", R"kn(
+    t.expectVmOutput("88. VM 5C.2: defer exception & defer always run in LIFO on unwind (unreached defer skipped, 0 leaks)", R"fy(
 *no-gc
 class DeferExDemo {
     risky {
@@ -2133,12 +2134,12 @@ class DeferExDemo {
         risky <- false;
     }
 }
-)kn", "DeferExDemo::main", {
+)fy", "DeferExDemo::main", {
         "ex-2", "always-1", "caught:bad-state",
         "ok-body", "ret-only", "always-1"
     });
 
-    t.expectVmOutput("89. VM 5C.2: Zero-allocation Exceptional<T> (T~) return, .hasException, .exception, .suppress, reassign", R"kn(
+    t.expectVmOutput("89. VM 5C.2: Zero-allocation Exceptional<T> (T~) return, .hasException, .exception, .suppress, reassign", R"fy(
 *no-gc
 class ExceptionalDemo {
     parse (string~) {
@@ -2165,9 +2166,9 @@ class ExceptionalDemo {
         Console.log <- badRes.len;
     }
 }
-)kn", "ExceptionalDemo::main", {"false", "13", "parse-failed", "false", "9"});
+)fy", "ExceptionalDemo::main", {"false", "13", "parse-failed", "false", "9"});
 
-    t.expectVmOutput("90. VM 5C.2: Call-site exceptional wrapping `defMethod~` catches thrown exception into T~", R"kn(
+    t.expectVmOutput("90. VM 5C.2: Call-site exceptional wrapping `defMethod~` catches thrown exception into T~", R"fy(
 *no-gc
 class WrapCallDemo {
     divCheck (int) {
@@ -2190,9 +2191,9 @@ class WrapCallDemo {
         Console.log <- b.hasException;
     }
 }
-)kn", "WrapCallDemo::main", {"false", "25", "true", "false"});
+)fy", "WrapCallDemo::main", {"false", "25", "true", "false"});
 
-    t.expectVmOutput("91. VM 5C.2: Unwrapping Exceptional<T> holding an exception traps and is caught by enclosing try", R"kn(
+    t.expectVmOutput("91. VM 5C.2: Unwrapping Exceptional<T> holding an exception traps and is caught by enclosing try", R"fy(
 *no-gc
 class TrapExDemo {
     failVal (int~) {
@@ -2213,9 +2214,9 @@ class TrapExDemo {
         }
     }
 }
-)kn", "TrapExDemo::main", {"trapped:missing-val"});
+)fy", "TrapExDemo::main", {"trapped:missing-val"});
 
-    t.expectVmError("92. VM 5C.2: Unhandled exception produces runtime error with stack trace", R"kn(
+    t.expectVmError("92. VM 5C.2: Unhandled exception produces runtime error with stack trace", R"fy(
 *no-gc
 class UncaughtDemo {
     boom {
@@ -2226,9 +2227,9 @@ class UncaughtDemo {
         boom;
     }
 }
-)kn", "UncaughtDemo::main", "Unhandled exception: IllegalStateException");
+)fy", "UncaughtDemo::main", "Unhandled exception: IllegalStateException");
 
-    t.expectVmCheck("93. VM 5C.3: Slab allocator (0 GC overhead in *no-gc) & Arena chunk freelist reuse", R"kn(
+    t.expectVmCheck("93. VM 5C.3: Slab allocator (0 GC overhead in *no-gc) & Arena chunk freelist reuse", R"fy(
 *no-gc
 class SmallObj {
     public field a: int = 1;
@@ -2252,7 +2253,7 @@ class PerfDemo {
         Console.log <- total;
     }
 }
-)kn", "PerfDemo::main", {"610"}, [](const VmResult& r, std::string& note) {
+)fy", "PerfDemo::main", {"610"}, [](const VmResult& r, std::string& note) {
         note = "slabAllocs=" + std::to_string(r.slabAllocs) +
                ", gcAllocs=" + std::to_string(r.totalGcAllocs) +
                ", arenaChunks=" + std::to_string(r.arenaChunksAllocated) +
@@ -2261,7 +2262,7 @@ class PerfDemo {
                r.arenaChunksAllocated == 1 && r.arenaChunkReuses == 9 && r.liveOwnedAfterRun == 0;
     });
 
-    t.expectVmOutput("94. VM 5C.3: *packed frame with bit[N], sbit[N], bit[8 << 1], sign extension & sizeOf()", R"kn(
+    t.expectVmOutput("94. VM 5C.3: *packed frame with bit[N], sbit[N], bit[8 << 1], sign extension & sizeOf()", R"fy(
 *no-gc
 *packed
 frame PacketHeader {
@@ -2291,17 +2292,17 @@ class PackedDemo {
         Console.log <- h.counter;
     }
 }
-)kn", "PackedDemo::main", {"4", "1", "0", "-5", "200", "1024", "1", "7", "65535"});
+)fy", "PackedDemo::main", {"4", "1", "0", "-5", "200", "1024", "1", "7", "65535"});
 
-    t.expectSema("95. Sema 5C.3: *packed frame rejects string/reference fields", R"kn(
+    t.expectSema("95. Sema 5C.3: *packed frame rejects string/reference fields", R"fy(
 *packed
 frame BadPacked {
     field flag: bit[1] = false;
     field text: string = "nope";
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("96. VM 5C.3: Union types (int || string) with zero-alloc tagged value & when narrowing", R"kn(
+    t.expectVmOutput("96. VM 5C.3: Union types (int || string) with zero-alloc tagged value & when narrowing", R"fy(
 *no-gc
 class UnionValDemo {
     pick (int || string) {
@@ -2327,9 +2328,9 @@ class UnionValDemo {
         Console.log <- describe <- b;
     }
 }
-)kn", "UnionValDemo::main", {"num:84", "str:hello-union"});
+)fy", "UnionValDemo::main", {"num:84", "str:hello-union"});
 
-    t.expectVmOutput("97. VM 5C.3: Union of classes calls common method directly & specific method after `as`", R"kn(
+    t.expectVmOutput("97. VM 5C.3: Union of classes calls common method directly & specific method after `as`", R"fy(
 *no-gc
 class Dog {
     public speak (string) { return "woof"; }
@@ -2363,9 +2364,9 @@ class UnionClassDemo {
         }
     }
 }
-)kn", "UnionClassDemo::main", {"woof", "meow", "ball", "tree"});
+)fy", "UnionClassDemo::main", {"woof", "meow", "ball", "tree"});
 
-    t.expectSema("98. Sema 5C.3: Non-exhaustive when on union type rejected", R"kn(
+    t.expectSema("98. Sema 5C.3: Non-exhaustive when on union type rejected", R"fy(
 class BadUnionWhen {
     test {
         -arg u: int || string;
@@ -2374,9 +2375,9 @@ class BadUnionWhen {
         };
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("99. VM 5C.3: provide / provided + forwarding + *auto-providing + qualified paths", R"kn(
+    t.expectVmOutput("99. VM 5C.3: provide / provided + forwarding + *auto-providing + qualified paths", R"fy(
 *no-gc
 frame Config {
     field mult: int = 10;
@@ -2420,9 +2421,9 @@ class ProvideDemo {
         }
     }
 }
-)kn", "ProvideDemo::main", {"50", "60", "LOG:30"});
+)fy", "ProvideDemo::main", {"50", "60", "LOG:30"});
 
-    t.expectSema("100. Sema 5C.3: Missing provided variable rejected at compile time", R"kn(
+    t.expectSema("100. Sema 5C.3: Missing provided variable rejected at compile time", R"fy(
 frame Ctx {}
 class MissingProvide {
     need {
@@ -2434,9 +2435,9 @@ class MissingProvide {
         need <- 10;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("101. Sema 5C.3: Passing provided parameter manually via <- rejected", R"kn(
+    t.expectSema("101. Sema 5C.3: Passing provided parameter manually via <- rejected", R"fy(
 frame Ctx {}
 class ManualProvideArg {
     need {
@@ -2449,9 +2450,9 @@ class ManualProvideArg {
         need <- 10, c;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("102. Audit 5C.4a: Move from arena to manual + array move + return from arena + break/throw unwind", R"kn(
+    t.expectVmOutput("102. Audit 5C.4a: Move from arena to manual + array move + return from arena + break/throw unwind", R"fy(
 *no-gc
 class Box {
     public field v: int = 0;
@@ -2511,9 +2512,9 @@ class ArenaEdgeDemo {
         Console.log <- retBox.v;
     }
 }
-)kn", "ArenaEdgeDemo::main", {"11", "3", "dtor:11", "caught:arena-err", "77", "dtor:77"});
+)fy", "ArenaEdgeDemo::main", {"11", "3", "dtor:11", "caught:arena-err", "77", "dtor:77"});
 
-    t.expectVmOutput("103. Audit 5C.4a: MoveScoped parameter transfers ownership cleanly (no double-free) & ExprStmt runs dtor", R"kn(
+    t.expectVmOutput("103. Audit 5C.4a: MoveScoped parameter transfers ownership cleanly (no double-free) & ExprStmt runs dtor", R"fy(
 *no-gc
 scoped class Res {
     public field id: int = 0;
@@ -2544,9 +2545,9 @@ class MoveParamDemo {
         Console.log <- "done";
     }
 }
-)kn", "MoveParamDemo::main", {"used:1", "free:1", "free:2", "done"});
+)fy", "MoveParamDemo::main", {"used:1", "free:1", "free:2", "done"});
 
-    t.expectVmCheck("104. Audit 5C.4a: GC traces live objects inside Union (A || B) and Tuple (A, int) roots", R"kn(
+    t.expectVmCheck("104. Audit 5C.4a: GC traces live objects inside Union (A || B) and Tuple (A, int) roots", R"fy(
 class Tag {
     public field code: int = 0;
     constructor {
@@ -2567,19 +2568,19 @@ class GcUnionTupleDemo {
             junk: Tag = new Tag <- i;
             if junk.code < 0 { Console.log <- junk.code; }
         }
-        Kinet.gc;
+        Feyrn.gc;
         if u as Tag t {
             Console.log <- t.code;
         }
         Console.log <- tup[0].code;
     }
 }
-)kn", "GcUnionTupleDemo::main", {"44", "55"}, [](const VmResult& r, std::string& note) {
+)fy", "GcUnionTupleDemo::main", {"44", "55"}, [](const VmResult& r, std::string& note) {
         note = "liveGc=" + std::to_string(r.liveGcAfterRun) + ", collected=" + std::to_string(r.gcObjectsCollected);
         return r.liveGcAfterRun == 2 && r.gcObjectsCollected >= 100;
     });
 
-    t.expectVmOutput("105. VM 5C.4b: phase state graph (Opened -> Active -> Committed/RolledBack) + if/else merge + when @Phase", R"kn(
+    t.expectVmOutput("105. VM 5C.4b: phase state graph (Opened -> Active -> Committed/RolledBack) + if/else merge + when @Phase", R"fy(
 *no-gc
 class SqlTransaction {
     phase Opened, Active, Committed, RolledBack;
@@ -2637,9 +2638,9 @@ class PhaseDemo {
         tx2.rollback;
     }
 }
-)kn", "PhaseDemo::main", {"tx:begin", "tx:exec:INSERT", "tx:commit", "state:Opened", "tx:begin", "tx:rollback"});
+)fy", "PhaseDemo::main", {"tx:begin", "tx:exec:INSERT", "tx:commit", "state:Opened", "tx:begin", "tx:rollback"});
 
-    t.expectSema("106. Sema 5C.4b: Calling phase-restricted method in wrong phase rejected", R"kn(
+    t.expectSema("106. Sema 5C.4b: Calling phase-restricted method in wrong phase rejected", R"fy(
 class Tx {
     phase Opened, Active, Closed;
     public phase Opened open { phase = Active; }
@@ -2652,9 +2653,9 @@ class BadPhaseCall {
         tx.query;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("107. Sema 5C.4b: Scoped phased object leaving scope in non-terminal phase rejected", R"kn(
+    t.expectSema("107. Sema 5C.4b: Scoped phased object leaving scope in non-terminal phase rejected", R"fy(
 class Tx {
     phase Opened, Active, Closed;
     public phase Opened open { phase = Active; }
@@ -2666,9 +2667,9 @@ class BadTerminalPhase {
         tx.open;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("108. Sema 5C.4b: Loop phase invariant violation (irreversible transition inside loop) rejected", R"kn(
+    t.expectSema("108. Sema 5C.4b: Loop phase invariant violation (irreversible transition inside loop) rejected", R"fy(
 class Tx {
     phase Opened, Active, Closed;
     public phase Opened open { phase = Active; }
@@ -2683,9 +2684,9 @@ class BadLoopPhase {
         }
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("109. VM 5C.4b: shared phase atomic 16-bit CAS returns PhaseConflictException in T~ on double transition", R"kn(
+    t.expectVmOutput("109. VM 5C.4b: shared phase atomic 16-bit CAS returns PhaseConflictException in T~ on double transition", R"fy(
 *no-gc
 class SharedTx {
     shared phase Opened, Committed;
@@ -2716,18 +2717,18 @@ class SharedPhaseDemo {
         r2.suppress;
     }
 }
-)kn", "SharedPhaseDemo::main", {"false", "true", "true", "true"});
+)fy", "SharedPhaseDemo::main", {"false", "true", "true", "true"});
 
-    t.expectSema("110. Sema 5C.4b: shared phase method with transition must return T~", R"kn(
+    t.expectSema("110. Sema 5C.4b: shared phase method with transition must return T~", R"fy(
 class BadSharedTx {
     shared phase Opened, Closed;
     phase Opened close {
         phase = Closed;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("111. Core 6.1: Custom mark-processor uses LockableCompileTarget contract polymorphically across var & field", R"kn(
+    t.expectSema("111. Core 6.1: Custom mark-processor uses LockableCompileTarget contract polymorphically across var & field", R"fy(
 *applicate <- Application.VAR, Application.FIELD
 public mark Freeze {}
 
@@ -2750,9 +2751,9 @@ class FreezeDemo {
         v = 3;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmCheck("112. Opt 6.1: Constant folding (60 * 1000L, 2 ** 10), dead branch elimination & static arena pre-sizing", R"kn(
+    t.expectVmCheck("112. Opt 6.1: Constant folding (60 * 1000L, 2 ** 10), dead branch elimination & static arena pre-sizing", R"fy(
 *no-gc
 class BigItem {
     public field a: int = 1;
@@ -2782,14 +2783,14 @@ class OptDemo {
         }
     }
 }
-)kn", "OptDemo::main", {"60000", "1024", "5"}, [](const VmResult& r, std::string& note) {
+)fy", "OptDemo::main", {"60000", "1024", "5"}, [](const VmResult& r, std::string& note) {
         note = "ops=" + std::to_string(r.instructionsExecuted) + ", chunks=" + std::to_string(r.arenaChunksAllocated);
         return r.arenaChunksAllocated == 1 && r.instructionsExecuted < 60;
     });
 
-    t.expectKbcRoundTrip("113. KBC 6.1: Binary .kbc serialize -> deserialize -> execute round-trip", R"kn(
+    t.expectFbcRoundTrip("113. FBC 6.1: Binary .fbc serialize -> deserialize -> execute round-trip", R"fy(
 *no-gc
-class KbcApp {
+class FbcApp {
     fact (int) {
         -arg n: int;
         if n <= 1 { return 1; }
@@ -2799,30 +2800,30 @@ class KbcApp {
         Console.log <- "fact5=" + (fact <- 5);
     }
 }
-)kn", "KbcApp::main", {"fact5=120"});
+)fy", "FbcApp::main", {"fact5=120"});
 
-    t.expectSemaMulti("114. Props 6.1: props.kn maxStructuresPerFile enforces per-file structure limit", {
-        R"kn(
+    t.expectSemaMulti("114. Props 6.1: props.fy maxStructuresPerFile enforces per-file structure limit", {
+        R"fy(
 props ProjectProps {
     prop maxStructuresPerFile {
         link -arg limit: int;
         limit = 1;
     }
 }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 class First {}
 class Second {}
-)kn"
+)fy"
     }, true);
 
     t.expectSemaMulti("115. Props 6.1: *no-gc emits warning (not error) for safe variable", {
-        R"kn(
+        R"fy(
 props ProjectProps {
     prop checkInfiniteLoops { return true; }
 }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 class Item {}
 *no-gc
 class BadGcVar {
@@ -2831,11 +2832,11 @@ class BadGcVar {
         Console.log <- 1;
     }
 }
-)kn"
+)fy"
     }, false);
 
     t.expectSemaMulti("116. Sema: package-protected, project-protected, api-protected & unknown modifier rejected", {
-        R"kn(
+        R"fy(
 namespace app.core;
 *no-gc
 public class Service {
@@ -2844,8 +2845,8 @@ public class Service {
     api-protected field apiVal: int = 3;
     public selfCheck (int) { return apiVal; }
 }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace other.mod;
 import app.core.*;
 *no-gc
@@ -2857,10 +2858,10 @@ class ExternalClient {
         Console.log <- s.apiVal;  // rejected (same project, different class -> api-protected!)
     }
 }
-)kn"
+)fy"
     }, true, "Cannot access api-protected member");
 
-    t.expectVmOutput("117. VM 6.1: Method-local `class-manage` & `lazy class-manage` persist across calls (initialized once)", R"kn(
+    t.expectVmOutput("117. VM 6.1: Method-local `class-manage` & `lazy class-manage` persist across calls (initialized once)", R"fy(
 *no-gc
 class StaticLocalDemo {
     counter (int) {
@@ -2877,9 +2878,9 @@ class StaticLocalDemo {
         Console.log <- counter <- 123;
     }
 }
-)kn", "StaticLocalDemo::main", {"51", "52", "53"});
+)fy", "StaticLocalDemo::main", {"51", "52", "53"});
 
-    t.expectSema("118. Sema 6.1: Non-lazy `class-manage` local variable cannot reference method parameter", R"kn(
+    t.expectSema("118. Sema 6.1: Non-lazy `class-manage` local variable cannot reference method parameter", R"fy(
 class BadStaticLocal {
     test {
         -arg x: int;
@@ -2887,9 +2888,9 @@ class BadStaticLocal {
         Console.log <- bad;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("119. VM 6.1: `lazy` method (Lazy<T>) defers evaluation, caches result & resets on .suppress", R"kn(
+    t.expectVmOutput("119. VM 6.1: `lazy` method (Lazy<T>) defers evaluation, caches result & resets on .suppress", R"fy(
 *no-gc
 class LazyDemo {
     field runs: int = 0;
@@ -2914,9 +2915,9 @@ class LazyDemo {
         Console.log <- d.runs;
     }
 }
-)kn", "LazyDemo::main", {"0", "100", "100", "1", "200", "2"});
+)fy", "LazyDemo::main", {"0", "100", "100", "1", "200", "2"});
 
-    t.expectVmOutput("120. Core 6.1b: *utility processor traverses cls.fields & cls.methods, sets isClassManage & executes statically", R"kn(
+    t.expectVmOutput("120. Core 6.1b: *utility processor traverses cls.fields & cls.methods, sets isClassManage & executes statically", R"fy(
 *applicate <- Application.CLASS
 public mark StaticUtil {}
 
@@ -2956,9 +2957,9 @@ class UtilityRunner {
         Console.log <- MathUtil.scale <- 7;
     }
 }
-)kn", "UtilityRunner::main", {"10", "70", "21"});
+)fy", "UtilityRunner::main", {"10", "70", "21"});
 
-    t.expectSema("121. Core 6.1b: ClassManageableCompileTarget works polymorphically on both field and method targets", R"kn(
+    t.expectSema("121. Core 6.1b: ClassManageableCompileTarget works polymorphically on both field and method targets", R"fy(
 *applicate <- Application.FIELD, Application.METHOD
 public mark MakeStatic {}
 
@@ -2979,9 +2980,9 @@ class DemoStatic {
     *make-static
     field counter: int = 0;
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("122. Core 6.1b: Nested navigation cls.methods -> m.params locks all parameters of every method", R"kn(
+    t.expectSema("122. Core 6.1b: Nested navigation cls.methods -> m.params locks all parameters of every method", R"fy(
 *applicate <- Application.CLASS
 public mark LockAllParams {}
 
@@ -3005,9 +3006,9 @@ class StrictService {
         Console.log <- x;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("123. Meta 6.1c: Typed AST codegen (*setter stdlib + custom *getter via methodBuilder)", R"kn(
+    t.expectVmOutput("123. Meta 6.1c: Typed AST codegen (*setter stdlib + custom *getter via methodBuilder)", R"fy(
 *applicate <- Application.CLASS
 public mark Getter {}
 
@@ -3046,9 +3047,9 @@ class GetterSetterDemo {
         Console.log <- p.getHp;
     }
 }
-)kn", "GetterSetterDemo::main", {"50", "7", "120"});
+)fy", "GetterSetterDemo::main", {"50", "7", "120"});
 
-    t.expectVmOutput("124. Meta 6.1c: Lambda-based cls.fieldBuilder (CodeExpr) & cls.methodBuilder (CodeBlock) with zero code strings", R"kn(
+    t.expectVmOutput("124. Meta 6.1c: Lambda-based cls.fieldBuilder (CodeExpr) & cls.methodBuilder (CodeBlock) with zero code strings", R"fy(
 *applicate <- Application.CLASS
 public mark WithBonus {}
 
@@ -3086,9 +3087,9 @@ class GenMemberDemo {
         Console.log <- ps.totalScore;
     }
 }
-)kn", "GenMemberDemo::main", {"23", "100"});
+)fy", "GenMemberDemo::main", {"23", "100"});
 
-    t.expectVmError("125. Meta 6.1c: Lambda-based method.addRequire ([x] => x > 0) traps on invalid arg", R"kn(
+    t.expectVmError("125. Meta 6.1c: Lambda-based method.addRequire ([x] => x > 0) traps on invalid arg", R"fy(
 *applicate <- Application.METHOD
 public mark PositiveArg {}
 
@@ -3113,9 +3114,9 @@ class GuardedMath {
         Console.log <- doubleIt <- -1;
     }
 }
-)kn", "GuardedMath::main", "RequireMaskThrownException");
+)fy", "GuardedMath::main", "RequireMaskThrownException");
 
-    t.expectVmOutput("126. Meta 6.1c: Compile-time AOP (prependBody, appendBody, addEnsure) runs on normal & early return", R"kn(
+    t.expectVmOutput("126. Meta 6.1c: Compile-time AOP (prependBody, appendBody, addEnsure) runs on normal & early return", R"fy(
 *applicate <- Application.METHOD
 public mark Traced {}
 
@@ -3150,9 +3151,9 @@ class AopService {
         Console.log <- s.run <- 9;
     }
 }
-)kn", "AopService::main", {">> enter", "body:9", "<< exit", "10"});
+)fy", "AopService::main", {">> enter", "body:9", "<< exit", "10"});
 
-    t.expectVmOutput("127. Meta 6.1c: Spring-style meta-mark composition (*rest-controller -> *controller + *json-body) & hasMark", R"kn(
+    t.expectVmOutput("127. Meta 6.1c: Spring-style meta-mark composition (*rest-controller -> *controller + *json-body) & hasMark", R"fy(
 *applicate <- Application.CLASS
 public mark Controller {}
 
@@ -3191,9 +3192,9 @@ class MetaMarkDemo {
         Console.log <- api.contentType;
     }
 }
-)kn", "MetaMarkDemo::main", {"application/json"});
+)fy", "MetaMarkDemo::main", {"application/json"});
 
-    t.expectSema("128. Meta 6.1c: compileFinish scans project.classesWithMark across entire project", R"kn(
+    t.expectSema("128. Meta 6.1c: compileFinish scans project.classesWithMark across entire project", R"fy(
 *applicate <- Application.CLASS
 public mark Service {}
 
@@ -3217,9 +3218,9 @@ class AuthService {}
 class BillingService {}
 
 class PlainHelper {}
-)kn", true);
+)fy", true);
 
-    t.expectSema("129. Meta 6.1c: *setter automatically skips lock fields (setId not generated)", R"kn(
+    t.expectSema("129. Meta 6.1c: *setter automatically skips lock fields (setId not generated)", R"fy(
 *setter
 class LockedModel {
     lock field id: int = 1;
@@ -3230,26 +3231,26 @@ class BadSetLock {
         m.setId <- 2;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("130. Audit: GC with non-zero primitive class-manage fields & Kinet.gc", R"kn(
+    t.expectVmOutput("130. Audit: GC with non-zero primitive class-manage fields & Feyrn.gc", R"fy(
 class GcGlobalHost {
     class-manage field counter: int = 42;
     class-manage field label: string = "hello-gc-global-long-string-over-23-bytes";
 
     main {
-        Kinet.gc;
+        Feyrn.gc;
         for i in 0..<80 {
             tmp: GcGlobalHost = new GcGlobalHost;
         }
-        Kinet.gc;
+        Feyrn.gc;
         Console.log <- GcGlobalHost.counter;
         Console.log <- GcGlobalHost.label;
     }
 }
-)kn", "GcGlobalHost::main", {"42", "hello-gc-global-long-string-over-23-bytes"});
+)fy", "GcGlobalHost::main", {"42", "hello-gc-global-long-string-over-23-bytes"});
 
-    t.expectVmError("131. Audit: Unhandled exception preserves trace cleanly without UAF", R"kn(
+    t.expectVmError("131. Audit: Unhandled exception preserves trace cleanly without UAF", R"fy(
 class Bomb {
     boom {
         ex: RuntimeException = new RuntimeException <- "boom!";
@@ -3260,18 +3261,18 @@ class Bomb {
         b.boom;
     }
 }
-)kn", "Bomb::main", "Unhandled exception: RuntimeException");
+)fy", "Bomb::main", "Unhandled exception: RuntimeException");
 
-    t.expectSema("132. Audit: Cyclic inheritance rejected without stack overflow", R"kn(
+    t.expectSema("132. Audit: Cyclic inheritance rejected without stack overflow", R"fy(
 class CycleA {
     extend this public CycleB;
 }
 class CycleB {
     extend this public CycleA;
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmError("133. Audit: INT64_MIN / -1 traps cleanly instead of SIGFPE", R"kn(
+    t.expectVmError("133. Audit: INT64_MIN / -1 traps cleanly instead of SIGFPE", R"fy(
 class DivMin {
     main {
         a: long = -9223372036854775807L - 1L;
@@ -3279,9 +3280,9 @@ class DivMin {
         Console.log <- a / b;
     }
 }
-)kn", "DivMin::main", "Integer overflow in division");
+)fy", "DivMin::main", "Integer overflow in division");
 
-    t.expectVmOutput("134. Audit: Vtable dispatches distinct overloads with identical arity", R"kn(
+    t.expectVmOutput("134. Audit: Vtable dispatches distinct overloads with identical arity", R"fy(
 contract Formatter {
     embody fmt (string) { -arg x: int; }
     embody fmt (string) { -arg s: string; }
@@ -3296,9 +3297,9 @@ class MyFormatter {
         Console.log <- f.fmt <- "ok";
     }
 }
-)kn", "MyFormatter::main", {"int:7", "str:ok"});
+)fy", "MyFormatter::main", {"int:7", "str:ok"});
 
-    t.expectVmOutput("135. Audit: Inner-scope scoped destructor runs on throw with 0 leaks", R"kn(
+    t.expectVmOutput("135. Audit: Inner-scope scoped destructor runs on throw with 0 leaks", R"fy(
 scoped class InnerRes {
     field id: int = 0;
     constructor { -arg i: int; id = i; }
@@ -3322,20 +3323,20 @@ class UnwindInnerDemo {
         }
     }
 }
-)kn", "UnwindInnerDemo::main", {"dtor:99", "caught"});
+)fy", "UnwindInnerDemo::main", {"dtor:99", "caught"});
 
     {
-        std::vector<uint8_t> badKbc = {
-            0x4B, 0x42, 0x43, 0x00,
+        std::vector<uint8_t> badFbc = {
+            0x46, 0x42, 0x43, 0x00,
             0x07, 0x00, 0x00, 0x00,
             0xFF, 0xFF, 0xFF, 0x7F
         };
         std::string err;
-        auto res = KbcSerializer::deserialize(badKbc, &err);
-        t.expectBool("136. Audit: Malformed .kbc rejected safely", !res.has_value() && !err.empty(), err);
+        auto res = FbcSerializer::deserialize(badFbc, &err);
+        t.expectBool("136. Audit: Malformed .fbc rejected safely", !res.has_value() && !err.empty(), err);
     }
 
-    t.expectKbcRoundTrip("137. Reflect 6.1d: Runtime classOf(primitives & classes), TypeMeta/FieldMeta/MethodMeta/ParamMeta + getMark + .kbc round-trip", R"kn(
+    t.expectFbcRoundTrip("137. Reflect 6.1d: Runtime classOf(primitives & classes), TypeMeta/FieldMeta/MethodMeta/ParamMeta + getMark + .fbc round-trip", R"fy(
 namespace demo.refl;
 
 *runtime
@@ -3388,7 +3389,7 @@ class ReflectApp {
         }
     }
 }
-)kn", "ReflectApp::main", {
+)fy", "ReflectApp::main", {
         "int:true:4",
         "string:true:24",
         "bool:true:1",
@@ -3399,7 +3400,7 @@ class ReflectApp {
         "int:1:amount:true"
     });
 
-    t.expectVmOutput("138. Reflect 6.1d: Runtime Class combinators (.nullable, .array, .exceptional, .exact, .or, .atPhase) & Types.tuple/bit/sbit", R"kn(
+    t.expectVmOutput("138. Reflect 6.1d: Runtime Class combinators (.nullable, .array, .exceptional, .exact, .or, .atPhase) & Types.tuple/bit/sbit", R"fy(
 class Conn {
     phase Closed, Open;
 }
@@ -3425,7 +3426,7 @@ class CombinatorApp {
         Console.log <- (ci.nullable.equals <- cNull);
     }
 }
-)kn", "CombinatorApp::main", {
+)fy", "CombinatorApp::main", {
         "true:true",
         "true:true:true",
         "true:2",
@@ -3434,7 +3435,7 @@ class CombinatorApp {
         "true"
     });
 
-    t.expectVmOutput("139. Builder 6.1d: CompileArgument (auto-naming with collision avoidance, defaultValue, lock, select) + methodBuilder return-type auto-inference + ensure", R"kn(
+    t.expectVmOutput("139. Builder 6.1d: CompileArgument (auto-naming with collision avoidance, defaultValue, lock, select) + methodBuilder return-type auto-inference + ensure", R"fy(
 *applicate <- Application.CLASS
 public mark AutoMethods {}
 
@@ -3514,9 +3515,9 @@ class BuilderInferDemo {
         c.ping;
     }
 }
-)kn", "BuilderInferDemo::main", {"42", "99", "ok", "yes:nil", "pong"});
+)fy", "BuilderInferDemo::main", {"42", "99", "ok", "yes:nil", "pong"});
 
-    t.expectVmOutput("140. Builder 6.1d: cls.fieldBuilder (initializer, class-manage, aliasTo chain field)", R"kn(
+    t.expectVmOutput("140. Builder 6.1d: cls.fieldBuilder (initializer, class-manage, aliasTo chain field)", R"fy(
 *applicate <- Application.CLASS
 public mark WithFields {}
 
@@ -3560,9 +3561,9 @@ class DerivedData {
         Console.log <- d.secret;
     }
 }
-)kn", "DerivedData::main", {"77", "55", "88"});
+)fy", "DerivedData::main", {"77", "55", "88"});
 
-    t.expectVmOutput("141. Builder 6.1d: cls.constructorBuilder (constructBase + class-manage) & cls.destructorBuilder (scoped, 0 leaks)", R"kn(
+    t.expectVmOutput("141. Builder 6.1d: cls.constructorBuilder (constructBase + class-manage) & cls.destructorBuilder (scoped, 0 leaks)", R"fy(
 *applicate <- Application.CLASS
 public mark AutoLifecycle {}
 
@@ -3617,9 +3618,9 @@ class LifecycleRunner {
         Console.log <- b.baseVal;
     }
 }
-)kn", "LifecycleRunner::main", {"static-ctor", "ctor:123", "123", "dtor:123"});
+)fy", "LifecycleRunner::main", {"static-ctor", "ctor:123", "123", "dtor:123"});
 
-    t.expectVmOutput("142. Builder 6.1d: compileFinish project builders (classBuilder, frameBuilder, enumBuilder, findClass, subtypesOf, classesWithMark)", R"kn(
+    t.expectVmOutput("142. Builder 6.1d: compileFinish project builders (classBuilder, frameBuilder, enumBuilder, findClass, subtypesOf, classesWithMark)", R"fy(
 *applicate <- Application.CLASS
 public mark Entity {}
 
@@ -3692,9 +3693,9 @@ class ProjectGenRunner {
         Console.log <- impl.id;
     }
 }
-)kn", "ProjectGenRunner::main", {"1:ERR", "42", "777"});
+)fy", "ProjectGenRunner::main", {"1:ERR", "42", "777"});
 
-    t.expectVmOutput("143. Mutation 6.1d: In-place mutations (appendArguments, addDefer, replaceBody, setReturnType, removeField, removeMethod, addContract, field.setInitializer)", R"kn(
+    t.expectVmOutput("143. Mutation 6.1d: In-place mutations (appendArguments, addDefer, replaceBody, setReturnType, removeField, removeMethod, addContract, field.setInitializer)", R"fy(
 *applicate <- Application.CLASS
 public mark PatchMe {}
 
@@ -3751,9 +3752,9 @@ class PatchTarget {
         Console.log <- p.ping;
     }
 }
-)kn", "PatchTarget::main", {"deferred", "30", "deferred", "15", "33"});
+)fy", "PatchTarget::main", {"deferred", "30", "deferred", "15", "33"});
 
-    t.expectVmOutput("144. Reflect 6.1d: Polymorphic ReflectTarget helper accepts Class, RuntimeField, and RuntimeMethod uniformly", R"kn(
+    t.expectVmOutput("144. Reflect 6.1d: Polymorphic ReflectTarget helper accepts Class, RuntimeField, and RuntimeMethod uniformly", R"fy(
 *applicate <- Application.CLASS, Application.FIELD, Application.METHOD
 public mark Marker {}
 
@@ -3782,13 +3783,13 @@ class PolyReflectApp {
         if mOpt as RuntimeMethod rm { Console.log <- (describe <- rm); }
     }
 }
-)kn", "PolyReflectApp::main", {
+)fy", "PolyReflectApp::main", {
         "Sample:2:true",
         "x:1:true",
         "foo:1:true"
     });
 
-    t.expectVmOutput("145. Ergonomics 6.2: Cascade operator '..' (fields, compound, flow calls, zero-arg, new, scoped, ranges)", R"kn(
+    t.expectVmOutput("145. Ergonomics 6.2: Cascade operator '..' (fields, compound, flow calls, zero-arg, new, scoped, ranges)", R"fy(
 *no-gc
 class Box {
     public field val: int = 0;
@@ -3825,9 +3826,9 @@ class CascadeDemo {
         Console.log <- w;
     }
 }
-)kn", "CascadeDemo::main", {"23", "ok", "10", "in-range"});
+)fy", "CascadeDemo::main", {"23", "ok", "10", "in-range"});
 
-    t.expectVmOutput("146. Ergonomics 6.2: Cascade '..' on CompileClassBuilder + right-associative '<-' without parens", R"kn(
+    t.expectVmOutput("146. Ergonomics 6.2: Cascade '..' on CompileClassBuilder + right-associative '<-' without parens", R"fy(
 *applicate <- Application.CLASS
 public mark AutoCounter {}
 
@@ -3867,9 +3868,9 @@ class CascadeMetaDemo {
         Console.log <- fmt <- m.inc;
     }
 }
-)kn", "CascadeMetaDemo::main", {"val=1", "val=2"});
+)fy", "CascadeMetaDemo::main", {"val=1", "val=2"});
 
-    t.expectVmOutput("147. Ergonomics 6.2: Flow-sensitive '!= null' and '== null' narrowing (if, &&, early return, else)", R"kn(
+    t.expectVmOutput("147. Ergonomics 6.2: Flow-sensitive '!= null' and '== null' narrowing (if, &&, early return, else)", R"fy(
 class Node {
     public field label: string = "";
     constructor { -arg l: string; label = l; }
@@ -3907,9 +3908,9 @@ class NullNarrowDemo {
         Console.log <- early <- n1;
     }
 }
-)kn", "NullNarrowDemo::main", {"L+R", "only-a:L", "a-null", "none", "L"});
+)fy", "NullNarrowDemo::main", {"L+R", "only-a:L", "a-null", "none", "L"});
 
-    t.expectSema("147b. Sema 6.2: Nullable access without null check still rejected", R"kn(
+    t.expectSema("147b. Sema 6.2: Nullable access without null check still rejected", R"fy(
 class Box {
     public field v: int = 1;
 }
@@ -3919,9 +3920,9 @@ class BadNull {
         Console.log <- b.v;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("148. Ergonomics 6.2: Immutable handle types (Class/RuntimeField) pass to normal '-arg' without 'link'", R"kn(
+    t.expectVmOutput("148. Ergonomics 6.2: Immutable handle types (Class/RuntimeField) pass to normal '-arg' without 'link'", R"fy(
 class Item {
     public field price: int = 10;
 }
@@ -3941,9 +3942,9 @@ class HandleArgDemo {
         }
     }
 }
-)kn", "HandleArgDemo::main", {"Item", "price"});
+)fy", "HandleArgDemo::main", {"Item", "price"});
 
-    t.expectVmOutput("149. Stdlib 6.2: Functional.kn (*no-gc lambda-contracts Action/Predicate/UnaryOperator/BinaryOperator/Consumer/Supplier)", R"kn(
+    t.expectVmOutput("149. Stdlib 6.2: Functional.fy (*no-gc lambda-contracts Action/Predicate/UnaryOperator/BinaryOperator/Consumer/Supplier)", R"fy(
 *no-gc
 class FunctionalDemo {
     runAction {
@@ -3978,9 +3979,9 @@ class FunctionalDemo {
         consumeStr <- ([] => "hello-functional"), ([s] => { Console.log <- s; });
     }
 }
-)kn", "FunctionalDemo::main", {"action-ok", "true", "14", "hello-functional"});
+)fy", "FunctionalDemo::main", {"action-ok", "true", "14", "hello-functional"});
 
-    t.expectVmOutput("150. Perf 6.2: CoW refcounted heap strings (>23B) across fields, arrays, concat & self-assign with 0 leaks", R"kn(
+    t.expectVmOutput("150. Perf 6.2: CoW refcounted heap strings (>23B) across fields, arrays, concat & self-assign with 0 leaks", R"fy(
 *no-gc
 class StrBox {
     public field text: string = "";
@@ -4000,7 +4001,7 @@ class CowStringDemo {
         Console.log <- arr[1];
     }
 }
-)kn", "CowStringDemo::main", {
+)fy", "CowStringDemo::main", {
         "very-long-prefix-exceeding-23-bytes-suffix-payload",
         "very-long-prefix-exceeding-23-bytes-suffix-payload",
         "very-long-prefix-exceeding-23-bytes-suffix-payload-v2"
@@ -4042,7 +4043,7 @@ class CowStringDemo {
                         : (vErr.empty() ? res.error : vErr));
     }
 
-    t.expectVmOutput("152. Concurrency 6.2: AtomicInt & AtomicBool across threads (Thread.spawnNoGc)", R"kn(
+    t.expectVmOutput("152. Concurrency 6.2: AtomicInt & AtomicBool across threads (Thread.spawnNoGc)", R"fy(
 *no-gc
 class AtomicDemo {
     main {
@@ -4074,9 +4075,9 @@ class AtomicDemo {
         Console.log <- sum.get;
     }
 }
-)kn", "AtomicDemo::main", {"10", "15", "12", "true", "20", "true", "true", "200"});
+)fy", "AtomicDemo::main", {"10", "15", "12", "true", "20", "true", "true", "200"});
 
-    t.expectVmOutput("153. Concurrency 6.2: scoped class Thread subclass (.start + RAII join in destructor)", R"kn(
+    t.expectVmOutput("153. Concurrency 6.2: scoped class Thread subclass (.start + RAII join in destructor)", R"fy(
 *no-gc
 class Payload {
     public field tag: string = "worker-payload-exceeding-23-bytes";
@@ -4116,9 +4117,9 @@ class ThreadSubclassDemo {
         Console.log <- acc.get;
     }
 }
-)kn", "ThreadSubclassDemo::main", {"worker-payload-exceeding-23-bytes", "42"});
+)fy", "ThreadSubclassDemo::main", {"worker-payload-exceeding-23-bytes", "42"});
 
-    t.expectSema("154. Sema 6.2: safe GC allocation inside Thread.run warns (advisory *no-gc)", R"kn(
+    t.expectSema("154. Sema 6.2: safe GC allocation inside Thread.run warns (advisory *no-gc)", R"fy(
 class Box {
     public field v: int = 1;
 }
@@ -4131,9 +4132,9 @@ scoped class BadThread {
         Console.log <- b.v;
     }
 }
-)kn", false);
+)fy", false);
 
-    t.expectVmOutput("155. Concurrency 6.2: Channel<int> & Channel<string> (CoW >23B) + tryReceive + close/catch", R"kn(
+    t.expectVmOutput("155. Concurrency 6.2: Channel<int> & Channel<string> (CoW >23B) + tryReceive + close/catch", R"fy(
 *no-gc
 class ChannelDemo {
     main {
@@ -4171,12 +4172,12 @@ class ChannelDemo {
         Console.log <- got;
     }
 }
-)kn", "ChannelDemo::main", {
+)fy", "ChannelDemo::main", {
         "true", "11", "22", "true", "caught-closed",
         "channel-heap-string-prefix-payload-over-23-bytes"
     });
 
-    t.expectVmOutput("156. Concurrency 6.2: Channel<T> move semantics for scoped objects (0 leaks)", R"kn(
+    t.expectVmOutput("156. Concurrency 6.2: Channel<T> move semantics for scoped objects (0 leaks)", R"fy(
 *no-gc
 scoped class MsgBox {
     public field code: int = 0;
@@ -4203,9 +4204,9 @@ class MoveChannelDemo {
         Console.log <- recv.label;
     }
 }
-)kn", "MoveChannelDemo::main", {"99", "moved-scoped-payload-over-23-bytes"});
+)fy", "MoveChannelDemo::main", {"99", "moved-scoped-payload-over-23-bytes"});
 
-    t.expectSema("157. Sema 6.2: Channel<T>.send use-after-move rejected", R"kn(
+    t.expectSema("157. Sema 6.2: Channel<T>.send use-after-move rejected", R"fy(
 *no-gc
 scoped class Token {
     public field id: int = 1;
@@ -4220,9 +4221,9 @@ class BadMove {
         Console.log <- tok.id;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("158. Concurrency 6.2: Shared<T> atomic refcounting across threads (0 leaks)", R"kn(
+    t.expectVmOutput("158. Concurrency 6.2: Shared<T> atomic refcounting across threads (0 leaks)", R"fy(
 *no-gc
 class SharedDemo {
     main {
@@ -4240,14 +4241,14 @@ class SharedDemo {
         Console.log <- s1.get;
     }
 }
-)kn", "SharedDemo::main", {
+)fy", "SharedDemo::main", {
         "1", "2",
         "shared-cow-string-longer-than-23-bytes",
         "1",
         "shared-cow-string-longer-than-23-bytes"
     });
 
-    t.expectVmOutput("159. Concurrency 6.2: Thread-safe lazy class-manage initialized once across concurrent threads", R"kn(
+    t.expectVmOutput("159. Concurrency 6.2: Thread-safe lazy class-manage initialized once across concurrent threads", R"fy(
 *no-gc
 class ConfigOnce {
     class-manage field initCount: int = 0;
@@ -4276,9 +4277,9 @@ class ConfigOnce {
         Console.log <- sum.get;
     }
 }
-)kn", "ConfigOnce::main", {"1", "3108"});
+)fy", "ConfigOnce::main", {"1", "3108"});
 
-    t.expectVmOutput("160. Concurrency 6.2: Tasks.scope structured concurrency with zero-copy link borrow", R"kn(
+    t.expectVmOutput("160. Concurrency 6.2: Tasks.scope structured concurrency with zero-copy link borrow", R"fy(
 *no-gc
 class SharedAcc {
     scoped field total: AtomicInt = new AtomicInt <- 0;
@@ -4311,9 +4312,9 @@ class TaskScopeDemo {
         Console.log <- acc.value;
     }
 }
-)kn", "TaskScopeDemo::main", {"100"});
+)fy", "TaskScopeDemo::main", {"100"});
 
-    t.expectVmOutput("161. Concurrency 6.2: async method (Incoming<T>) + wait + .wait + exception propagation", R"kn(
+    t.expectVmOutput("161. Concurrency 6.2: async method (Incoming<T>) + wait + .wait + exception propagation", R"fy(
 *no-gc
 class AsyncDemo {
     async calc (int) {
@@ -4336,7 +4337,7 @@ class AsyncDemo {
 
     main {
         t1: Incoming<int> = calc <- 6, 7;
-        t2: Incoming<string> = greet <- "kinet";
+        t2: Incoming<string> = greet <- "feyrn";
         Console.log <- wait t1;
         Console.log <- t2.wait;
         Console.log <- t1.isReady;
@@ -4352,9 +4353,9 @@ class AsyncDemo {
         }
     }
 }
-)kn", "AsyncDemo::main", {"42", "async-hello-exceeding-23-bytes-kinet", "true", "async-boom"});
+)fy", "AsyncDemo::main", {"42", "async-hello-exceeding-23-bytes-feyrn", "true", "async-boom"});
 
-    t.expectKbcRoundTrip("162. Runtime Marks 6.3a: *runtime retains field values in .kbc while non-runtime marks keep name only", R"kn(
+    t.expectFbcRoundTrip("162. Runtime Marks 6.3a: *runtime retains field values in .fbc while non-runtime marks keep name only", R"fy(
 *runtime
 *applicate <- Application.CLASS
 public mark RtTag {
@@ -4386,9 +4387,9 @@ class RetentionApp {
         }
     }
 }
-)kn", "RetentionApp::main", {"true", "true", "live:77", ":0"});
+)fy", "RetentionApp::main", {"true", "true", "live:77", ":0"});
 
-    t.expectKbcRoundTrip("163. Runtime Marks 6.3a: runtimeExecute bootstrap across Class/Field/Method/Param ordered by *order", R"kn(
+    t.expectFbcRoundTrip("163. Runtime Marks 6.3a: runtimeExecute bootstrap across Class/Field/Method/Param ordered by *order", R"fy(
 *runtime
 *applicate <- Application.CLASS, Application.FIELD, Application.METHOD, Application.PARAM
 public mark TraceRt {
@@ -4448,7 +4449,7 @@ class BootApp {
         Console.log <- "main";
     }
 }
-)kn", "BootApp::main", {
+)fy", "BootApp::main", {
         "p1:class:ServiceRt:svc",
         "p1:field:uid:id",
         "p1:method:handle:op",
@@ -4460,7 +4461,7 @@ class BootApp {
         "main"
     });
 
-    t.expectSema("164. Sema 6.3a: runtimeExecute on non-*runtime mark is rejected", R"kn(
+    t.expectSema("164. Sema 6.3a: runtimeExecute on non-*runtime mark is rejected", R"fy(
 *applicate <- Application.CLASS
 public mark PlainMark {
     field v: int = 1;
@@ -4474,9 +4475,9 @@ public mark-processor BadRtProc {
 }
 
 class App { main {} }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("165. Runtime Marks 6.3a: Types.classesWithMark + Class.fieldsWithMark/methodsWithMark + target-typed Class.newInstance", R"kn(
+    t.expectVmOutput("165. Runtime Marks 6.3a: Types.classesWithMark + Class.fieldsWithMark/methodsWithMark + target-typed Class.newInstance", R"fy(
 *runtime
 *applicate <- Application.CLASS
 public mark Command {
@@ -4530,18 +4531,18 @@ class RegistryApp {
         Console.log <- (pCls.methodsWithMark <- classOf(Flag)).len;
     }
 }
-)kn", "RegistryApp::main", {"2", "ping=pong:3", "echo=echo-ok", "1", "1"});
+)fy", "RegistryApp::main", {"2", "ping=pong:3", "echo=echo-ok", "1", "1"});
 
-    t.expectSema("166. Sema 6.3a: Class.newInstance without explicit nullable target type is rejected", R"kn(
+    t.expectSema("166. Sema 6.3a: Class.newInstance without explicit nullable target type is rejected", R"fy(
 class Box {}
 class App {
     main {
         x = classOf(Box).newInstance;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("167. FFI 6.3b: RawPointer<T> (*no-gc alloc, read, write, offset, isNull, free)", R"kn(
+    t.expectVmOutput("167. FFI 6.3b: RawPointer<T> (*no-gc alloc, read, write, offset, isNull, free)", R"fy(
 *no-gc
 class PtrApp {
     main {
@@ -4560,9 +4561,9 @@ class PtrApp {
         buf.free;
     }
 }
-)kn", "PtrApp::main", {"true", "false", "134", "true"});
+)fy", "PtrApp::main", {"true", "false", "134", "true"});
 
-    t.expectKbcRoundTrip("168. FFI 6.3b: extern \"C\" calling libc (abs, strlen) and libm (sqrt, pow) + .kbc round-trip", R"kn(
+    t.expectFbcRoundTrip("168. FFI 6.3b: extern \"C\" calling libc (abs, strlen) and libm (sqrt, pow) + .fbc round-trip", R"fy(
 *no-gc
 class NativeStd {
     class-manage extern "C" abs (int) { -arg x: int; }
@@ -4577,12 +4578,12 @@ class NativeStd {
         Console.log <- (pow <- 2.0, 5.0);
     }
 }
-)kn", "NativeStd::main", {"42", "12345", "5", "32"});
+)fy", "NativeStd::main", {"42", "12345", "5", "32"});
 
     {
-        const std::string hdrPath = "/tmp/kinet_ffi_test.h";
-        const std::string srcPath = "/tmp/kinet_ffi_test.c";
-        const std::string soPath  = "/tmp/libkinet_ffi_test.so";
+        const std::string hdrPath = "/tmp/feyrn_ffi_test.h";
+        const std::string srcPath = "/tmp/feyrn_ffi_test.c";
+        const std::string soPath  = "/tmp/libfeyrn_ffi_test.so";
         {
             std::ofstream hf(hdrPath);
             hf << "#pragma once\n"
@@ -4595,8 +4596,8 @@ class NativeStd {
         const int rc = std::system(("gcc -shared -fPIC " + srcPath + " -o " + soPath).c_str());
         t.expectBool("169a. FFI 6.3b: compile test C shared library", rc == 0);
         if (rc == 0) {
-            t.expectVmOutput("169b. FFI 6.3b: import \"header.h\" from cpp \"lib.so\" direct C calls + RawPointer<int>", R"kn(
-import "/tmp/kinet_ffi_test.h" from cpp "/tmp/libkinet_ffi_test.so";
+            t.expectVmOutput("169b. FFI 6.3b: import \"header.h\" from cpp \"lib.so\" direct C calls + RawPointer<int>", R"fy(
+import "/tmp/feyrn_ffi_test.h" from cpp "/tmp/libfeyrn_ffi_test.so";
 
 *no-gc
 class NativeMath {
@@ -4610,7 +4611,7 @@ class NativeMath {
         buf.free;
     }
 }
-)kn", "NativeMath::main", {"30", "15"});
+)fy", "NativeMath::main", {"30", "15"});
         }
         std::remove(hdrPath.c_str());
         std::remove(srcPath.c_str());
@@ -4627,20 +4628,20 @@ public:
     int value() const;
 };
 )cpp";
-        const auto gen = kinet::frontend::CppBridgeGen::generateFromSource(sampleHpp, "counter.hpp", "libcounter.so");
-        t.expectBool("170a. FFI 6.3b: kn bind generates C++ extern \"C\" bridge",
+        const auto gen = feyrn::frontend::CppBridgeGen::generateFromSource(sampleHpp, "counter.hpp", "libcounter.so");
+        t.expectBool("170a. FFI 6.3b: fy bind generates C++ extern \"C\" bridge",
                      gen.cppSource.find("extern \"C\"") != std::string::npos &&
                      gen.cppSource.find("Counter_new(int initial)") != std::string::npos &&
                      gen.cppSource.find("Counter_delete(void* self)") != std::string::npos &&
                      gen.cppSource.find("Counter_add(void* self, int delta)") != std::string::npos);
-        t.expectBool("170b. FFI 6.3b: kn bind generates scoped Kinet wrapper class",
-                     gen.kinetSource.find("public scoped class Counter") != std::string::npos &&
-                     gen.kinetSource.find("RawPointer<ubyte>") != std::string::npos &&
-                     gen.kinetSource.find("destructor") != std::string::npos);
-        t.expectSema("170c. FFI 6.3b: generated Kinet bridge wrapper passes type-checking", gen.kinetSource, false);
+        t.expectBool("170b. FFI 6.3b: fy bind generates scoped Feyrn wrapper class",
+                     gen.feyrnSource.find("public scoped class Counter") != std::string::npos &&
+                     gen.feyrnSource.find("RawPointer<ubyte>") != std::string::npos &&
+                     gen.feyrnSource.find("destructor") != std::string::npos);
+        t.expectSema("170c. FFI 6.3b: generated Feyrn bridge wrapper passes type-checking", gen.feyrnSource, false);
     }
 
-    t.expectVmOutput("171. Generics 6.3c: generic lambda-contracts Predicate<T>/Consumer<T>/Supplier<T>/BinaryOperator<T>/Function<T,R>", R"kn(
+    t.expectVmOutput("171. Generics 6.3c: generic lambda-contracts Predicate<T>/Consumer<T>/Supplier<T>/BinaryOperator<T>/Function<T,R>", R"fy(
 *no-gc
 class GenericFuncApp {
     main {
@@ -4658,18 +4659,18 @@ class GenericFuncApp {
         con.accept <- "gen-ok";
     }
 }
-)kn", "GenericFuncApp::main", {"true", "true", "v=42", "4", "gen-ok"});
+)fy", "GenericFuncApp::main", {"true", "true", "v=42", "4", "gen-ok"});
 
-    t.expectVmOutput("172. IO 6.3c: kinet.io File, FileWriter, FileReader (write, append, size, readAll, remove, 0 leaks)", R"kn(
-import kinet.io.*;
+    t.expectVmOutput("172. IO 6.3c: feyrn.io File, FileWriter, FileReader (write, append, size, readAll, remove, 0 leaks)", R"fy(
+import feyrn.io.*;
 
 *no-gc
 class IoApp {
     main {
-        f: File = new File <- "/tmp/kinet_io_test.txt";
+        f: File = new File <- "/tmp/feyrn_io_test.txt";
         wRes: bool~ = f.write <- "hello-";
         wRes.suppress;
-        aRes: bool~ = f.append <- "kinet-io";
+        aRes: bool~ = f.append <- "feyrn-io";
         aRes.suppress;
 
         Console.log <- f.exists;
@@ -4687,15 +4688,15 @@ class IoApp {
         Console.log <- f.exists;
     }
 }
-)kn", "IoApp::main", {"true", "14", "hello-kinet-io", "false"});
+)fy", "IoApp::main", {"true", "14", "hello-feyrn-io", "false"});
 
-    t.expectVmOutput("173. IO 6.3c: kinet.io missing file returns Exceptional<T> with IOException (0 leaks)", R"kn(
-import kinet.io.*;
+    t.expectVmOutput("173. IO 6.3c: feyrn.io missing file returns Exceptional<T> with IOException (0 leaks)", R"fy(
+import feyrn.io.*;
 
 *no-gc
 class IoErrApp {
     main {
-        f: File = new File <- "/tmp/definitely_missing_kinet_io_file.txt";
+        f: File = new File <- "/tmp/definitely_missing_feyrn_io_file.txt";
         Console.log <- f.exists;
         txt: string~ = f.readAll;
         Console.log <- txt.hasException;
@@ -4704,9 +4705,9 @@ class IoErrApp {
         }
     }
 }
-)kn", "IoErrApp::main", {"false", "true", "true"});
+)fy", "IoErrApp::main", {"false", "true", "true"});
 
-    t.expectVmOutput("174. Generics 6.4a: Full monomorphization of generic classes (Box<int>, Box<string>, Pair<K,V>, nested Box<Pair<...>>, T[], T?)", R"kn(
+    t.expectVmOutput("174. Generics 6.4a: Full monomorphization of generic classes (Box<int>, Box<string>, Pair<K,V>, nested Box<Pair<...>>, T[], T?)", R"fy(
 *no-gc
 class Box<T> {
     field val: T;
@@ -4769,10 +4770,10 @@ class GenericMonoApp {
         }
     }
 }
-)kn", "GenericMonoApp::main", {"42", "monomorphized-cow-string-over-23-bytes", "score:99", "2", "13"});
+)fy", "GenericMonoApp::main", {"42", "monomorphized-cow-string-over-23-bytes", "score:99", "2", "13"});
 
-    t.expectVmOutput("179. HTTP 6.4b: HttpServer minimalist routing + HttpClient keep-alive pool (0 leaks)", R"kn(
-import kinet.net.http.*;
+    t.expectVmOutput("179. HTTP 6.4b: HttpServer minimalist routing + HttpClient keep-alive pool (0 leaks)", R"fy(
+import feyrn.net.http.*;
 
 *no-gc
 class HttpMinimalApp {
@@ -4819,10 +4820,10 @@ class HttpMinimalApp {
         srv.stop;
     }
 }
-)kn", "HttpMinimalApp::main", {"200:pong", "200:42:hello:42", "201:payload-over-23-bytes-cow-string", "404"});
+)fy", "HttpMinimalApp::main", {"200:pong", "200:42:hello:42", "201:payload-over-23-bytes-cow-string", "404"});
 
-    t.expectVmOutput("180. HTTP 6.4b: Declarative *controller / *get / *post / *path / *body routing (0 leaks)", R"kn(
-import kinet.net.http.*;
+    t.expectVmOutput("180. HTTP 6.4b: Declarative *controller / *get / *post / *path / *body routing (0 leaks)", R"fy(
+import feyrn.net.http.*;
 
 *no-gc
 *controller <- "/api"
@@ -4867,10 +4868,10 @@ class HttpControllerApp {
         srv.stop;
     }
 }
-)kn", "HttpControllerApp::main", {"200:item-100", "200:created:widget"});
+)fy", "HttpControllerApp::main", {"200:item-100", "200:created:widget"});
 
-    t.expectVmOutput("181. HTTP 6.4b: HttpClient error returns HttpResponse~ with HttpException (0 leaks)", R"kn(
-import kinet.net.http.*;
+    t.expectVmOutput("181. HTTP 6.4b: HttpClient error returns HttpResponse~ with HttpException (0 leaks)", R"fy(
+import feyrn.net.http.*;
 
 *no-gc
 class HttpErrApp {
@@ -4884,11 +4885,11 @@ class HttpErrApp {
         cli.close;
     }
 }
-)kn", "HttpErrApp::main", {"true"});
+)fy", "HttpErrApp::main", {"true"});
 
     {
         std::istringstream fakeIn("hello world 42 9000000000 3.5 true\nrest of line\n");
-        t.expectVmOutput("182. Stdlib 6.5: Console.read (whitespace), readLine, readInt, readLong, readDouble, readBool (0 leaks)", R"kn(
+        t.expectVmOutput("182. Stdlib 6.5: Console.read (whitespace), readLine, readInt, readLong, readDouble, readBool (0 leaks)", R"fy(
 *native
 *no-gc
 class InputApp {
@@ -4903,24 +4904,24 @@ class InputApp {
         Console.log <- w1 + "|" + w2 + "|" + n + "|" + lg + "|" + d + "|" + b + "|" + ln;
     }
 }
-)kn", "InputApp::main", {"hello|world|42|9000000000|3.5|true|rest of line"}, &fakeIn);
+)fy", "InputApp::main", {"hello|world|42|9000000000|3.5|true|rest of line"}, &fakeIn);
     }
 
-    t.expectVmOutput("183. IO 6.5: PrintWriter + Scanner (file & string, auto-close in destructor, 0 leaks)", R"kn(
-import kinet.io.*;
+    t.expectVmOutput("183. IO 6.5: PrintWriter + Scanner (file & string, auto-close in destructor, 0 leaks)", R"fy(
+import feyrn.io.*;
 
 *no-gc
 class PrintScanApp {
     main {
         {
-            pw: PrintWriter = new PrintWriter <- "/tmp/kinet_pw_scan.txt", false;
+            pw: PrintWriter = new PrintWriter <- "/tmp/feyrn_pw_scan.txt", false;
             pw.print <- "alpha ";
             pw.println <- 123;
             pw.println <- "beta-long-string-over-23-bytes";
             pw.flush;
         }
         {
-            sc: Scanner = new Scanner <- "/tmp/kinet_pw_scan.txt", true;
+            sc: Scanner = new Scanner <- "/tmp/feyrn_pw_scan.txt", true;
             Console.log <- sc.hasNext;
             Console.log <- sc.next;
             Console.log <- sc.nextInt;
@@ -4929,15 +4930,15 @@ class PrintScanApp {
         s2: Scanner = new Scanner <- "true 7.25", false;
         Console.log <- s2.nextBool;
         Console.log <- s2.nextDouble;
-        f: File = new File <- "/tmp/kinet_pw_scan.txt";
+        f: File = new File <- "/tmp/feyrn_pw_scan.txt";
         rm: bool~ = f.remove;
         rm.suppress;
     }
 }
-)kn", "PrintScanApp::main", {"true", "alpha", "123", "beta-long-string-over-23-bytes", "true", "7.25"});
+)fy", "PrintScanApp::main", {"true", "alpha", "123", "beta-long-string-over-23-bytes", "true", "7.25"});
 
-    t.expectVmOutput("184. Util 6.5: Collections hierarchy, Concurrent*, Math, Time, pure-Kinet Json (0 leaks)", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("184. Util 6.5: Collections hierarchy, Concurrent*, Math, Time, pure-Feyrn Json (0 leaks)", R"fy(
+import feyrn.util.*;
 
 *no-gc
 class UtilApp {
@@ -4995,10 +4996,10 @@ class UtilApp {
         Console.log <- ("  hi  ".trim) + ":" + ("abcdef".substring <- 1, 4);
     }
 }
-)kn", "UtilApp::main", {"2:10:99:true", "8:8:1", "11:11:1", "true", "false", "true", "1", "100", "-1", "true", "77:33", "7:10:6:120:4", "true", "2000:true", "true:false:progiple:65:true", "hi:bcd"});
+)fy", "UtilApp::main", {"2:10:99:true", "8:8:1", "11:11:1", "true", "false", "true", "1", "100", "-1", "true", "77:33", "7:10:6:120:4", "true", "2000:true", "true:false:progiple:65:true", "hi:bcd"});
 
-    t.expectVmOutput("185. Util 6.5: for-in over Iterable<T> & Iterator<T> (ArrayList, Stack, ListIterator, 0 leaks)", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("185. Util 6.5: for-in over Iterable<T> & Iterator<T> (ArrayList, Stack, ListIterator, 0 leaks)", R"fy(
+import feyrn.util.*;
 
 *no-gc
 class IterApp {
@@ -5030,9 +5031,9 @@ class IterApp {
         Console.log <- itSum;
     }
 }
-)kn", "IterApp::main", {"6", "30", "6"});
+)fy", "IterApp::main", {"6", "30", "6"});
 
-    t.expectSema("186. Sema: 'parent' on contract is rejected (must use 'contract' or 'extend')", R"kn(
+    t.expectSema("186. Sema: 'parent' on contract is rejected (must use 'contract' or 'extend')", R"fy(
 contract Greeter {
     embody greet;
 }
@@ -5040,9 +5041,9 @@ class BadImpl {
     parent this public Greeter;
     greet {}
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("187. Lang: dynamic array allocation new T[size] + universal hashCode & equals (0 leaks)", R"kn(
+    t.expectVmOutput("187. Lang: dynamic array allocation new T[size] + universal hashCode & equals (0 leaks)", R"fy(
 *no-gc
 class Point {
     field x: int;
@@ -5093,8 +5094,8 @@ class DynArrHashApp {
         buf: DynBuffer<int> = new DynBuffer<int> <- 5;
         Console.log <- buf.len;
 
-        s1: string = "kinet";
-        s2: string = "kinet";
+        s1: string = "feyrn";
+        s2: string = "feyrn";
         Console.log <- (s1.hashCode == s2.hashCode) + ":" + (s1.equals <- s2) + ":" + (42.equals <- 42);
 
         p1: Point = new Point <- 3, 4;
@@ -5102,9 +5103,9 @@ class DynArrHashApp {
         Console.log <- p1.hashCode + ":" + (p1.equals <- p2);
     }
 }
-)kn", "DynArrHashApp::main", {"4:10:40", "2:hello-cow-string-over-23-bytes", "5", "true:true:true", "97:true"});
+)fy", "DynArrHashApp::main", {"4:10:40", "2:hello-cow-string-over-23-bytes", "5", "true:true:true", "97:true"});
 
-    t.expectVmOutput("188. Concurrency: contract Lock + SpinLock (pure Kinet) & MutexLock (0 leaks)", R"kn(
+    t.expectVmOutput("188. Concurrency: contract Lock + SpinLock (pure Feyrn) & MutexLock (0 leaks)", R"fy(
 *no-gc
 class LockApp {
     testLock {
@@ -5123,9 +5124,9 @@ class LockApp {
         testLock <- mx;
     }
 }
-)kn", "LockApp::main", {"false", "true", "false", "true"});
+)fy", "LockApp::main", {"false", "true", "false", "true"});
 
-    t.expectSema("189. Sema: class fields and methods default to private", R"kn(
+    t.expectSema("189. Sema: class fields and methods default to private", R"fy(
 *no-gc
 class SecretBox {
     field secret: int = 42;
@@ -5140,7 +5141,7 @@ class AccessTest {
         Console.log <- b.hidden;
     }
 }
-)kn", true, "Cannot access private member");
+)fy", true, "Cannot access private member");
 
     {
         auto parseAndCheckProps = [&](std::string_view src, TargetMode expected) -> bool {
@@ -5167,13 +5168,13 @@ class AccessTest {
         const bool okVm = parseAndCheckProps(
             "props ProjectProps { prop targetMode { link -arg m: any; m = TargetMode.VM; } }\n",
             TargetMode::VM);
-        t.expectBool("190. Props 7: props.kn targetMode = TargetMode.JIT / AOT / VM",
+        t.expectBool("190. Props 7: props.fy targetMode = TargetMode.JIT / AOT / VM",
                      okJit && okAot && okVm,
                      okJit && okAot && okVm ? "" : "targetMode mismatch");
     }
 
     {
-        const std::string src = R"kn(
+        const std::string src = R"fy(
 *no-gc
 class JitFib {
     fib (int) {
@@ -5193,7 +5194,7 @@ class JitFib {
         Console.log <- (10 > 3);
     }
 }
-)kn";
+)fy";
         Lexer lex(src);
         const auto lr = lex.tokenize();
         Parser parser(lr.tokens, src);
@@ -5218,7 +5219,7 @@ class JitFib {
     }
 
     {
-        const std::string src = R"kn(
+        const std::string src = R"fy(
 *no-gc
 class AotMath {
     fact (int) {
@@ -5232,7 +5233,7 @@ class AotMath {
         Console.log <- 3 ** 4;
     }
 }
-)kn";
+)fy";
         Lexer lex(src);
         const auto lr = lex.tokenize();
         Parser parser(lr.tokens, src);
@@ -5245,8 +5246,8 @@ class AotMath {
         SemaContext sema = checker.analyze(allProgs);
         Compiler comp;
         CompileResult cr = comp.compile(std::vector<const Program*>{&prog}, sema);
-        const std::filesystem::path exePath = std::filesystem::temp_directory_path() / "kinet_aot_test_192";
-        const std::filesystem::path outTxt = std::filesystem::temp_directory_path() / "kinet_aot_test_192.txt";
+        const std::filesystem::path exePath = std::filesystem::temp_directory_path() / "feyrn_aot_test_192";
+        const std::filesystem::path outTxt = std::filesystem::temp_directory_path() / "feyrn_aot_test_192.txt";
         AotBuildOptions opts;
         const AotBuildResult ar = LlvmAotEmitter::buildExecutable(cr.module, "AotMath::main", exePath, opts);
         std::string captured;
@@ -5260,14 +5261,14 @@ class AotMath {
         std::filesystem::remove(exePath, ec);
         std::filesystem::remove(outTxt, ec);
         const bool pass = ar.ok && ar.usedLlvmNative && rc == 0 && captured == "720\n81\n";
-        t.expectBool("192. AOT 7: LLVM IR (.ll) compiles native ELF binary via clang++ + libkinet-rt & runs",
+        t.expectBool("192. AOT 7: LLVM IR (.ll) compiles native ELF binary via clang++ + libfeyrn-rt & runs",
                      pass,
                      pass ? "" : ("ok=" + std::to_string(ar.ok) + " err=" + ar.error + " out=" + captured));
     }
 
     {
-        const std::string src = R"kn(
-import kinet.util.*;
+        const std::string src = R"fy(
+import feyrn.util.*;
 
 *no-gc
 class AotFullApp {
@@ -5277,13 +5278,13 @@ class AotFullApp {
         list.add <- "beta";
         scoped map: HashMap<string, int> = new HashMap<string, int>;
         map.put <- "count", list.size;
-        raw: string = "{\"lang\":\"Kinet\",\"ver\":1}";
+        raw: string = "{\"lang\":\"Feyrn\",\"ver\":1}";
         Console.log <- list.get <- 0;
         Console.log <- map.getOrDefault <- "count", 0;
         Console.log <- Json.getString <- raw, "lang";
     }
 }
-)kn";
+)fy";
         Lexer lex(src);
         const auto lr = lex.tokenize();
         Parser parser(lr.tokens, src);
@@ -5296,8 +5297,8 @@ class AotFullApp {
         SemaContext sema = checker.analyze(allProgs);
         Compiler comp;
         CompileResult cr = comp.compile(std::vector<const Program*>{&prog}, sema);
-        const std::filesystem::path exePath = std::filesystem::temp_directory_path() / "kinet_aot_test_193";
-        const std::filesystem::path outTxt = std::filesystem::temp_directory_path() / "kinet_aot_test_193.txt";
+        const std::filesystem::path exePath = std::filesystem::temp_directory_path() / "feyrn_aot_test_193";
+        const std::filesystem::path outTxt = std::filesystem::temp_directory_path() / "feyrn_aot_test_193.txt";
         const AotBuildResult ar = LlvmAotEmitter::buildExecutable(cr.module, "AotFullApp::main", exePath);
         std::string captured;
         int rc = -1;
@@ -5309,14 +5310,14 @@ class AotFullApp {
         std::error_code ec;
         std::filesystem::remove(exePath, ec);
         std::filesystem::remove(outTxt, ec);
-        const bool pass = ar.ok && rc == 0 && captured == "alpha-long-string-for-cow-test\n2\nKinet\n";
-        t.expectBool("193. AOT 7: Full Kinet program (ArrayList, HashMap, Json) compiles to standalone native ELF binary",
+        const bool pass = ar.ok && rc == 0 && captured == "alpha-long-string-for-cow-test\n2\nFeyrn\n";
+        t.expectBool("193. AOT 7: Full Feyrn program (ArrayList, HashMap, Json) compiles to standalone native ELF binary",
                      pass,
                      pass ? "" : ("ok=" + std::to_string(ar.ok) + " err=" + ar.error + " out=" + captured));
     }
 
-    t.expectVmOutput("194. Stdlib: Console.print + Scanner Iterator<string> + Closeable/Flushable (0 leaks)", R"kn(
-import kinet.io.*;
+    t.expectVmOutput("194. Stdlib: Console.print + Scanner Iterator<string> + Closeable/Flushable (0 leaks)", R"fy(
+import feyrn.io.*;
 
 *no-gc
 class StdHierarchyApp {
@@ -5338,9 +5339,9 @@ class StdHierarchyApp {
         closeResource <- sc;
     }
 }
-)kn", "StdHierarchyApp::main", {"A:42:ok", "one,two,three,end"});
+)fy", "StdHierarchyApp::main", {"A:42:ok", "one,two,three,end"});
 
-    t.expectSema("195. Sema: Exceptional<T> with only .hasException (no suppress/reassign) rejected", R"kn(
+    t.expectSema("195. Sema: Exceptional<T> with only .hasException (no suppress/reassign) rejected", R"fy(
 *no-gc
 class BadExCheck {
     main {
@@ -5350,9 +5351,9 @@ class BadExCheck {
         }
     }
 }
-)kn", true, "Required check missing");
+)fy", true, "Required check missing");
 
-    t.expectVmOutput("196. VM: frame value-copy semantics (assign + pass-by-value, 0 leaks)", R"kn(
+    t.expectVmOutput("196. VM: frame value-copy semantics (assign + pass-by-value, 0 leaks)", R"fy(
 *no-gc
 frame Vec2 {
     public field x: int = 0;
@@ -5373,18 +5374,18 @@ class FrameCopyTest {
         Console.log <- "$[a.x]:$[a.y]:$[b.x]";
     }
 }
-)kn", "FrameCopyTest::main", {"3:4:99"});
+)fy", "FrameCopyTest::main", {"3:4:99"});
 
-    t.expectSema("197a. Sema: implicit var decl enforces check-required on T~", R"kn(
+    t.expectSema("197a. Sema: implicit var decl enforces check-required on T~", R"fy(
 *no-gc
 class ImplCheck {
     main {
         n = Console.readInt~;
     }
 }
-)kn", true, "Required check missing");
+)fy", true, "Required check missing");
 
-    t.expectSema("197b. Sema: implicit var decl enforces terminal phase check", R"kn(
+    t.expectSema("197b. Sema: implicit var decl enforces terminal phase check", R"fy(
 *no-gc
 class Tx {
     phase Opened, Closed;
@@ -5396,9 +5397,9 @@ class ImplPhase {
         tx = new Tx;
     }
 }
-)kn", true, "non-terminal phase");
+)fy", true, "non-terminal phase");
 
-    t.expectSema("198. Sema: checked exception inside while loop rejected", R"kn(
+    t.expectSema("198. Sema: checked exception inside while loop rejected", R"fy(
 class MyErr { parent this public CheckedException; }
 class LoopThrow {
     main {
@@ -5409,9 +5410,9 @@ class LoopThrow {
         }
     }
 }
-)kn", true, "Unhandled check-required exception");
+)fy", true, "Unhandled check-required exception");
 
-    t.expectSema("199. Sema: unphased field/param cannot bypass @Phase parameter", R"kn(
+    t.expectSema("199. Sema: unphased field/param cannot bypass @Phase parameter", R"fy(
 class Tx {
     phase Opened, Closed;
     public phase Opened close { phase = Closed; }
@@ -5423,9 +5424,9 @@ class PhaseBypass {
         needClosed <- unknownStateTx;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("200. Sema: mutable array invariance rejects Dog[] -> Animal[]", R"kn(
+    t.expectSema("200. Sema: mutable array invariance rejects Dog[] -> Animal[]", R"fy(
 class Animal {}
 class Dog { parent this public Animal; }
 class ArrInv {
@@ -5435,10 +5436,10 @@ class ArrInv {
         take <- dogs;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("201. VM: Math.sqrt(int) & Math.pow(int, int) overloads", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("201. VM: Math.sqrt(int) & Math.pow(int, int) overloads", R"fy(
+import feyrn.util.*;
 class MathOverloadApp {
     main {
         n16: int = 16;
@@ -5447,9 +5448,9 @@ class MathOverloadApp {
         Console.log <- "$[r as int]:$[p as int]";
     }
 }
-)kn", "MathOverloadApp::main", {"4:1024"});
+)fy", "MathOverloadApp::main", {"4:1024"});
 
-    t.expectVmOutput("202. VM: import *; & single-class import kinet.util.Json;", R"kn(
+    t.expectVmOutput("202. VM: import *; & single-class import feyrn.util.Json;", R"fy(
 import *;
 class ImportAllApp {
     main {
@@ -5457,9 +5458,9 @@ class ImportAllApp {
         Console.log <- "$[ok]";
     }
 }
-)kn", "ImportAllApp::main", {"true"});
+)fy", "ImportAllApp::main", {"true"});
 
-    t.expectVmOutput("203. VM: *auto-providing order-independent (main above relay)", R"kn(
+    t.expectVmOutput("203. VM: *auto-providing order-independent (main above relay)", R"fy(
 *no-gc
 frame Cfg { public field v: int = 7; }
 class AutoProvOrder {
@@ -5480,9 +5481,9 @@ class AutoProvOrder {
         return compute <- x;
     }
 }
-)kn", "AutoProvOrder::main", {"42"});
+)fy", "AutoProvOrder::main", {"42"});
 
-    t.expectVmOutput("204. VM: nested defer always inside inner block", R"kn(
+    t.expectVmOutput("204. VM: nested defer always inside inner block", R"fy(
 class NestedDeferApp {
     main {
         flag: bool = true;
@@ -5493,7 +5494,7 @@ class NestedDeferApp {
         Console.log <- "after";
     }
 }
-)kn", "NestedDeferApp::main", {"inside", "inner-defer", "after"});
+)fy", "NestedDeferApp::main", {"inside", "inner-defer", "after"});
 
     {
         BytecodeModule badMod;
@@ -5505,7 +5506,7 @@ class NestedDeferApp {
         badMod.functions.push_back(std::move(fn));
         badMod.funcIndex["Bad::main"] = 0;
         std::string vErr;
-        t.expectBool("205. Security: .kbc validator rejects out-of-bounds register",
+        t.expectBool("205. Security: .fbc validator rejects out-of-bounds register",
                      !VirtualMachine::validateModule(badMod, vErr));
     }
 
@@ -5549,8 +5550,8 @@ class NestedDeferApp {
                      st == http::ParseStatus::Error);
     }
 
-    t.expectVmOutput("208. Perf: Json.escape large string with escapes (0 leaks)", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("208. Perf: Json.escape large string with escapes (0 leaks)", R"fy(
+import feyrn.util.*;
 class JsonPerfApp {
     main {
         s: string = "\"hello\nworld\t\\test\"";
@@ -5560,38 +5561,38 @@ class JsonPerfApp {
         Console.log <- "$[esc.len > big.len]";
     }
 }
-)kn", "JsonPerfApp::main", {"true"});
+)fy", "JsonPerfApp::main", {"true"});
 
-    t.expectSema("209a. Sema: class missing embody method becomes abstract automatically", R"kn(
+    t.expectSema("209a. Sema: class missing embody method becomes abstract automatically", R"fy(
 contract Greeter { embody greet (string); }
 class BadGreeter { contract this public Greeter; }
 class Main { main { x = new BadGreeter; } }
-)kn", true, "Cannot instantiate abstract/contract type");
+)fy", true, "Cannot instantiate abstract/contract type");
 
-    t.expectSema("209a2. Sema: class missing embody field rejected even if abstract", R"kn(
+    t.expectSema("209a2. Sema: class missing embody field rejected even if abstract", R"fy(
 contract HasField { embody field id: int; embody run; }
 class BadImpl { contract this public HasField; }
-)kn", true, "must explicitly declare 'embody' field");
+)fy", true, "must explicitly declare 'embody' field");
 
-    t.expectSema("209a3. Sema: embody field directly in class rejected", R"kn(
+    t.expectSema("209a3. Sema: embody field directly in class rejected", R"fy(
 class BadClass { embody field id: int; }
-)kn", true, "can only be declared in a 'contract'");
+)fy", true, "can only be declared in a 'contract'");
 
-    t.expectSema("209b. Sema: inheriting from lock class rejected", R"kn(
+    t.expectSema("209b. Sema: inheriting from lock class rejected", R"fy(
 lock class SealedBase {}
 class BadChild { parent this public SealedBase; }
-)kn", true, "Cannot inherit from 'lock'");
+)fy", true, "Cannot inherit from 'lock'");
 
-    t.expectSema("210a. Sema: safe color on frame rejected", R"kn(
+    t.expectSema("210a. Sema: safe color on frame rejected", R"fy(
 frame Pt { public field x: int = 0; }
 class BadFrameSafe { main { safe p: Pt = new Pt; } }
-)kn", true, "frame");
+)fy", true, "frame");
 
-    t.expectSema("210b. Sema: nameOf unknown identifier rejected", R"kn(
+    t.expectSema("210b. Sema: nameOf unknown identifier rejected", R"fy(
 class BadNameOf { main { s: string = nameOf(nonExistentSym); } }
-)kn", true, "Unknown symbol");
+)fy", true, "Unknown symbol");
 
-    t.expectVmOutput("211. Mark: *setter on field & *data on class", R"kn(
+    t.expectVmOutput("211. Mark: *setter on field & *data on class", R"fy(
 class FieldSetterApp {
     *setter
     public field age: int = 10;
@@ -5602,9 +5603,9 @@ class FieldSetterApp {
         Console.log <- "$[app.age]";
     }
 }
-)kn", "FieldSetterApp::main", {"25"});
+)fy", "FieldSetterApp::main", {"25"});
 
-    t.expectSema("212. Sema: generic constraint on T rejects non-conforming type", R"kn(
+    t.expectSema("212. Sema: generic constraint on T rejects non-conforming type", R"fy(
 contract Printable { embody show (string); }
 class Box<T> {
     contract T public Printable;
@@ -5615,9 +5616,9 @@ class BadBoxUser {
         b: Box<int> = new Box<int>;
     }
 }
-)kn", true, "does not satisfy constraint");
+)fy", true, "does not satisfy constraint");
 
-    t.expectVmOutput("213. VM: link -arg primitive writeback", R"kn(
+    t.expectVmOutput("213. VM: link -arg primitive writeback", R"fy(
 class LinkWritebackApp {
     addTen {
         link -arg x: int;
@@ -5629,9 +5630,9 @@ class LinkWritebackApp {
         Console.log <- "$[n]";
     }
 }
-)kn", "LinkWritebackApp::main", {"15"});
+)fy", "LinkWritebackApp::main", {"15"});
 
-    t.expectVmOutput("214. VM: operator overloading (operator+, operator[])", R"kn(
+    t.expectVmOutput("214. VM: operator overloading (operator+, operator[])", R"fy(
 *no-gc
 frame Vec {
     public field x: int = 0;
@@ -5656,9 +5657,9 @@ class OpApp {
         Console.log <- "$[c[0]]:$[c[1]]";
     }
 }
-)kn", "OpApp::main", {"4:6"});
+)fy", "OpApp::main", {"4:6"});
 
-    t.expectVmOutput("215. VM: extension methods (int:doubled, string:shout)", R"kn(
+    t.expectVmOutput("215. VM: extension methods (int:doubled, string:shout)", R"fy(
 class ExtHelpers {
     public int:doubled (int) { return this * 2; }
     public string:shout (string) { return this + "!"; }
@@ -5666,19 +5667,19 @@ class ExtHelpers {
 class ExtApp {
     main {
         x: int = 21;
-        s: string = "kinet";
+        s: string = "feyrn";
         Console.log <- "$[x.doubled]:$[s.shout]";
     }
 }
-)kn", "ExtApp::main", {"42:kinet!"});
+)fy", "ExtApp::main", {"42:feyrn!"});
 
     {
-        auto lr = Lexer(R"kn(
+        auto lr = Lexer(R"fy(
 class CustomConfigException {
     parent this public RuntimeException;
     constructor {
         -arg msg: string;
-        construct RuntimeException <- msg, "Check your config.kn file.";
+        construct RuntimeException <- msg, "Check your config.fy file.";
     }
 }
 class CustomHintApp {
@@ -5687,7 +5688,7 @@ class CustomHintApp {
         ex.throw;
     }
 }
-)kn").tokenize();
+)fy").tokenize();
         Parser p(lr.tokens, "");
         auto prog = p.parseProgram();
         std::vector<const Program*> progs = coreProgs;
@@ -5700,11 +5701,11 @@ class CustomHintApp {
         VirtualMachine vm;
         auto vr = vm.execute(cr.module, "CustomHintApp::main");
         t.expectBool("216. VM: custom exception hint propagated to VmResult.hint",
-                     !vr.ok && vr.hint == "Check your config.kn file." && vr.liveOwnedAfterRun == 0);
+                     !vr.ok && vr.hint == "Check your config.fy file." && vr.liveOwnedAfterRun == 0);
     }
 
     {
-        const std::string src217 = R"kn(
+        const std::string src217 = R"fy(
 class DualEntryApp {
     main {
         Console.log <- "no-args";
@@ -5720,7 +5721,7 @@ class OnlyArgsApp {
         Console.log <- "only-args:$[args.len]";
     }
 }
-)kn";
+)fy";
         auto lr = Lexer(src217).tokenize();
         Parser p(lr.tokens, src217);
         auto prog = p.parseProgram();
@@ -5731,9 +5732,9 @@ class OnlyArgsApp {
         auto sema = tc.analyze(progs);
         Compiler comp;
         auto cr = comp.compile(progs, sema);
-        const auto kbcBytes = KbcSerializer::serialize(cr.module);
+        const auto fbcBytes = FbcSerializer::serialize(cr.module);
         std::string deserErr;
-        const auto loadedOpt = KbcSerializer::deserialize(kbcBytes, &deserErr);
+        const auto loadedOpt = FbcSerializer::deserialize(fbcBytes, &deserErr);
 
         bool ok = cr.ok() && loadedOpt.has_value();
         if (ok) {
@@ -5753,11 +5754,11 @@ class OnlyArgsApp {
             auto r3 = vm.execute(*loadedOpt, e3);
             ok = ok && r3.ok && r3.output.size() == 1 && r3.output[0] == "only-args:0" && r3.liveOwnedAfterRun == 0;
         }
-        t.expectBool("217. VM: dual entry points main() and main(string[]) + .kbc roundtrip (0 leaks)", ok);
+        t.expectBool("217. VM: dual entry points main() and main(string[]) + .fbc roundtrip (0 leaks)", ok);
     }
 
     {
-        const std::string src218 = R"kn(
+        const std::string src218 = R"fy(
 class InterpErrApp {
     main {
         n: int = 2;
@@ -5765,7 +5766,7 @@ class InterpErrApp {
         Console.log <- "val=$[n ** -1]";
     }
 }
-)kn";
+)fy";
         auto lr = Lexer(src218).tokenize();
         Parser p(lr.tokens, src218);
         auto prog = p.parseProgram();
@@ -5786,8 +5787,8 @@ class InterpErrApp {
                      !hint.empty());
     }
 
-    t.expectVmOutput("219. VM: ArrayList<int> heavy grow loop (scoped field ownership transfer, 0 leaks)", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("219. VM: ArrayList<int> heavy grow loop (scoped field ownership transfer, 0 leaks)", R"fy(
+import feyrn.util.*;
 
 *no-gc
 class HeavyGrowApp {
@@ -5799,10 +5800,10 @@ class HeavyGrowApp {
         Console.log <- "$[list.size]:$[list.get <- 0]:$[list.get <- 99999]";
     }
 }
-)kn", "HeavyGrowApp::main", {"100000:1:100000"});
+)fy", "HeavyGrowApp::main", {"100000:1:100000"});
 
-    t.expectVmOutput("220. Util: Java-style collection constructors, Arrays.copy/sortInt & bulk ops (0 leaks)", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("220. Util: Java-style collection constructors, Arrays.copy/sortInt & bulk ops (0 leaks)", R"fy(
+import feyrn.util.*;
 
 *no-gc
 class JavaCollectionsApp {
@@ -5847,7 +5848,7 @@ class JavaCollectionsApp {
         Console.log <- "$[st.search <- 100]:$[st.search <- 200]";
     }
 }
-)kn", "JavaCollectionsApp::main", {
+)fy", "JavaCollectionsApp::main", {
         "true:3:3:128:3:1,3,5",
         "5:20:1",
         "true:3",
@@ -5856,7 +5857,7 @@ class JavaCollectionsApp {
     });
 
     // 221. VM: custom toString (virtual) and null printing in Console.log / interpolation (0 leaks)
-    t.expectVmOutput("221. VM: custom toString (virtual) and null printing (0 leaks)", R"kn(
+    t.expectVmOutput("221. VM: custom toString (virtual) and null printing (0 leaks)", R"fy(
 *no-gc
 class Person {
     public field name: string;
@@ -5894,7 +5895,7 @@ class ToStringApp {
         Console.log <- "$[p], $[empty]";
     }
 }
-)kn", "ToStringApp::main", {
+)fy", "ToStringApp::main", {
         "null",
         "null",
         "Person(Alex)",
@@ -5905,8 +5906,8 @@ class ToStringApp {
     {
         bool pkgOk = true;
         const std::filesystem::path fakeRoot = std::filesystem::current_path();
-        const auto s1 = parsePackageSpec("github:kinet-lang/http@v1.0.0", fakeRoot, {});
-        if (!s1.isRemote || s1.gitUrl != "https://github.com/kinet-lang/http.git" || s1.ref != "v1.0.0") pkgOk = false;
+        const auto s1 = parsePackageSpec("github:feyrn-lang/http@v1.0.0", fakeRoot, {});
+        if (!s1.isRemote || s1.gitUrl != "https://github.com/feyrn-lang/http.git" || s1.ref != "v1.0.0") pkgOk = false;
 
         const auto s2 = parsePackageSpec("gh:org/mono/packages/ui#main", fakeRoot, {});
         if (!s2.isRemote || s2.gitUrl != "https://github.com/org/mono.git" || s2.subpath != "packages/ui" || s2.ref != "main") pkgOk = false;
@@ -5920,13 +5921,13 @@ class ToStringApp {
         const auto s5 = parsePackageSpec("libs/nonexistent_local", fakeRoot, {});
         if (s5.isRemote) pkgOk = false;
 
-        const std::string propsSrc = R"kn(
+        const std::string propsSrc = R"fy(
 props P {
     prop repositories { link -arg list: string[]; list = ["github:myorg", "https://github.com"]; }
     prop plugins { link -arg list: string[]; list = ["gh:myorg/fw@v1"]; }
     prop depends { link -arg list: string[]; list = ["mathx"]; }
 }
-)kn";
+)fy";
         Lexer pLex(propsSrc, 0);
         auto pLexRes = pLex.tokenize();
         Parser pParser(pLexRes.tokens, propsSrc);
@@ -5937,10 +5938,10 @@ props P {
         t.expectBool("package_fetcher_and_repositories_props", pkgOk);
     }
 
-    t.expectVmOutput("222. MarkProcessor: dynamic addMark (classOf & Mark instance with args) triggers other processors (0 leaks)", R"kn(
-import kinet.core.Console;
-import kinet.core.CompileTargets.*;
-import kinet.core.Marks.*;
+    t.expectVmOutput("222. MarkProcessor: dynamic addMark (classOf & Mark instance with args) triggers other processors (0 leaks)", R"fy(
+import feyrn.core.Console;
+import feyrn.core.CompileTargets.*;
+import feyrn.core.Marks.*;
 
 *applicate <- Application.CLASS
 public mark TagMark {
@@ -5995,14 +5996,14 @@ class TaggedApp {
         Console.log <- app.getTagInfo;
     }
 }
-)kn", "TaggedApp::main", {
+)fy", "TaggedApp::main", {
         "42",
         "auto:77"
     });
 
-    t.expectVmOutput("223. DB: SQLite Connection, PreparedStatement, ResultSet & RAII Transaction (0 leaks)", R"kn(
-import kinet.core.Console;
-import kinet.db.*;
+    t.expectVmOutput("223. DB: SQLite Connection, PreparedStatement, ResultSet & RAII Transaction (0 leaks)", R"fy(
+import feyrn.core.Console;
+import feyrn.db.*;
 
 *no-gc
 class DbApp {
@@ -6056,7 +6057,7 @@ class DbApp {
         cfg: DbConfig = new DbConfig;
         cfg.host = "127.0.0.1";
         cfg.port = 59999;
-        cfg.user = "kinet";
+        cfg.user = "feyrn";
         cfg.password = "secret";
         cfg.database = "app_db";
         myConn: Connection~ = Database.openMysql <- cfg;
@@ -6066,15 +6067,15 @@ class DbApp {
         }
     }
 }
-)kn", "DbApp::main", {
+)fy", "DbApp::main", {
         "Alice score=9.5 active=true nullNote=true",
         "Bob score=7.25 active=false nullNote=false",
         "Charlie score=8 active=true nullNote=false",
         "mysqlErr=true"
     });
 
-    t.expectVmOutput("224. Frame/Copy sugar: new Frame { ... }, copy expr { ... }, and semicolon frame algebra (0 leaks)", R"kn(
-import kinet.core.Console;
+    t.expectVmOutput("224. Frame/Copy sugar: new Frame { ... }, copy expr { ... }, and semicolon frame algebra (0 leaks)", R"fy(
+import feyrn.core.Console;
 
 *no-gc
 frame Point3D {
@@ -6101,13 +6102,13 @@ class SugarApp {
         }
     }
 }
-)kn", "SugarApp::main", {
+)fy", "SugarApp::main", {
         "10,20,A",
         "99,20,B",
         "3,4"
     });
 
-    t.expectVmOutput("225. VM: nullable <-> not-null casts and member access on T!", R"kn(
+    t.expectVmOutput("225. VM: nullable <-> not-null casts and member access on T!", R"fy(
 *no-gc
 class Box {
     public field x: int = 42;
@@ -6136,21 +6137,21 @@ class CastApp {
         Console.log <- "$[b]:$[c]:$[f.x]:$[g.x]:$[s3]:$[s4]:$[hasD]:$[hasNull]";
     }
 }
-)kn", "CastApp::main", {"5:5:42:42:ok:ok:true:false"});
+)fy", "CastApp::main", {"5:5:42:42:ok:ok:true:false"});
 
-    t.expectParseError("226. Parse: old import pkg.File#Type without '!' is rejected", R"kn(
-import kinet.util.Json#Json;
+    t.expectParseError("226. Parse: old import pkg.File#Type without '!' is rejected", R"fy(
+import feyrn.util.Json#Json;
 class App { main {} }
-)kn");
+)fy");
 
     {
-        const std::string propsSrc = R"kn(
+        const std::string propsSrc = R"fy(
 props P {
     prop targetMode { return "JIT"; }
     prop checkInfiniteLoops { return false; }
     prop maxStructuresPerFile { return 3; }
 }
-)kn";
+)fy";
         Lexer pLex(propsSrc, 0);
         const auto pLexRes = pLex.tokenize();
         Parser pParser(pLexRes.tokens, propsSrc);
@@ -6163,17 +6164,17 @@ props P {
     }
 
     t.expectVmOutputMulti("228. VM Multi-file: import a.b.* (non-recursive) vs import a.b.*.* (recursive)", {
-        R"kn(
+        R"fy(
 namespace app.pkg;
 *no-gc
 public class Top { public field v: int = 10; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.pkg.sub;
 *no-gc
 public class Nested { public field v: int = 32; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.main;
 import app.pkg.*.*;
 
@@ -6185,38 +6186,38 @@ class App {
         Console.log <- t.v + n.v;
     }
 }
-)kn"
+)fy"
     }, "App::main", {"42"});
 
     t.expectSemaMulti("229. Imports: non-recursive import a.b.* does not pull a.b.sub", {
-        R"kn(
+        R"fy(
 namespace app.pkg;
 public class Top {}
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.pkg.sub;
 public class Nested {}
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app.main;
 import app.pkg.*;
 
 class App {
     main { n: Nested = new Nested; }
 }
-)kn"
+)fy"
     }, true);
 
-    t.expectVmOutput("230. VM: Java-like string utility methods (trim/strip/case/blank/contains/replace/repeat/split)", R"kn(
+    t.expectVmOutput("230. VM: Java-like string utility methods (trim/strip/case/blank/contains/replace/repeat/split)", R"fy(
 *no-gc
 class StringUtilsApp {
     main {
-        s: string = "  Hello, Kinet World!  ";
+        s: string = "  Hello, Feyrn World!  ";
         tr: string = s.trim;
         st: string = s.strip;
         lo: string = tr.toLowerCase;
         up: string = tr.toUpperCase;
-        hasKinet: bool = tr.contains <- "Kinet";
+        hasFeyrn: bool = tr.contains <- "Feyrn";
         lastO: int = tr.lastIndexOf <- "o";
         eqIgn: bool = "hello".equalsIgnoreCase <- "HELLO";
         rep: string = tr.replace <- "World", "Lang";
@@ -6224,14 +6225,14 @@ class StringUtilsApp {
         emp: bool = "".isEmpty;
         blk: bool = "   \t ".isBlank;
         parts: string[] = "a,b,c".split <- ",";
-        Console.log <- "$[tr]|$[st]|$[lo]|$[up]|$[hasKinet]|$[lastO]|$[eqIgn]|$[rep]|$[rpt]|$[emp]|$[blk]|$[parts.len]|$[parts[1]]";
+        Console.log <- "$[tr]|$[st]|$[lo]|$[up]|$[hasFeyrn]|$[lastO]|$[eqIgn]|$[rep]|$[rpt]|$[emp]|$[blk]|$[parts.len]|$[parts[1]]";
     }
 }
-)kn", "StringUtilsApp::main", {
-        "Hello, Kinet World!|Hello, Kinet World!|hello, kinet world!|HELLO, KINET WORLD!|true|14|true|Hello, Kinet Lang!|ababab|true|true|3|b"
+)fy", "StringUtilsApp::main", {
+        "Hello, Feyrn World!|Hello, Feyrn World!|hello, feyrn world!|HELLO, FEYRN WORLD!|true|14|true|Hello, Feyrn Lang!|ababab|true|true|3|b"
     });
 
-    t.expectSema("231. Sema: T! rejects plain T and T?", R"kn(
+    t.expectSema("231. Sema: T! rejects plain T and T?", R"fy(
 class NullStrictApp {
     takeStrict { -arg s: string!; }
     main {
@@ -6239,10 +6240,10 @@ class NullStrictApp {
         takeStrict <- plain;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectSema("232. Sema: List<string!> rejects List<string?> and List<string>", R"kn(
-import kinet.util.*;
+    t.expectSema("232. Sema: List<string!> rejects List<string?> and List<string>", R"fy(
+import feyrn.util.*;
 class GenericStrictApp {
     takeStrict { -arg list: List<string!>; }
     main {
@@ -6250,10 +6251,10 @@ class GenericStrictApp {
         takeStrict <- l;
     }
 }
-)kn", true);
+)fy", true);
 
-    t.expectVmOutput("233. VM: 3-tier nullability (T? <- T/T!, T <- T?/T!), null-check narrowing to T!, and List<string?> variance", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("233. VM: 3-tier nullability (T? <- T/T!, T <- T?/T!), null-check narrowing to T!, and List<string?> variance", R"fy(
+import feyrn.util.*;
 *no-gc
 class NullPolymorphismApp {
     takeNullable (string) { -arg s: string?; return s ?? "nil"; }
@@ -6295,10 +6296,10 @@ class NullPolymorphismApp {
         Console.log <- "$[sumList <- lPlain]:$[sumList <- lStrict]";
     }
 }
-)kn", "NullPolymorphismApp::main", {"b:c:a:c:a:a", "1:2"});
+)fy", "NullPolymorphismApp::main", {"b:c:a:c:a:a", "1:2"});
 
     {
-        const std::string src = R"kn(
+        const std::string src = R"fy(
 *no-gc
 class UncheckedCastWarnApp {
     takeStrict { -arg s: string!; }
@@ -6309,7 +6310,7 @@ class UncheckedCastWarnApp {
         takeStrict <- x;
     }
 }
-)kn";
+)fy";
         Lexer lex(src, 0);
         const auto lexRes = lex.tokenize();
         Parser parser(lexRes.tokens, src);
@@ -6330,7 +6331,7 @@ class UncheckedCastWarnApp {
                      !sema.hasErrors() && hasUncheckedWarn);
     }
 
-    t.expectVmOutput("235. VM: *all-args-constructor and *debug stdlib processors", R"kn(
+    t.expectVmOutput("235. VM: *all-args-constructor and *debug stdlib processors", R"fy(
 *no-gc
 *all-args-constructor
 *debug
@@ -6351,14 +6352,14 @@ class ProcDemoApp {
         Console.log <- p.info;
     }
 }
-)kn", "ProcDemoApp::main", {
+)fy", "ProcDemoApp::main", {
         "[DEBUG] type PersonDto (fields=2, methods=2)",
         "[DEBUG] method PersonDto::info -> string",
         "Alice:28"
     });
 
-    t.expectSema("236. Sema: capturing scoped variable in lambda without explicit copy is rejected", R"kn(
-import kinet.util.*;
+    t.expectSema("236. Sema: capturing scoped variable in lambda without explicit copy is rejected", R"fy(
+import feyrn.util.*;
 
 class Item {
     public field v: int = 42;
@@ -6371,10 +6372,10 @@ class App {
         Console.log <- sup.get.v;
     }
 }
-)kn", "Cannot capture 'scoped' variable 'it' in lambda without explicit 'copy'");
+)fy", "Cannot capture 'scoped' variable 'it' in lambda without explicit 'copy'");
 
-    t.expectVmOutput("237. VM: capturing scoped/manual variable in lambda with explicit copy avoids UAF (0 leaks)", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("237. VM: capturing scoped/manual variable in lambda with explicit copy avoids UAF (0 leaks)", R"fy(
+import feyrn.util.*;
 
 class Item {
     public field v: int = 0;
@@ -6391,9 +6392,9 @@ class App {
         Console.log <- sup.get.v;
     }
 }
-)kn", "App::main", {"99"});
+)fy", "App::main", {"99"});
 
-    t.expectSema("238. Sema: outer while true with inner loop^1.break rejected as infinite loop", R"kn(
+    t.expectSema("238. Sema: outer while true with inner loop^1.break rejected as infinite loop", R"fy(
 class App {
     main {
         while true do {
@@ -6403,9 +6404,9 @@ class App {
         }
     }
 }
-)kn", "Infinite loop detected: condition is never modified and loop has no 'break' or 'return'");
+)fy", "Infinite loop detected: condition is never modified and loop has no 'break' or 'return'");
 
-    t.expectSema("239. Sema: while true with dead if false { break; } rejected as infinite loop", R"kn(
+    t.expectSema("239. Sema: while true with dead if false { break; } rejected as infinite loop", R"fy(
 class App {
     main {
         while true do {
@@ -6415,9 +6416,9 @@ class App {
         }
     }
 }
-)kn", "Infinite loop detected: condition is never modified and loop has no 'break' or 'return'");
+)fy", "Infinite loop detected: condition is never modified and loop has no 'break' or 'return'");
 
-    t.expectVmOutput("240. VM: outer while true with inner loop^0.break exits cleanly", R"kn(
+    t.expectVmOutput("240. VM: outer while true with inner loop^0.break exits cleanly", R"fy(
 class App {
     main {
         while true do {
@@ -6428,9 +6429,9 @@ class App {
         Console.log <- "done";
     }
 }
-)kn", "App::main", {"done"});
+)fy", "App::main", {"done"});
 
-    t.expectVmOutput("241. VM: TupleExpr, shorthand tuple syntax, and Tuple/Union nullability variance", R"kn(
+    t.expectVmOutput("241. VM: TupleExpr, shorthand tuple syntax, and Tuple/Union nullability variance", R"fy(
 class App {
     private cortTest (int, double) {
         -arg val: (string, double);
@@ -6463,9 +6464,9 @@ class App {
         }
     }
 }
-)kn", "App::main", {"9:2", "3:5", "5:3", "u=7"});
+)fy", "App::main", {"9:2", "3:5", "5:3", "u=7"});
 
-    t.expectVmOutput("242. VM: Method-level generics with inference and explicit type args", R"kn(
+    t.expectVmOutput("242. VM: Method-level generics with inference and explicit type args", R"fy(
 class Helper {
     public identity<T> (T) {
         -arg x: T;
@@ -6488,9 +6489,9 @@ class App {
         Console.log <- n + ":" + s + ":" + p[0] + "=" + p[1];
     }
 }
-)kn", "App::main", {"42:hello:age=18"});
+)fy", "App::main", {"42:hello:age=18"});
 
-    t.expectVmOutput("243. VM: Inferred field type with *getter and overloaded compound assignment (+=)", R"kn(
+    t.expectVmOutput("243. VM: Inferred field type with *getter and overloaded compound assignment (+=)", R"fy(
 class Vec {
     *getter
     field val = 1;
@@ -6512,9 +6513,9 @@ class App {
         Console.log <- c.getVal;
     }
 }
-)kn", "App::main", {"3"});
+)fy", "App::main", {"3"});
 
-    t.expectVmOutput("244. VM: lazy variable wraps non-lazy call into Lazy<T> with invoke & suppress", R"kn(
+    t.expectVmOutput("244. VM: lazy variable wraps non-lazy call into Lazy<T> with invoke & suppress", R"fy(
 class App {
     class-manage field calls: int = 0;
 
@@ -6535,9 +6536,9 @@ class App {
         Console.log <- App.calls;
     }
 }
-)kn", "App::main", {"0", "50", "50", "1", "50", "2"});
+)fy", "App::main", {"0", "50", "50", "1", "50", "2"});
 
-    t.expectVmOutput("245. VM: when tuple pattern destructuring and binding with union element", R"kn(
+    t.expectVmOutput("245. VM: when tuple pattern destructuring and binding with union element", R"fy(
 class CortCheck {
     classify2 (int) {
         -arg cort: (string, int || bool);
@@ -6572,9 +6573,9 @@ class CortCheck {
         Console.log <- classify2 <- ("d", true);
     }
 }
-)kn", "CortCheck::main", {"a", "0", "b", "1", "c:42", "2", "d:true", "3"});
+)fy", "CortCheck::main", {"a", "0", "b", "1", "c:42", "2", "d:true", "3"});
 
-    t.expectVmOutput("246. VM: Return-type method overloading selects matching expected type", R"kn(
+    t.expectVmOutput("246. VM: Return-type method overloading selects matching expected type", R"fy(
 class OverloadingTest {
     main {
         test: int = check;
@@ -6590,9 +6591,9 @@ class OverloadingTest {
         return 7;
     }
 }
-)kn", "OverloadingTest::main", {"7:1.5"});
+)fy", "OverloadingTest::main", {"7:1.5"});
 
-    t.expectVmOutput("247. VM: fun obj.method disambiguates method over same-named private field", R"kn(
+    t.expectVmOutput("247. VM: fun obj.method disambiguates method over same-named private field", R"fy(
 class Holder {
     private field items: int = 2;
 
@@ -6609,9 +6610,9 @@ class DisambigTest {
         Console.log <- a + ":" + b;
     }
 }
-)kn", "DisambigTest::main", {"102:102"});
+)fy", "DisambigTest::main", {"102:102"});
 
-    t.expectVmOutput("248. VM: extern \"C\" with lock string constant field", R"kn(
+    t.expectVmOutput("248. VM: extern \"C\" with lock string constant field", R"fy(
 class NativeExtConst {
     private class-manage lock field LIBC: string = "";
     public class-manage extern "C" LIBC abs (int) { -arg x: int; }
@@ -6620,9 +6621,9 @@ class NativeExtConst {
         Console.log <- (abs <- -77);
     }
 }
-)kn", "NativeExtConst::main", {"77"});
+)fy", "NativeExtConst::main", {"77"});
 
-    t.expectVmOutput("249. VM: Mutable local variable captured across multiple lambdas shares state", R"kn(
+    t.expectVmOutput("249. VM: Mutable local variable captured across multiple lambdas shares state", R"fy(
 class CaptureTest {
     main {
         count: int = 0;
@@ -6646,9 +6647,9 @@ class CaptureTest {
         Console.log <- count;
     }
 }
-)kn", "CaptureTest::main", {"12:abb", "1"});
+)fy", "CaptureTest::main", {"12:abb", "1"});
 
-    t.expectVmOutput("250. VM: scoped cl = new SafeClass allocates directly as Owned (0 GC allocations, 0 leaks)", R"kn(
+    t.expectVmOutput("250. VM: scoped cl = new SafeClass allocates directly as Owned (0 GC allocations, 0 leaks)", R"fy(
 class SafeBox {
     public field v: int = 42;
 }
@@ -6660,60 +6661,60 @@ class DirectScopedTest {
         Console.log <- b.v + b2.v;
     }
 }
-)kn", "DirectScopedTest::main", {"84"});
+)fy", "DirectScopedTest::main", {"84"});
 
     {
-        const std::string extPropsSrc = R"kn(
+        const std::string extPropsSrc = R"fy(
 props P {
-    prop name { return "kinet-ui"; }
+    prop name { return "feyrn-ui"; }
     prop version { return "1.2.3"; }
-    prop kinetVersion { return "1.4.0"; }
+    prop feyrnVersion { return "1.4.0"; }
     prop kind { return ProjectKind.Library; }
     prop optLevel { return 3; }
     prop gcThreshold { return 256; }
     prop noGcLint { return false; }
     prop resources { return ["styles", "assets/icon.png"]; }
-    prop nativeLibs { return "build/libkinet_qt.so"; }
+    prop nativeLibs { return "build/libfeyrn_qt.so"; }
 }
-)kn";
+)fy";
         Lexer eLex(extPropsSrc, 0);
         const auto eLexRes = eLex.tokenize();
         Parser eParser(eLexRes.tokens, extPropsSrc);
         const Program eProg = eParser.parseProgram();
         const ProjectProps ep = TypeChecker::parseProps({&eProg});
-        t.expectBool("251. Props: extended props.kn fields (name, version, kind, resources, nativeLibs, optLevel, gcThreshold, noGcLint)",
-                     ep.name == "kinet-ui" &&
+        t.expectBool("251. Props: extended props.fy fields (name, version, kind, resources, nativeLibs, optLevel, gcThreshold, noGcLint)",
+                     ep.name == "feyrn-ui" &&
                      ep.version == "1.2.3" &&
-                     ep.kinetVersion == "1.4.0" &&
+                     ep.feyrnVersion == "1.4.0" &&
                      ep.kind == ProjectKind::Library &&
                      ep.optLevel == 3 &&
                      ep.gcThreshold == 256 &&
                      ep.noGcLint == false &&
                      ep.resources.size() == 2 &&
                      ep.nativeLibs.size() == 1 &&
-                     ep.nativeLibs[0] == "build/libkinet_qt.so");
+                     ep.nativeLibs[0] == "build/libfeyrn_qt.so");
     }
 
     {
-        setenv("KINET_OFFLINE", "1", 1);
-        const PackageSpec trustedSpec = parsePackageSpec("ProGiple/KinetUI@1.0.0", {}, {});
+        setenv("FEYRN_OFFLINE", "1", 1);
+        const PackageSpec trustedSpec = parsePackageSpec("ProGiple/FeyrnUI@1.0.0", {}, {});
         const PackageSpec untrustedSpec = parsePackageSpec("github:SomeoneElse/UntrustedLib@1.0.0", {}, {});
         const PackageSpec allowedSpec = parsePackageSpec("SomeoneElse/AllowedLib@1.0.0", {}, {"https://github.com/SomeoneElse"});
         t.expectBool("252. PackageFetcher: trusted ProGiple/* resolves without repositories; untrusted requires explicit repository",
                      trustedSpec.isRemote && !trustedSpec.isUntrusted &&
                      untrustedSpec.isRemote && untrustedSpec.isUntrusted &&
                      allowedSpec.isRemote && !allowedSpec.isUntrusted);
-        unsetenv("KINET_OFFLINE");
+        unsetenv("FEYRN_OFFLINE");
     }
 
     {
-        const std::string appSrc = R"kn(
-class KarHello {
+        const std::string appSrc = R"fy(
+class FarHello {
     main {
-        Console.log <- "hello-from-kar";
+        Console.log <- "hello-from-far";
     }
 }
-)kn";
+)fy";
         Lexer kLex(appSrc, 0);
         const auto kLexRes = kLex.tokenize();
         Parser kParser(kLexRes.tokens, appSrc);
@@ -6726,35 +6727,35 @@ class KarHello {
         Compiler comp;
         const CompileResult cr = comp.compile(progs, sema);
 
-        KarArchive arch;
-        arch.addTextEntry("META-INF/manifest.json", "{\n  \"name\": \"kar-hello\",\n  \"entry\": \"KarHello::main\"\n}\n");
-        arch.addTextEntry("sources/KarHello.kn", appSrc);
+        FarArchive arch;
+        arch.addTextEntry("META-INF/manifest.json", "{\n  \"name\": \"far-hello\",\n  \"entry\": \"FarHello::main\"\n}\n");
+        arch.addTextEntry("sources/FarHello.fy", appSrc);
         arch.addTextEntry("resources/theme.qss", "QWidget { color: #fff; }");
-        arch.addEntry("classes.kbc", KbcSerializer::serialize(cr.module));
+        arch.addEntry("classes.fbc", FbcSerializer::serialize(cr.module));
 
-        const std::filesystem::path tmpKar = std::filesystem::temp_directory_path() / "kinet_test_253.kar";
+        const std::filesystem::path tmpFar = std::filesystem::temp_directory_path() / "feyrn_test_253.far";
         std::string wErr;
-        const bool wrote = arch.writeToFile(tmpKar, &wErr);
+        const bool wrote = arch.writeToFile(tmpFar, &wErr);
         std::string rErr;
-        const auto readBack = KarArchive::readFromFile(tmpKar, &rErr);
+        const auto readBack = FarArchive::readFromFile(tmpFar, &rErr);
         bool ranOk = false;
         if (wrote && readBack) {
-            if (const KarEntry* ke = readBack->findEntry("classes.kbc")) {
-                if (auto modOpt = KbcSerializer::deserialize(ke->data)) {
+            if (const FarEntry* ke = readBack->findEntry("classes.fbc")) {
+                if (auto modOpt = FbcSerializer::deserialize(ke->data)) {
                     VirtualMachine vm;
-                    const VmResult vr = vm.execute(*modOpt, "KarHello::main");
-                    ranOk = vr.ok && vr.output.size() == 1 && vr.output[0] == "hello-from-kar";
+                    const VmResult vr = vm.execute(*modOpt, "FarHello::main");
+                    ranOk = vr.ok && vr.output.size() == 1 && vr.output[0] == "hello-from-far";
                 }
             }
         }
         std::error_code ec;
-        std::filesystem::remove(tmpKar, ec);
-        t.expectBool("253. KarArchive: pack/read KAR1 archive (manifest, classes.kbc, sources, resources) & execute .kbc from .kar",
+        std::filesystem::remove(tmpFar, ec);
+        t.expectBool("253. FarArchive: pack/read FAR1 archive (manifest, classes.fbc, sources, resources) & execute .fbc from .far",
                      wrote && readBack && readBack->findEntry("resources/theme.qss") != nullptr && ranOk);
     }
 
-    t.expectVmOutput("254. Util: EventBus & EventManager priorities, cancellation, once, tags (0 leaks)", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("254. Util: EventBus & EventManager priorities, cancellation, once, tags (0 leaks)", R"fy(
+import feyrn.util.*;
 
 class ClickEvent {
     contract this public CancellableEvent;
@@ -6817,14 +6818,14 @@ class EventsApp {
         EventManager.clear;
     }
 }
-)kn", "EventsApp::main", {
+)fy", "EventsApp::main", {
         "false:low;high-cancel;monitor;",
         "3",
         "once;obj;obj;"
     });
 
-    t.expectVmOutput("255. VM: diamond <> subtype inference (List/Map) + cascade ..", R"kn(
-import kinet.util.*;
+    t.expectVmOutput("255. VM: diamond <> subtype inference (List/Map) + cascade ..", R"fy(
+import feyrn.util.*;
 
 *no-gc
 class Box<T> {
@@ -6845,11 +6846,11 @@ class DiamondApp {
         Console.log <- "$[list.size]:$[list.get <- 1]:$[map.get <- "k2"]:$[box.value]";
     }
 }
-)kn", "DiamondApp::main", {
+)fy", "DiamondApp::main", {
         "3:20:9:ok"
     });
 
-    t.expectVmOutput("256. VM: target-typed new <- args, new { ... }, return new, call arg", R"kn(
+    t.expectVmOutput("256. VM: target-typed new <- args, new { ... }, return new, call arg", R"fy(
 *no-gc
 class PairBox {
     public field a: int = 0;
@@ -6877,19 +6878,19 @@ class TargetNewApp {
         Console.log <- "$[p1.sum]:$[p2.sum]:$[p3.sum]:$[s]";
     }
 }
-)kn", "TargetNewApp::main", {
+)fy", "TargetNewApp::main", {
         "30:10:9:33"
     });
 
-    t.expectSema("257. Sema: bare new without expected type rejected", R"kn(
+    t.expectSema("257. Sema: bare new without expected type rejected", R"fy(
 class NoCtx {
     main {
         x = new;
     }
 }
-)kn", true, "Cannot infer type for 'new'");
+)fy", true, "Cannot infer type for 'new'");
 
-    t.expectSema("258. Sema: diamond <> without expected type rejected", R"kn(
+    t.expectSema("258. Sema: diamond <> without expected type rejected", R"fy(
 class Box<T> {
     public field v: T;
 }
@@ -6898,9 +6899,9 @@ class BadDiamond {
         x = new Box<>;
     }
 }
-)kn", true, "Cannot infer generic type arguments");
+)fy", true, "Cannot infer generic type arguments");
 
-    t.expectSema("259. Sema: while true with call and no exit rejected", R"kn(
+    t.expectSema("259. Sema: while true with call and no exit rejected", R"fy(
 class InfCall {
     main {
         while true do {
@@ -6908,9 +6909,9 @@ class InfCall {
         }
     }
 }
-)kn", true, "condition is always true");
+)fy", true, "condition is always true");
 
-    t.expectSema("260. Sema: unreachable mutation and break after proceed rejected", R"kn(
+    t.expectSema("260. Sema: unreachable mutation and break after proceed rejected", R"fy(
 class InfProceed {
     main {
         x: int = 0;
@@ -6921,18 +6922,18 @@ class InfProceed {
         }
     }
 }
-)kn", true, "never modified");
+)fy", true, "never modified");
 
-    t.expectSema("261. Sema: for i = 0, i < 10, i-- monotonic divergence rejected", R"kn(
+    t.expectSema("261. Sema: for i = 0, i < 10, i-- monotonic divergence rejected", R"fy(
 class InfDiverge {
     main {
         for i: int = 0, i < 10, i-- {
         }
     }
 }
-)kn", true, "never progresses toward termination bound");
+)fy", true, "never progresses toward termination bound");
 
-    t.expectSema("262. Sema: while x < 10 with self-canceling x += 0 rejected", R"kn(
+    t.expectSema("262. Sema: while x < 10 with self-canceling x += 0 rejected", R"fy(
 class InfNoOp {
     main {
         x: int = 0;
@@ -6941,9 +6942,9 @@ class InfNoOp {
         }
     }
 }
-)kn", true, "never modified");
+)fy", true, "never modified");
 
-    t.expectSema("263. Sema: for i in 1..10 step 0 rejected", R"kn(
+    t.expectSema("263. Sema: for i in 1..10 step 0 rejected", R"fy(
 class InfStepZero {
     main {
         for i in 1..10 step 0 {
@@ -6951,9 +6952,9 @@ class InfStepZero {
         }
     }
 }
-)kn", true, "step cannot be 0");
+)fy", true, "step cannot be 0");
 
-    t.expectSema("264. Sema: while running with unmutated non-captured local across call rejected", R"kn(
+    t.expectSema("264. Sema: while running with unmutated non-captured local across call rejected", R"fy(
 class InfLocalCall {
     main {
         running: bool = true;
@@ -6962,9 +6963,9 @@ class InfLocalCall {
         }
     }
 }
-)kn", true, "never modified");
+)fy", true, "never modified");
 
-    t.expectVmOutput("265. VM: valid loops with *allow-infinite, .throw, arena break, and link arg", R"kn(
+    t.expectVmOutput("265. VM: valid loops with *allow-infinite, .throw, arena break, and link arg", R"fy(
 *no-gc
 class ValidLoops {
     bump {
@@ -7000,7 +7001,7 @@ class ValidLoops {
         Console.log <- "ok:$[d]";
     }
 }
-)kn", "ValidLoops::main", {
+)fy", "ValidLoops::main", {
         "ok:2"
     });
 
@@ -7021,13 +7022,13 @@ class ValidLoops {
     }
 
     {
-        const std::string src = R"kn(
+        const std::string src = R"fy(
 class AotPlat {
     main {
         Console.log <- 42;
     }
 }
-)kn";
+)fy";
         Lexer lex(src, 0);
         const auto lr = lex.tokenize();
         Parser parser(lr.tokens, src);
@@ -7049,19 +7050,19 @@ class AotPlat {
                      irIos.find("arm64-apple-ios15.0") != std::string::npos);
     }
 
-    t.expectVmOutput("268. VM: Platform.os, osName, archName, pointerSize, isDesktop", R"kn(
+    t.expectVmOutput("268. VM: Platform.os, osName, archName, pointerSize, isDesktop", R"fy(
 *no-gc
 class PlatCheck {
     main {
         Console.log <- "$[Platform.os.name]:$[Platform.osName]:$[Platform.archName]:$[Platform.pointerSize]:$[Platform.isDesktop]";
     }
 }
-)kn", "PlatCheck::main", {
+)fy", "PlatCheck::main", {
         std::string("LINUX:linux:x64:8:true")
     });
 
     {
-        const std::string condSrc = R"kn(
+        const std::string condSrc = R"fy(
 *no-gc
 *target <- TargetOS.LINUX
 class PlatformDriver {
@@ -7081,7 +7082,7 @@ class DriverApp {
         Console.log <- drv.kind;
     }
 }
-)kn";
+)fy";
         Lexer lex(condSrc, 0);
         const auto lr = lex.tokenize();
         Parser parser(lr.tokens, condSrc);
@@ -7117,31 +7118,40 @@ class DriverApp {
     }
 
     {
-        const std::string pSrc = R"kn(
+        const std::string pSrc = R"fy(
 props CrossProps {
     prop target { return "android-arm64"; }
     prop targets { return ["linux-x64", "android-arm64", "ios-arm64"]; }
     prop sysroot { return "/opt/android-ndk/sysroot"; }
 }
-)kn";
+)fy";
         Lexer pLex(pSrc, 0);
         const auto pLr = pLex.tokenize();
         Parser pParser(pLr.tokens, pSrc);
         const Program pProg = pParser.parseProgram();
         const ProjectProps cp = TypeChecker::parseProps({&pProg});
-        t.expectBool("270. Props: props.kn parses target, targets, and sysroot",
+        t.expectBool("270. Props: props.fy parses target, targets, and sysroot",
                      cp.target == "android-arm64" &&
                      cp.targets.size() == 3 &&
                      cp.sysroot == "/opt/android-ndk/sysroot");
     }
 
     auto readProjectSources = [](const std::string& projectName) -> std::vector<std::string> {
-        const std::filesystem::path srcDir = std::filesystem::path("/home/progiple/KinetProjects") / projectName / "src";
+        std::filesystem::path baseDir;
+        if (const char* envDir = std::getenv("FEYRN_PROJECTS_DIR"); envDir && *envDir) {
+            baseDir = envDir;
+        } else if (const char* home = std::getenv("HOME"); home && *home) {
+            baseDir = std::filesystem::path(home) / "FeyrnProjects";
+        } else {
+            return {};
+        }
         std::error_code ec;
+        if (!std::filesystem::is_directory(baseDir, ec)) return {};
+        const std::filesystem::path srcDir = baseDir / projectName / "src";
         if (!std::filesystem::is_directory(srcDir, ec)) return {};
         std::vector<std::filesystem::path> files;
         for (const auto& entry : std::filesystem::directory_iterator(srcDir, ec)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".kn") {
+            if (entry.is_regular_file() && entry.path().extension() == ".fy") {
                 files.push_back(entry.path());
             }
         }
@@ -7164,44 +7174,44 @@ props CrossProps {
         return views;
     };
 
-    t.expectVmOutput("271. Stdlib: StringUtil", R"kn(
+    t.expectVmOutput("271. Stdlib: StringUtil", R"fy(
 *no-gc
 class StringUtilApp {
     main {
         Console.log <- (StringUtil.isNullOrEmpty <- null) as string;
         Console.log <- (StringUtil.isNullOrBlank <- "   ") as string;
         Console.log <- StringUtil.defaultIfEmpty <- "", "fallback";
-        Console.log <- StringUtil.reverse <- "Kinet";
+        Console.log <- StringUtil.reverse <- "Feyrn";
         Console.log <- StringUtil.padLeft <- "42", 5, "0";
         Console.log <- StringUtil.padRight <- "hi", 4, "!";
         Console.log <- StringUtil.truncate <- "HelloWorld", 6, "..";
-        Console.log <- StringUtil.capitalize <- "kinet";
+        Console.log <- StringUtil.capitalize <- "feyrn";
         Console.log <- StringUtil.camelToSnake <- "userFirstName";
         Console.log <- StringUtil.snakeToCamel <- "user_first_name";
         Console.log <- (StringUtil.countOccurrences <- "ababa", "aba") as string;
         Console.log <- StringUtil.removePrefix <- "pre_name", "pre_";
-        Console.log <- StringUtil.removeSuffix <- "file.kn", ".kn";
+        Console.log <- StringUtil.removeSuffix <- "file.fy", ".fy";
         Console.log <- StringUtil.join <- ["a", "b", "c"], "-";
         Console.log <- StringUtil.substringBetween <- "[hello]", "[", "]";
         Console.log <- (StringUtil.isDigits <- "12345") as string;
-        Console.log <- (StringUtil.isAlpha <- "Kinet") as string;
-        Console.log <- (StringUtil.isAlphaNumeric <- "Kinet2026") as string;
+        Console.log <- (StringUtil.isAlpha <- "Feyrn") as string;
+        Console.log <- (StringUtil.isAlphaNumeric <- "Feyrn2026") as string;
     }
 }
-)kn", "StringUtilApp::main", {
-        "true", "true", "fallback", "teniK", "00042", "hi!!",
-        "Hell..", "Kinet", "user_first_name", "userFirstName",
+)fy", "StringUtilApp::main", {
+        "true", "true", "fallback", "nryeF", "00042", "hi!!",
+        "Hell..", "Feyrn", "user_first_name", "userFirstName",
         "1", "name", "file", "a-b-c", "hello", "true", "true", "true"
     });
 
-    t.expectVmOutput("272. Stdlib: Crypto (SHA-1/256/512, HMAC, PBKDF2, bcrypt) + Base64", R"kn(
-import kinet.crypto.Base64;
-import kinet.crypto.Crypto;
+    t.expectVmOutput("272. Stdlib: Crypto (SHA-1/256/512, HMAC, PBKDF2, bcrypt) + Base64", R"fy(
+import feyrn.crypto.Base64;
+import feyrn.crypto.Crypto;
 
 *no-gc
 class CryptoApp {
     main {
-        b64: string = Base64.encode <- "Kinet!";
+        b64: string = Base64.encode <- "Feyrn!";
         Console.log <- b64;
         Console.log <- Base64.decode <- b64;
         u64: string = Base64.encodeUrl <- "a+b/c=";
@@ -7221,8 +7231,8 @@ class CryptoApp {
         Console.log <- (Crypto.constantTimeEquals <- "abc", "abd") as string;
     }
 }
-)kn", "CryptoApp::main", {
-        "S2luZXQh", "Kinet!", "a+b/c=",
+)fy", "CryptoApp::main", {
+        "RmV5cm4h", "Feyrn!", "a+b/c=",
         "a9993e364706816aba3e25717850c26c9cd0d89d",
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "128", "64",
@@ -7230,11 +7240,11 @@ class CryptoApp {
         "true", "false", "true", "false"
     });
 
-    t.expectVmOutput("273. Stdlib: Stream & ParallelStream", R"kn(
-import kinet.util.ArrayList;
-import kinet.util.HashSet;
-import kinet.util.ParallelStream;
-import kinet.util.Stream;
+    t.expectVmOutput("273. Stdlib: Stream & ParallelStream", R"fy(
+import feyrn.util.ArrayList;
+import feyrn.util.HashSet;
+import feyrn.util.ParallelStream;
+import feyrn.util.Stream;
 
 *no-gc
 class StreamApp {
@@ -7271,14 +7281,14 @@ class StreamApp {
         Console.log <- pSum as string;
     }
 }
-)kn", "StreamApp::main", {
+)fy", "StreamApp::main", {
         "2", "30", "50", "10", "true", "true", "true", "136"
     });
 
-    t.expectVmOutput("274. Stdlib: LiveStream & ParallelLiveStream eager stage-fusing trace", R"kn(
-import kinet.util.ArrayList;
-import kinet.util.LiveStream;
-import kinet.util.ParallelLiveStream;
+    t.expectVmOutput("274. Stdlib: LiveStream & ParallelLiveStream eager stage-fusing trace", R"fy(
+import feyrn.util.ArrayList;
+import feyrn.util.LiveStream;
+import feyrn.util.ParallelLiveStream;
 
 *no-gc
 class LiveStreamApp {
@@ -7332,7 +7342,7 @@ class LiveStreamApp {
         Console.log <- pRes as string;
     }
 }
-)kn", "LiveStreamApp::main", {
+)fy", "LiveStreamApp::main", {
         "after_maps:",
         "after_filter1:F(1);F2(2);F(2);F2(3);F(3);F2(4);",
         "after_map3:F(1);F2(2);F(2);F2(3);F(3);F2(4);P(20);P(30);P(40);",
@@ -7343,13 +7353,13 @@ class LiveStreamApp {
         "30"
     });
 
-    t.expectVmOutput("275. Stdlib: Sql savepoints & Transactions.inTransaction", R"kn(
-import kinet.db.Connection;
-import kinet.db.Database;
-import kinet.db.ResultSet;
-import kinet.db.SqlException;
-import kinet.db.Transaction;
-import kinet.db.Transactions;
+    t.expectVmOutput("275. Stdlib: Sql savepoints & Transactions.inTransaction", R"fy(
+import feyrn.db.Connection;
+import feyrn.db.Database;
+import feyrn.db.ResultSet;
+import feyrn.db.SqlException;
+import feyrn.db.Transaction;
+import feyrn.db.Transactions;
 
 *no-gc
 class SqlTxApp {
@@ -7387,12 +7397,12 @@ class SqlTxApp {
         }
     }
 }
-)kn", "SqlTxApp::main", {"1", "1"});
+)fy", "SqlTxApp::main", {"1", "1"});
 
     {
-        kinet::vm::db::PgConnParams pgp;
-        const bool okUrl = kinet::vm::db::parsePostgresUrl("postgres://alice:s3cr3t@db.local:5433/appdb", pgp);
-        const std::string pgSql = kinet::vm::db::convertQMarksToPgParams("SELECT * FROM users WHERE name = ? AND age > ? AND tag = '?'");
+        feyrn::vm::db::PgConnParams pgp;
+        const bool okUrl = feyrn::vm::db::parsePostgresUrl("postgres://alice:s3cr3t@db.local:5433/appdb", pgp);
+        const std::string pgSql = feyrn::vm::db::convertQMarksToPgParams("SELECT * FROM users WHERE name = ? AND age > ? AND tag = '?'");
         t.expectBool("275b. PostgresEngine: URL parser & ? -> $N parameter converter",
                      okUrl && pgp.user == "alice" && pgp.password == "s3cr3t" &&
                      pgp.host == "db.local" && pgp.port == 5433 && pgp.database == "appdb" &&
@@ -7402,7 +7412,7 @@ class SqlTxApp {
     {
         const auto kedisFiles = readProjectSources("Kedis");
         if (!kedisFiles.empty()) t.expectVmOutputMulti("276. Package: Kedis (RESP2 codec, KV/Hash/List/Set/PubSub, DTO Repo, Marks Mapper)",
-            buildMulti(kedisFiles, R"kn(
+            buildMulti(kedisFiles, R"fy(
 import kedis.KedisClient;
 import kedis.KedisCodec;
 import kedis.KedisDocument;
@@ -7419,7 +7429,7 @@ import kedis.KedisRepository;
 import kedis.RespCodec;
 import kedis.RespDecodeResult;
 import kedis.RespValue;
-import kinet.util.ArrayList;
+import feyrn.util.ArrayList;
 
 *kedis-entity <- "sessions", 3600
 class SessionEntity {
@@ -7478,8 +7488,8 @@ class KedisApp {
         Console.log <- (client.hGet <- "user:1", "role") ?? "";
         client.lPush <- "q", "job1";
         Console.log <- (client.rPop <- "q") ?? "";
-        client.sAdd <- "tags", "kinet";
-        Console.log <- (client.sIsMember <- "tags", "kinet") as string;
+        client.sAdd <- "tags", "feyrn";
+        Console.log <- (client.sIsMember <- "tags", "feyrn") as string;
 
         codec: UserCodec = new;
         client.set <- "user:42", (codec.encode <- (new UserDto <- "Alice", 30));
@@ -7511,31 +7521,31 @@ class KedisApp {
         Console.log <- rIds.get <- 0;
     }
 }
-)kn"), "KedisApp::main", {
+)fy"), "KedisApp::main", {
             "3", "SET", "hello", "1", "2", "admin", "job1", "true", "Alice:30", "owner", "s-1", "owner", "s-1"
         });
     }
 
     {
-        const auto kafkaFiles = readProjectSources("KinetKafka");
-        if (!kafkaFiles.empty()) t.expectVmOutputMulti("277. Package: KinetKafka (topics, partitions, producer batch, consumer group, marks)",
-            buildMulti(kafkaFiles, R"kn(
-import kinet.kafka.ConsumerRecord;
-import kinet.kafka.KafkaBroker;
-import kinet.kafka.KafkaConsumer;
-import kinet.kafka.KafkaKey;
-import kinet.kafka.KafkaListener;
-import kinet.kafka.KafkaListenerMeta;
-import kinet.kafka.KafkaParams;
-import kinet.kafka.KafkaProducer;
-import kinet.kafka.KafkaPublish;
-import kinet.kafka.KafkaRepo;
-import kinet.kafka.KafkaRepoExecutor;
-import kinet.kafka.KafkaSchema;
-import kinet.kafka.KafkaTopic;
-import kinet.kafka.KafkaTopicMeta;
-import kinet.kafka.ProducerRecord;
-import kinet.util.ArrayList;
+        const auto kafkaFiles = readProjectSources("FeyrnKafka");
+        if (!kafkaFiles.empty()) t.expectVmOutputMulti("277. Package: FeyrnKafka (topics, partitions, producer batch, consumer group, marks)",
+            buildMulti(kafkaFiles, R"fy(
+import feyrn.kafka.ConsumerRecord;
+import feyrn.kafka.KafkaBroker;
+import feyrn.kafka.KafkaConsumer;
+import feyrn.kafka.KafkaKey;
+import feyrn.kafka.KafkaListener;
+import feyrn.kafka.KafkaListenerMeta;
+import feyrn.kafka.KafkaParams;
+import feyrn.kafka.KafkaProducer;
+import feyrn.kafka.KafkaPublish;
+import feyrn.kafka.KafkaRepo;
+import feyrn.kafka.KafkaRepoExecutor;
+import feyrn.kafka.KafkaSchema;
+import feyrn.kafka.KafkaTopic;
+import feyrn.kafka.KafkaTopicMeta;
+import feyrn.kafka.ProducerRecord;
+import feyrn.util.ArrayList;
 
 *kafka-topic <- "orders", 3
 class OrderEvent {
@@ -7585,13 +7595,13 @@ class KafkaApp {
         Console.log <- (lrecs.get <- 0).value;
     }
 }
-)kn"), "KafkaApp::main", {"1", "orders:orderId", "billing-group", "2", "0", "3", "2", "order-9"});
+)fy"), "KafkaApp::main", {"1", "orders:orderId", "billing-group", "2", "0", "3", "2", "order-9"});
     }
 
     {
         const auto kabbitFiles = readProjectSources("KabbitMQ");
         if (!kabbitFiles.empty()) t.expectVmOutputMulti("278. Package: KabbitMQ (DIRECT/FANOUT/TOPIC wildcards, ack/nack, marks topology)",
-            buildMulti(kabbitFiles, R"kn(
+            buildMulti(kabbitFiles, R"fy(
 import kabbitmq.ExchangeType;
 import kabbitmq.KabbitBroker;
 import kabbitmq.KabbitChannel;
@@ -7664,19 +7674,19 @@ class KabbitApp {
         }
     }
 }
-)kn"), "KabbitApp::main", {"2", "2", "1", "payload-1", "payload-1", "0", "2", "repo-paid"});
+)fy"), "KabbitApp::main", {"2", "2", "1", "payload-1", "payload-1", "0", "2", "repo-paid"});
     }
 
     {
         const auto strataFiles = readProjectSources("Strata");
         if (!strataFiles.empty()) t.expectVmOutputMulti("279. Package: Strata ORM (marks, index/fk/transient, multi-dialect DDL, live SQLite CRUD)",
-            buildMulti(strataFiles, R"kn(
-import kinet.db.Connection;
-import kinet.db.Database;
-import kinet.db.SqlException;
-import kinet.db.Transaction;
-import kinet.db.TxCallback;
-import kinet.util.ArrayList;
+            buildMulti(strataFiles, R"fy(
+import feyrn.db.Connection;
+import feyrn.db.Database;
+import feyrn.db.SqlException;
+import feyrn.db.Transaction;
+import feyrn.db.TxCallback;
+import feyrn.util.ArrayList;
 import strata.Agent;
 import strata.Column;
 import strata.CountBy;
@@ -7868,7 +7878,7 @@ class StrataApp {
         }
     }
 }
-)kn"), "StrataApp::main", {
+)fy"), "StrataApp::main", {
             "users",
             "CREATE TABLE IF NOT EXISTS users (id BIGSERIAL PRIMARY KEY, full_name TEXT NOT NULL, age INT)",
             "CREATE INDEX IF NOT EXISTS idx_users_full_name ON users (full_name)",
@@ -7884,18 +7894,18 @@ class StrataApp {
     }
 
     {
-        const auto wsFiles = readProjectSources("KinetWS");
-        if (!wsFiles.empty()) t.expectVmOutputMulti("280. Package: KinetWS (RFC 6455 handshake + frame encode/decode + WsRouter marks)",
-            buildMulti(wsFiles, R"kn(
-import kinet.ws.WsDecodeResult;
-import kinet.ws.WsEndpoint;
-import kinet.ws.WsEndpointMeta;
-import kinet.ws.WsFrame;
-import kinet.ws.WsFrameCodec;
-import kinet.ws.WsHandshake;
-import kinet.ws.WsOnMessage;
-import kinet.ws.WsOpcode;
-import kinet.ws.WsRouter;
+        const auto wsFiles = readProjectSources("FeyrnWS");
+        if (!wsFiles.empty()) t.expectVmOutputMulti("280. Package: FeyrnWS (RFC 6455 handshake + frame encode/decode + WsRouter marks)",
+            buildMulti(wsFiles, R"fy(
+import feyrn.ws.WsDecodeResult;
+import feyrn.ws.WsEndpoint;
+import feyrn.ws.WsEndpointMeta;
+import feyrn.ws.WsFrame;
+import feyrn.ws.WsFrameCodec;
+import feyrn.ws.WsHandshake;
+import feyrn.ws.WsOnMessage;
+import feyrn.ws.WsOpcode;
+import feyrn.ws.WsRouter;
 
 *ws-endpoint <- "/ws/chat", "json"
 class ChatEndpoint {
@@ -7916,7 +7926,7 @@ class WsApp {
         resp: string = "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n";
         Console.log <- (WsHandshake.verifyUpgradeResponse <- resp, "dGhlIHNhbXBsZSBub25jZQ==") as string;
 
-        f: WsFrame = new <- WsOpcode.TEXT, "Hello Kinet WS!", true, true;
+        f: WsFrame = new <- WsOpcode.TEXT, "Hello Feyrn WS!", true, true;
         wire: string = WsFrameCodec.encode <- f;
         decRes: WsDecodeResult = WsFrameCodec.decode <- wire, 0;
         dec: WsFrame = decRes.frameVal;
@@ -7924,36 +7934,36 @@ class WsApp {
         Console.log <- (dec.masked) as string;
     }
 }
-)kn"), "WsApp::main", {
+)fy"), "WsApp::main", {
             "/ws/chat:onMsg",
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
             "true",
-            "Hello Kinet WS!",
+            "Hello Feyrn WS!",
             "true"
         });
     }
 
     {
-        const auto grpcFiles = readProjectSources("KinetGrpc");
-        if (!grpcFiles.empty()) t.expectVmOutputMulti("281. Package: KinetGrpc (Protobuf wire codec + gRPC framing + RPC + marks schema)",
-            buildMulti(grpcFiles, R"kn(
-import kinet.grpc.GrpcChannel;
-import kinet.grpc.GrpcFrameCodec;
-import kinet.grpc.GrpcMethod;
-import kinet.grpc.GrpcParams;
-import kinet.grpc.GrpcProtoMapper;
-import kinet.grpc.GrpcResponse;
-import kinet.grpc.GrpcSchema;
-import kinet.grpc.GrpcServer;
-import kinet.grpc.GrpcService;
-import kinet.grpc.GrpcServiceMeta;
-import kinet.grpc.GrpcStatus;
-import kinet.grpc.GrpcStubExecutor;
-import kinet.grpc.ProtoField;
-import kinet.grpc.ProtoMessage;
-import kinet.grpc.ProtoMessageMeta;
-import kinet.grpc.ProtoReader;
-import kinet.grpc.ProtoWriter;
+        const auto grpcFiles = readProjectSources("FeyrnGrpc");
+        if (!grpcFiles.empty()) t.expectVmOutputMulti("281. Package: FeyrnGrpc (Protobuf wire codec + gRPC framing + RPC + marks schema)",
+            buildMulti(grpcFiles, R"fy(
+import feyrn.grpc.GrpcChannel;
+import feyrn.grpc.GrpcFrameCodec;
+import feyrn.grpc.GrpcMethod;
+import feyrn.grpc.GrpcParams;
+import feyrn.grpc.GrpcProtoMapper;
+import feyrn.grpc.GrpcResponse;
+import feyrn.grpc.GrpcSchema;
+import feyrn.grpc.GrpcServer;
+import feyrn.grpc.GrpcService;
+import feyrn.grpc.GrpcServiceMeta;
+import feyrn.grpc.GrpcStatus;
+import feyrn.grpc.GrpcStubExecutor;
+import feyrn.grpc.ProtoField;
+import feyrn.grpc.ProtoMessage;
+import feyrn.grpc.ProtoMessageMeta;
+import feyrn.grpc.ProtoReader;
+import feyrn.grpc.ProtoWriter;
 
 *proto-message <- "HelloReq"
 class HelloReq {
@@ -7988,7 +7998,7 @@ class GrpcApp {
 
         scoped ch: GrpcChannel = new <- srv;
         scoped reqWr: ProtoWriter = new ProtoWriter;
-        reqWr.writeString <- 1, "Kinet";
+        reqWr.writeString <- 1, "Feyrn";
         reqWr.writeSint32 <- 2, -42;
 
         res: GrpcResponse = ch.callUnary <- "/demo.Greeter/SayHello", (reqWr.toBytes);
@@ -8007,10 +8017,10 @@ class GrpcApp {
         Console.log <- outRd2.readString;
     }
 }
-)kn"), "GrpcApp::main", {
+)fy"), "GrpcApp::main", {
             "HelloReq:/demo.Greeter/SayHello",
             "true",
-            "Hi Kinet#-42",
+            "Hi Feyrn#-42",
             "true",
             "Hi Stub#0"
         });
@@ -8018,49 +8028,49 @@ class GrpcApp {
 
     {
         // Security hardening verification
-        const std::string pgEsc = kinet::vm::db::convertQMarksToPgParams(
+        const std::string pgEsc = feyrn::vm::db::convertQMarksToPgParams(
             "SELECT * FROM t WHERE a = 'it''s ?' AND b = ? -- comment ?");
         const bool pgOk = (pgEsc == "SELECT * FROM t WHERE a = 'it''s ?' AND b = $1 -- comment ?");
-        const std::string rnd1 = kinet::vm::crypto::randomHex(16);
-        const std::string rnd2 = kinet::vm::crypto::randomHex(16);
+        const std::string rnd1 = feyrn::vm::crypto::randomHex(16);
+        const std::string rnd2 = feyrn::vm::crypto::randomHex(16);
         const bool cryptoOk = rnd1.size() == 32 && rnd2.size() == 32 && rnd1 != rnd2 &&
-                              kinet::vm::crypto::constantTimeEquals("secret123", "secret123") &&
-                              !kinet::vm::crypto::constantTimeEquals("secret123", "secret124");
+                              feyrn::vm::crypto::constantTimeEquals("secret123", "secret123") &&
+                              !feyrn::vm::crypto::constantTimeEquals("secret123", "secret124");
         t.expectBool("282. Security: Postgres escaped quotes/comments + OS CSPRNG + constant-time equals",
                      pgOk && cryptoOk);
     }
 
     t.expectSemaMulti("283. Mark: ambiguous mark across wildcard imports rejected", {
-        R"kn(
+        R"fy(
 namespace lib.a;
 *runtime
 public mark Tag { field a: string = "A"; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace lib.b;
 *runtime
 public mark Tag { field b: string = "B"; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app;
 import lib.a.*;
 import lib.b.*;
 
 *tag <- "x"
 class Demo {}
-)kn"
+)fy"
     }, true);
 
     t.expectVmOutputMulti("284. Mark: conflict resolved via # import and *namespace.mark qualification", {
-        R"kn(
+        R"fy(
 namespace lib.a;
 *runtime
 public mark Tag { field a: string = "A"; }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace lib.b;
-import kinet.core.Class;
-import kinet.core.Mark;
+import feyrn.core.Class;
+import feyrn.core.Mark;
 *runtime
 public mark Tag { field b: string = "B"; }
 public class LibBHelper {
@@ -8071,8 +8081,8 @@ public class LibBHelper {
         return "NONE";
     }
 }
-)kn",
-        R"kn(
+)fy",
+        R"fy(
 namespace app;
 import lib.a.*;
 import lib.b.*;
@@ -8091,11 +8101,11 @@ class App {
         Console.log <- LibBHelper.readB <- classOf(Second);
     }
 }
-)kn"
+)fy"
     }, "App::main", {"fromA", "fromB"});
 
     // 285. Covariant 'this' return type in base class inherited without override
-    t.expectVmOutput("285. Self-type: covariant 'this' fluent chaining on subclass", R"kn(
+    t.expectVmOutput("285. Self-type: covariant 'this' fluent chaining on subclass", R"fy(
 namespace test;
 
 class Base {
@@ -8126,10 +8136,10 @@ class Main {
         Console.log <- c.y;
     }
 }
-)kn", "Main::main", {"10", "25"});
+)fy", "Main::main", {"10", "25"});
 
     // 286. Self-type 'this' and nullable 'this?' in contract and template
-    t.expectVmOutput("286. Self-type: 'this' and 'this?' in contract and template", R"kn(
+    t.expectVmOutput("286. Self-type: 'this' and 'this?' in contract and template", R"fy(
 namespace test;
 
 contract Cloneable {
@@ -8167,10 +8177,10 @@ class Main {
         if m2 != null => Console.log <- m2.val; else => Console.log <- -1;
     }
 }
-)kn", "Main::main", {"42", "42", "-1"});
+)fy", "Main::main", {"42", "42", "-1"});
 
     // 287. Operators in contract and template with polymorphic dispatch + stdlib operator templates
-    t.expectVmOutput("287. Operators: stdlib Addable, Subtractable, Arithmetic, Comparable, Negatable, Indexable", R"kn(
+    t.expectVmOutput("287. Operators: stdlib Addable, Subtractable, Arithmetic, Comparable, Negatable, Indexable", R"fy(
 namespace test;
 
 class Vec2 {
@@ -8252,10 +8262,10 @@ class Main {
         Console.log <- b.x;
     }
 }
-)kn", "Main::main", {"8", "4", "-2", "true", "true", "8", "3"});
+)fy", "Main::main", {"8", "4", "-2", "true", "true", "8", "3"});
 
     // 288. Intersection type A && B and multiple template conformance (positive)
-    t.expectVmOutput("288. Intersection: A && B and composed templates", R"kn(
+    t.expectVmOutput("288. Intersection: A && B and composed templates", R"fy(
 namespace test;
 
 class Num {
@@ -8302,10 +8312,10 @@ class Main {
         Console.log <- useBothGeneric<Num> <- n1, n2;
     }
 }
-)kn", "Main::main", {"20", "13"});
+)fy", "Main::main", {"20", "13"});
 
     // 289. Intersection type A && B rejects incomplete implementation (negative)
-    t.expectSema("289. Intersection: rejects type implementing only Addable", R"kn(
+    t.expectSema("289. Intersection: rejects type implementing only Addable", R"fy(
 namespace test;
 
 class OnlyAdd {
@@ -8325,10 +8335,10 @@ class Main {
         needBoth <- new OnlyAdd;
     }
 }
-)kn", true);
+)fy", true);
 
     // 290. Extra operators: <=, >=, **, &, |, <<, >>, unary ! in templates
-    t.expectVmOutput("290. Operators: <=, >=, **, &, |, <<, >>, unary ! in templates", R"kn(
+    t.expectVmOutput("290. Operators: <=, >=, **, &, |, <<, >>, unary ! in templates", R"fy(
 namespace test;
 
 class Bits {
@@ -8362,10 +8372,10 @@ class Main {
         Console.log <- g.v;
     }
 }
-)kn", "Main::main", {"true", "true", "2", "7", "12", "6", "0"});
+)fy", "Main::main", {"true", "true", "2", "7", "12", "6", "0"});
 
     // 291. Dynamic virtual toString through template & intersection + default ClassName@0x...
-    t.expectVmOutput("291. toString: dynamic virtual dispatch via template and intersection", R"kn(
+    t.expectVmOutput("291. toString: dynamic virtual dispatch via template and intersection", R"fy(
 namespace test;
 
 class TestVal {
@@ -8414,10 +8424,10 @@ class Main {
         Console.log <- s.startsWith <- "Plain@0x";
     }
 }
-)kn", "Main::main", {"2", "2", "true"});
+)fy", "Main::main", {"2", "2", "true"});
 
     // 292. Universal .toString on primitives and nullable values
-    t.expectVmOutput("292. toString: universal .toString on primitives and nullables", R"kn(
+    t.expectVmOutput("292. toString: universal .toString on primitives and nullables", R"fy(
 namespace test;
 
 class Main {
@@ -8436,10 +8446,10 @@ class Main {
         Console.log <- ns.toString;
     }
 }
-)kn", "Main::main", {"42", "100", "2.5", "true", "hi", "null"});
+)fy", "Main::main", {"42", "100", "2.5", "true", "hi", "null"});
 
     // 293. Index assignment operator []= concrete and via MutableIndexable<K, V>
-    t.expectVmOutput("293. Operators: operator[]= concrete and via MutableIndexable", R"kn(
+    t.expectVmOutput("293. Operators: operator[]= concrete and via MutableIndexable", R"fy(
 namespace test;
 
 class IntPair {
@@ -8477,10 +8487,10 @@ class Main {
         Console.log <- p.b;
     }
 }
-)kn", "Main::main", {"11", "77", "77"});
+)fy", "Main::main", {"11", "77", "77"});
 
     // 294. Primitives & strings & arrays satisfying operator templates (dynamic + generic)
-    t.expectVmOutput("294. Templates: primitives, strings, and arrays satisfy operator templates", R"kn(
+    t.expectVmOutput("294. Templates: primitives, strings, and arrays satisfy operator templates", R"fy(
 namespace test;
 
 class Main {
@@ -8507,7 +8517,7 @@ class Main {
 
     main {
         addAny <- 10, 5;
-        addAny <- "hi-", "kinet";
+        addAny <- "hi-", "feyrn";
         Console.log <- addGeneric<int> <- 20, 22;
         Console.log <- addGeneric<string> <- "foo", "bar";
         Console.log <- "abc" < "abd";
@@ -8516,12 +8526,12 @@ class Main {
         Console.log <- readIdx<int[]> <- nums, 1;
     }
 }
-)kn", "Main::main", {"15", "hi-kinet", "42", "foobar", "true", "true", "7"});
+)fy", "Main::main", {"15", "hi-feyrn", "42", "foobar", "true", "true", "7"});
 
     // 295. TreeSet, TreeMap, TreeList (with duplicates) & ConcurrentTree*
-    t.expectVmOutput("295. Stdlib: TreeSet, TreeMap, TreeList & ConcurrentTree*", R"kn(
+    t.expectVmOutput("295. Stdlib: TreeSet, TreeMap, TreeList & ConcurrentTree*", R"fy(
 namespace test;
-import kinet.util.*;
+import feyrn.util.*;
 
 class Main {
     main {
@@ -8575,12 +8585,12 @@ class Main {
         Console.log <- ctl.countOf <- 4;
     }
 }
-)kn", "Main::main", {"3", "10", "30", "false", "apple", "pear", "2", "5", "3", "1", "5", "4", "3", "2", "1", "a", "2"});
+)fy", "Main::main", {"3", "10", "30", "false", "apple", "pear", "2", "5", "3", "1", "5", "4", "3", "2", "1", "a", "2"});
 
     // 296. DateTime & Duration formatting, ISO parse, arithmetic, comparisons
-    t.expectVmOutput("296. Stdlib: DateTime and Duration", R"kn(
+    t.expectVmOutput("296. Stdlib: DateTime and Duration", R"fy(
 namespace test;
-import kinet.util.*;
+import feyrn.util.*;
 
 *no-gc
 class Main {
@@ -8600,12 +8610,12 @@ class Main {
         Console.log <- d2.format;
     }
 }
-)kn", "Main::main", {"2026/05/10 14:30:45", "16", "2h", "true", "1m 30s"});
+)fy", "Main::main", {"2026/05/10 14:30:45", "16", "2h", "true", "1m 30s"});
 
     // 297. Regex: matches, contains, find with groups, findAll, replace, split, invalid pattern
-    t.expectVmOutput("297. Stdlib: Regex", R"kn(
+    t.expectVmOutput("297. Stdlib: Regex", R"fy(
 namespace test;
-import kinet.util.*;
+import feyrn.util.*;
 
 *no-gc
 class Main {
@@ -8626,12 +8636,12 @@ class Main {
         Console.log <- parts.len;
     }
 }
-)kn", "Main::main", {"true", "false", "true", "true", "true", "x", "42", "3", "a# b#", "a# b2", "3"});
+)fy", "Main::main", {"true", "false", "true", "true", "true", "x", "42", "3", "a# b#", "a# b2", "3"});
 
     // 298. Uuid: v4, v7, nil, parse, isValid, ordering
-    t.expectVmOutput("298. Stdlib: Uuid", R"kn(
+    t.expectVmOutput("298. Stdlib: Uuid", R"fy(
 namespace test;
-import kinet.util.*;
+import feyrn.util.*;
 
 *no-gc
 class Main {
@@ -8649,49 +8659,49 @@ class Main {
         if parsed != null => Console.log <- parsed.toString;
     }
 }
-)kn", "Main::main", {"true", "true", "7", "false", "00000000-0000-0000-0000-000000000000", "550e8400-e29b-41d4-a716-446655440000"});
+)fy", "Main::main", {"true", "true", "7", "false", "00000000-0000-0000-0000-000000000000", "550e8400-e29b-41d4-a716-446655440000"});
 
-    // 299. Process & KarFile & Archive
-    t.expectVmOutput("299. Stdlib: Process, KarFile, and Archive", R"kn(
+    // 299. Process & FarFile & Archive
+    t.expectVmOutput("299. Stdlib: Process, FarFile, and Archive", R"fy(
 namespace test;
-import kinet.io.*;
+import feyrn.io.*;
 
 *no-gc
 class Main {
     main {
-        r: ProcessResult = Process.exec <- "echo hello-kinet";
+        r: ProcessResult = Process.exec <- "echo hello-feyrn";
         Console.log <- r.ok;
         Console.log <- r.stdout.trim;
         r2: ProcessResult = Process.run <- "echo", ["safe-arg"];
         Console.log <- r2.stdout.trim;
         Console.log <- (Process.pid) > 0;
-        Console.log <- Process.setEnv <- "KINET_TEST_ENV_VAR", "ok42";
-        Console.log <- Process.env <- "KINET_TEST_ENV_VAR";
+        Console.log <- Process.setEnv <- "FEYRN_TEST_ENV_VAR", "ok42";
+        Console.log <- Process.env <- "FEYRN_TEST_ENV_VAR";
 
-        kar: KarFile = new KarFile;
-        Console.log <- kar.addText <- "a/hello.txt", "world!";
-        Console.log <- kar.hasEntry <- "a/hello.txt";
-        Console.log <- kar.entryCount;
-        Console.log <- kar.readText <- "a/hello.txt";
-        Console.log <- kar.save <- "build/test_stdlib.kar";
-        kar.close;
+        far: FarFile = new FarFile;
+        Console.log <- far.addText <- "a/hello.txt", "world!";
+        Console.log <- far.hasEntry <- "a/hello.txt";
+        Console.log <- far.entryCount;
+        Console.log <- far.readText <- "a/hello.txt";
+        Console.log <- far.save <- "build/test_stdlib.far";
+        far.close;
 
-        opened: KarFile? = KarFile.open <- "build/test_stdlib.kar";
+        opened: FarFile? = FarFile.open <- "build/test_stdlib.far";
         if opened != null {
             Console.log <- opened.readText <- "a/hello.txt";
             Console.log <- opened.removeEntry <- "a/hello.txt";
             Console.log <- opened.entryCount;
             opened.close;
         }
-        Process.exec <- "rm -f build/test_stdlib.kar";
+        Process.exec <- "rm -f build/test_stdlib.far";
     }
 }
-)kn", "Main::main", {"true", "hello-kinet", "safe-arg", "true", "true", "ok42", "true", "true", "1", "world!", "true", "world!", "true", "0"});
+)fy", "Main::main", {"true", "hello-feyrn", "safe-arg", "true", "true", "ok42", "true", "true", "1", "world!", "true", "world!", "true", "0"});
 
     // 300. Shared OOP contracts: SortedSet, SortedMap, SortedList, Deque (both regular & concurrent)
-    t.expectVmOutput("300. OOP: SortedSet, SortedMap, SortedList, Deque shared contracts", R"kn(
+    t.expectVmOutput("300. OOP: SortedSet, SortedMap, SortedList, Deque shared contracts", R"fy(
 namespace test;
-import kinet.util.*;
+import feyrn.util.*;
 
 *no-gc
 class Main {
@@ -8747,11 +8757,11 @@ class Main {
         Console.log <- useDeque <- cdq;
     }
 }
-)kn", "Main::main", {"20", "20", "1", "1", "2", "2", "10", "10"});
+)fy", "Main::main", {"20", "20", "1", "1", "2", "2", "10", "10"});
 
-    // 301. Dynamic runtime .kar plugin loading (PlaceholderAPI / Minecraft server style)
+    // 301. Dynamic runtime .far plugin loading (PlaceholderAPI / Minecraft server style)
     {
-        const std::string apiSrc = R"kn(
+        const std::string apiSrc = R"fy(
 namespace papi;
 public contract PlaceholderExpansion {
     embody id (string);
@@ -8759,8 +8769,8 @@ public contract PlaceholderExpansion {
         -arg key: string;
     }
 }
-)kn";
-        const std::string pluginSrc = R"kn(
+)fy";
+        const std::string pluginSrc = R"fy(
 namespace myplugin;
 import papi.*;
 public class PlayerExpansion {
@@ -8772,13 +8782,13 @@ public class PlayerExpansion {
         return "unknown";
     }
 }
-)kn";
-        const std::string hostSrc = R"kn(
+)fy";
+        const std::string hostSrc = R"fy(
 namespace server;
 import papi.*;
 class Server {
     main {
-        mod: LoadedModule? = PluginLoader.loadKar <- "build/test_papi_plugin.kar";
+        mod: LoadedModule? = PluginLoader.loadFar <- "build/test_papi_plugin.far";
         if mod != null {
             Console.log <- mod.name;
             cls: Class? = mod.findClass <- "myplugin.PlayerExpansion";
@@ -8793,10 +8803,10 @@ class Server {
         }
     }
 }
-)kn";
-        // Compile plugin into build/test_papi_plugin.kar
-        auto apiU = loadSource("api.kn", apiSrc, 1);
-        auto plgU = loadSource("plugin.kn", pluginSrc, 2);
+)fy";
+        // Compile plugin into build/test_papi_plugin.far
+        auto apiU = loadSource("api.fy", apiSrc, 1);
+        auto plgU = loadSource("plugin.fy", pluginSrc, 2);
         std::vector<const Program*> pProgs = coreProgs;
         pProgs.push_back(&apiU.program);
         pProgs.push_back(&plgU.program);
@@ -8806,22 +8816,22 @@ class Server {
         auto pCres = pComp.compile(pProgs, pSema);
         bool packed = false;
         if (!pSema.hasErrors() && pCres.ok()) {
-            kinet::core::KarArchive arch;
+            feyrn::core::FarArchive arch;
             arch.addTextEntry("manifest.json", R"({"name":"PlayerPAPI","version":"1.0.0","entry":"myplugin.PlayerExpansion"})");
-            arch.addEntry("classes.kbc", KbcSerializer::serialize(pCres.module));
-            packed = arch.writeToFile("build/test_papi_plugin.kar", nullptr);
+            arch.addEntry("classes.fbc", FbcSerializer::serialize(pCres.module));
+            packed = arch.writeToFile("build/test_papi_plugin.far", nullptr);
         }
-        t.expectBool("301a. Plugin .kar packed for dynamic loading", packed);
-        t.expectVmOutputMulti("301b. Dynamic .kar plugin loading via PluginLoader", {apiSrc, hostSrc}, "Server::main",
+        t.expectBool("301a. Plugin .far packed for dynamic loading", packed);
+        t.expectVmOutputMulti("301b. Dynamic .far plugin loading via PluginLoader", {apiSrc, hostSrc}, "Server::main",
                               {"PlayerPAPI", "player", "Steve"});
         std::error_code ec;
-        std::filesystem::remove("build/test_papi_plugin.kar", ec);
+        std::filesystem::remove("build/test_papi_plugin.far", ec);
     }
 
     // 302. CompileField.set <- method, value and 1-arg set <- value AST template folding
-    t.expectVmOutput("302. Mark processor CompileField.set 2-arg and 1-arg forms", R"kn(
-import kinet.core.*;
-import kinet.io.Console;
+    t.expectVmOutput("302. Mark processor CompileField.set 2-arg and 1-arg forms", R"fy(
+import feyrn.core.*;
+import feyrn.io.Console;
 
 *applicate <- Application.FIELD
 public mark DoubleSet {}
@@ -8861,10 +8871,10 @@ public class Counter {
         Console.log <- c.value;
     }
 }
-)kn", "Counter::main", {"14", "42"});
+)fy", "Counter::main", {"14", "42"});
 
     // 303. Incoming<T> synchronous creation, complete, fail, isReady, isFailed, completed, failed
-    t.expectVmOutput("303. Incoming: sync new, complete, fail, completed, failed", R"kn(
+    t.expectVmOutput("303. Incoming: sync new, complete, fail, completed, failed", R"fy(
 namespace test;
 
 class Main {
@@ -8886,10 +8896,10 @@ class Main {
         Console.log <- f.isFailed;
     }
 }
-)kn", "Main::main", {"false", "false", "true", "false", "42", "true", "ok", "true", "true"});
+)fy", "Main::main", {"false", "false", "true", "false", "42", "true", "ok", "true", "true"});
 
     // 304. Incoming<T> chaining: then, thenAccept, catchError
-    t.expectVmOutput("304. Incoming: then, thenAccept, catchError", R"kn(
+    t.expectVmOutput("304. Incoming: then, thenAccept, catchError", R"fy(
 namespace test;
 
 class Main {
@@ -8910,10 +8920,10 @@ class Main {
         Console.log <- recovered.wait;
     }
 }
-)kn", "Main::main", {"42", "accept:7", "99"});
+)fy", "Main::main", {"42", "accept:7", "99"});
 
     // 305. Incoming combinators: allOf, anyOf, supplyAsync (default + ThreadPool)
-    t.expectVmOutput("305. Incoming: allOf, anyOf, supplyAsync", R"kn(
+    t.expectVmOutput("305. Incoming: allOf, anyOf, supplyAsync", R"fy(
 namespace test;
 
 class Main {
@@ -8937,10 +8947,10 @@ class Main {
         pool.shutdown;
     }
 }
-)kn", "Main::main", {"2", "30", "55"});
+)fy", "Main::main", {"2", "30", "55"});
 
     // 306. ThreadPool submit + *async-thread (dedicated and with pool)
-    t.expectVmOutput("306. ThreadPool submit and *async-thread", R"kn(
+    t.expectVmOutput("306. ThreadPool submit and *async-thread", R"fy(
 namespace test;
 
 class Main {
@@ -8964,10 +8974,10 @@ class Main {
         Console.log <- counter.get;
     }
 }
-)kn", "Main::main", {"123", "5"});
+)fy", "Main::main", {"123", "5"});
 
     // 307. Self-assignment of scoped Incoming (no UAF / NullPointerException)
-    t.expectVmOutput("307. Self-assignment of scoped Incoming", R"kn(
+    t.expectVmOutput("307. Self-assignment of scoped Incoming", R"fy(
 namespace test;
 
 class Main {
@@ -8981,10 +8991,10 @@ class Main {
         return 5;
     }
 }
-)kn", "Main::main", {"5"});
+)fy", "Main::main", {"5"});
 
     // 308. Triple-dot chain (...) on Incoming & regular objects, plus double-dot cascade (..)
-    t.expectVmOutput("308. Triple-dot chain (...) and cascade (..)", R"kn(
+    t.expectVmOutput("308. Triple-dot chain (...) and cascade (..)", R"fy(
 namespace test;
 
 class Calc {
@@ -9017,10 +9027,10 @@ class Main {
         return 5;
     }
 }
-)kn", "Main::main", {"11", "42", "42", "15"});
+)fy", "Main::main", {"11", "42", "42", "15"});
 
     // 309. Incoming complete/fail return bool, cancel/isCancelled, waitTimeout/orTimeout
-    t.expectVmOutput("309. Incoming bool complete, cancel, timeouts", R"kn(
+    t.expectVmOutput("309. Incoming bool complete, cancel, timeouts", R"fy(
 namespace test;
 
 class Main {
@@ -9042,10 +9052,10 @@ class Main {
         Console.log <- okTimeout.wait;
     }
 }
-)kn", "Main::main", {"true", "false", "10", "true", "true", "true", "77"});
+)fy", "Main::main", {"true", "false", "10", "true", "true", "true", "77"});
 
     // 310. Incoming thenCompose, whenComplete, handle, thenCombine, runAsync with explicit ThreadPool
-    t.expectVmOutput("310. Incoming full CompletableFuture API with ThreadPool", R"kn(
+    t.expectVmOutput("310. Incoming full CompletableFuture API with ThreadPool", R"fy(
 namespace test;
 
 class Main {
@@ -9082,10 +9092,10 @@ class Main {
         pool.shutdown;
     }
 }
-)kn", "Main::main", {"42", "9", "9", "-1", "42", "1"});
+)fy", "Main::main", {"42", "9", "9", "-1", "42", "1"});
 
     // 311. Packed frame toBytes / fromBytes roundtrip (6-byte wire format)
-    t.expectVmOutput("311. Packed frame toBytes/fromBytes roundtrip", R"kn(
+    t.expectVmOutput("311. Packed frame toBytes/fromBytes roundtrip", R"fy(
 namespace test;
 
 *packed
@@ -9113,10 +9123,10 @@ class Main {
         Console.log <- p2.offset;
     }
 }
-)kn", "Main::main", {"6", "123456", "true", "1", "-42"});
+)fy", "Main::main", {"6", "123456", "true", "1", "-42"});
 
     // 312. Flexible main in contract (skipped as direct entry, inherited by concrete class)
-    t.expectVmOutput("312. Flexible main inherited from contract", R"kn(
+    t.expectVmOutput("312. Flexible main inherited from contract", R"fy(
 namespace test;
 
 contract Runnable {
@@ -9128,12 +9138,12 @@ contract Runnable {
 class App {
     contract this public Runnable;
 }
-)kn", "", {"from-contract"});
+)fy", "", {"from-contract"});
 
     // 313. TcpSocket sendBytes/recvBytes typecheck with packed frame toBytes
-    t.expectSema("313. TcpSocket sendBytes/recvBytes with packed frame", R"kn(
+    t.expectSema("313. TcpSocket sendBytes/recvBytes with packed frame", R"fy(
 namespace test;
-import kinet.net.TcpSocket;
+import feyrn.net.TcpSocket;
 
 *packed
 frame Packet {
@@ -9161,7 +9171,3376 @@ class NetTest {
         }
     }
 }
-)kn", false);
+)fy", false);
+
+    // 314. Negative: `contract` cannot be used with a non-contract class
+    t.expectSema("314. Negative: contract on non-contract class rejected", R"fy(
+namespace test;
+
+class Base {}
+class Child {
+    contract this public Base;
+}
+)fy", true);
+
+    // 315. Negative: `parent` cannot be used with a contract
+    t.expectSema("315. Negative: parent on contract rejected", R"fy(
+namespace test;
+
+contract Base {}
+class Child {
+    parent this public Base;
+}
+)fy", true);
+
+    // 316. Negative: `override` method not present in any parent/contract
+    t.expectSema("316. Negative: override on non-existent parent method rejected", R"fy(
+namespace test;
+
+class Base {
+    public real (none) {}
+}
+class Child {
+    parent this public Base;
+    public override ghost (none) {}
+}
+)fy", true);
+
+    // 317. Negative: enum declares lock field without initializer or constructor
+    t.expectSema("317. Negative: enum lock field without init or ctor rejected", R"fy(
+namespace test;
+
+enum BadEnum {
+    DEFAULT;
+    private lock field code: int;
+}
+)fy", true);
+
+    // 318. Negative: enum constructor does not assign lock field
+    t.expectSema("318. Negative: enum ctor missing lock field assignment rejected", R"fy(
+namespace test;
+
+enum BadEnumCtor {
+    DEFAULT <- 1;
+    private lock field code: int;
+    constructor {
+        -arg code: int;
+    }
+}
+)fy", true);
+
+    // 319. Negative: class declares lock field without initializer or constructor
+    t.expectSema("319. Negative: class lock field without init or ctor rejected", R"fy(
+namespace test;
+
+class BadCls {
+    private lock field id: int;
+}
+)fy", true);
+
+    // 320. Negative: class constructor does not assign lock field on all branches
+    t.expectSema("320. Negative: class ctor partial-branch lock field init rejected", R"fy(
+namespace test;
+
+class BadBranchCls {
+    private lock field id: int;
+    constructor {
+        -arg flag: bool;
+        if flag {
+            this.id = 1;
+        }
+    }
+}
+)fy", true);
+
+    // 321. Negative: unreachable `when` branch after `other`
+    t.expectSema("321. Negative: unreachable when branch after other rejected", R"fy(
+namespace test;
+
+class App {
+    main {
+        x = 1;
+        when x {
+            other => Console.log <- 0;
+            1 => Console.log <- 1;
+        }
+    }
+}
+)fy", true);
+
+    // 322. Regression: local type wins over imported same-name type + runtime classOf on union (0 leaks, 0 SIGSEGV)
+    t.expectVmOutputMulti("322. Regression: local shadows import + runtime classOf(union)", {
+        R"fy(
+namespace other;
+
+frame Test {
+    field value: int;
+}
+)fy",
+        R"fy(
+namespace app;
+import other.Test;
+
+template AddOp {
+    embody operator+ (this) {
+        -arg oth: this;
+    }
+}
+
+class Test {
+    operator+ (this) {
+        -arg oth: this;
+        return this;
+    }
+    override toString (string) => "app-test";
+}
+
+enum Kind { A; B; }
+
+class App {
+    main {
+        t: AddOp = new Test;
+        Console.log <- t;
+        when fun tStr  { (i, v, l) => Console.log <- classOf(v); }
+        when fun tBool { (i, v, l) => Console.log <- classOf(v); }
+        when fun tObj  { (i, v, l) => Console.log <- classOf(v); }
+        when fun tPair { (i, v, l) => Console.log <- classOf(v); }
+    }
+    tStr  (int, string || bool || (Test~ || (Kind, int)), long~) { return 0, "hi", 1L; }
+    tBool (int, string || bool || (Test~ || (Kind, int)), long~) { return 1, true, 2L; }
+    tObj  (int, string || bool || (Test~ || (Kind, int)), long~) { return 2, new Test, 3L; }
+    tPair (int, string || bool || (Test~ || (Kind, int)), long~) { return 3, (Kind.B, 0), 0L; }
+}
+)fy"
+    }, "App::main", {"app-test", "string", "bool", "Test~", "(Kind, int)"});
+
+    // 323. Regression: tuple element index assignment (no SIGSEGV, 0 leaks)
+    t.expectVmOutput("323. Regression: tuple index mutation arr[0] = 0", R"fy(
+namespace test;
+
+class App {
+    main {
+        el = 1, "ok";
+        el[0] = 42;
+        Console.log <- el[0];
+        Console.log <- el[1];
+    }
+}
+)fy", "App::main", {"42", "ok"});
+
+    // =========================================================================
+    // Part A: Equivalence Partitioning (EP) & Boundary Value Analysis (BVA)
+    // =========================================================================
+
+    // 324. BVA: StringFrame SSO vs Heap boundary (0B, 1B, 22B, 23B max SSO, 24B min Heap, 25B, 64B)
+    t.expectVmOutput("324. BVA: StringFrame SSO/Heap boundary (0/1/22/23/24/25/64B + concat + interp)", R"fy(
+namespace test;
+
+class App {
+    main {
+        s0: string = "";
+        s1: string = "a";
+        s22: string = "1234567890123456789012";
+        s23: string = "12345678901234567890123";
+        s24: string = "123456789012345678901234";
+        s25: string = "1234567890123456789012345";
+        s23To24: string = s23 + "4";
+        s64: string = s24 + s24 + "1234567890123456";
+        interp: string = "$[s23]4";
+        Console.log <- s0.len;
+        Console.log <- s1.len;
+        Console.log <- s22.len;
+        Console.log <- s23.len;
+        Console.log <- s24.len;
+        Console.log <- s25.len;
+        Console.log <- s23To24 == s24;
+        Console.log <- interp == s24;
+        Console.log <- s64.len;
+    }
+}
+)fy", "App::main", {"0", "1", "22", "23", "24", "25", "true", "true", "64"});
+
+    // 325. BVA: unsigned bit[N] width boundaries
+    t.expectVmOutput("325. BVA: unsigned bit[N] boundaries (bit[1]/bit[7]/bit[8]/bit[16]/bit[32]/bit[63])", R"fy(
+namespace test;
+
+*packed
+frame UBits {
+    field b1: bit[1] = 1;
+    field b7: bit[7] = 127;
+    field b8: bit[8] = 255;
+    field b16: bit[16] = 65535;
+    field b32: bit[32] = 1000000;
+}
+
+class App {
+    main {
+        u = new UBits;
+        Console.log <- u.b1;
+        Console.log <- u.b7;
+        Console.log <- u.b8;
+        Console.log <- u.b16;
+        Console.log <- u.b32;
+        u.b8 = 0;
+        Console.log <- u.b8;
+    }
+}
+)fy", "App::main", {"1", "127", "255", "65535", "1000000", "0"});
+
+    // 326. BVA: signed sbit[N] width boundaries & sign extension
+    t.expectVmOutput("326. BVA: signed sbit[N] boundaries (sbit[1]/sbit[2]/sbit[8]/sbit[12]/sbit[32])", R"fy(
+namespace test;
+
+*packed
+frame SBits {
+    field s1: sbit[1] = -1;
+    field s2min: sbit[2] = -2;
+    field s2max: sbit[2] = 1;
+    field s8min: sbit[8] = -128;
+    field s8max: sbit[8] = 127;
+    field s12min: sbit[12] = -2048;
+    field s12max: sbit[12] = 2047;
+    field s32: sbit[32] = -123456;
+}
+
+class App {
+    main {
+        s = new SBits;
+        Console.log <- s.s1;
+        Console.log <- s.s2min;
+        Console.log <- s.s2max;
+        Console.log <- s.s8min;
+        Console.log <- s.s8max;
+        Console.log <- s.s12min;
+        Console.log <- s.s12max;
+        Console.log <- s.s32;
+    }
+}
+)fy", "App::main", {"-1", "-2", "1", "-128", "127", "-2048", "2047", "-123456"});
+
+    // 327. Negative BVA: invalid bit widths rejected
+    t.expectParseError("327a. Negative BVA: bit[0] rejected", R"fy(
+namespace test;
+*packed
+frame BadBit0 {
+    field b: bit[0] = 0;
+}
+)fy");
+
+    t.expectParseError("327b. Negative BVA: bit[65] rejected", R"fy(
+namespace test;
+*packed
+frame BadBit65 {
+    field b: bit[65] = 0;
+}
+)fy");
+
+    t.expectParseError("327c. Negative BVA: sbit[0] rejected", R"fy(
+namespace test;
+*packed
+frame BadSbit0 {
+    field b: sbit[0] = 0;
+}
+)fy");
+
+    t.expectParseError("327d. Negative BVA: sbit[65] rejected", R"fy(
+namespace test;
+*packed
+frame BadSbit65 {
+    field b: sbit[65] = 0;
+}
+)fy");
+
+    // 328. BVA: numeric arithmetic boundaries
+    t.expectVmOutput("328. BVA: numeric boundaries (0/-1/pow/modulo/unary minus/long/double)", R"fy(
+namespace test;
+
+class App {
+    main {
+        z = 0;
+        neg = -1;
+        Console.log <- 0 ** 0;
+        Console.log <- 2 ** 0;
+        Console.log <- 2 ** 10;
+        Console.log <- (-7) % 3;
+        Console.log <- -neg;
+        Console.log <- z - 1;
+        big: long = 1000000000000L;
+        Console.log <- big + 1L;
+        d: double = -0.5;
+        Console.log <- d + 0.5;
+    }
+}
+)fy", "App::main", {"1", "1", "1024", "-1", "1", "-1", "1000000000001", "0"});
+
+    // 329. Negative BVA: integer division by zero traps at runtime
+    t.expectVmError("329. Negative BVA: integer division by zero traps", R"fy(
+namespace test;
+
+class App {
+    main {
+        d = 0;
+        Console.log <- 10 / d;
+    }
+}
+)fy", "App::main", "zero");
+
+    // 330. Negative BVA: integer modulo by zero traps at runtime
+    t.expectVmError("330. Negative BVA: integer modulo by zero traps", R"fy(
+namespace test;
+
+class App {
+    main {
+        d = 0;
+        Console.log <- 10 % d;
+    }
+}
+)fy", "App::main", "zero");
+
+    // 331. BVA: array boundaries (empty + 1-element + first/last mutation)
+    t.expectVmOutput("331. BVA: array boundaries (len 0 with else, len 1, first/last write)", R"fy(
+namespace test;
+
+class App {
+    main {
+        empty: int[] = [];
+        Console.log <- empty.len;
+        ranBody = false;
+        for x in empty {
+            ranBody = true;
+        } else {
+            Console.log <- "empty-else";
+        }
+        Console.log <- ranBody;
+        one: int[] = [7];
+        one[0] = 9;
+        Console.log <- one.len;
+        Console.log <- one[0];
+        arr: int[] = [10, 20, 30];
+        arr[0] = 11;
+        arr[arr.len - 1] = 33;
+        Console.log <- arr[0];
+        Console.log <- arr[2];
+    }
+}
+)fy", "App::main", {"0", "empty-else", "false", "1", "9", "11", "33"});
+
+    // 332. Negative BVA: negative array index traps at runtime
+    t.expectVmError("332. Negative BVA: negative array index arr[-1] traps", R"fy(
+namespace test;
+
+class App {
+    main {
+        arr: int[] = [1, 2, 3];
+        idx = -1;
+        Console.log <- arr[idx];
+    }
+}
+)fy", "App::main", "bounds");
+
+    // 333. BVA: tuple arity & nesting (2-tuple, 3-tuple, nested read/write)
+    t.expectVmOutput("333. BVA: tuple arity & nesting (2-tuple, 3-tuple, nested read/write)", R"fy(
+namespace test;
+
+class App {
+    main {
+        p2 = 10, "a";
+        p3 = 1, 2, 3;
+        nested = (100, "x"), (true, 200L);
+        Console.log <- p2[0];
+        Console.log <- p2[1];
+        Console.log <- p3[0] + p3[1] + p3[2];
+        Console.log <- nested[0][0];
+        Console.log <- nested[0][1];
+        Console.log <- nested[1][0];
+        Console.log <- nested[1][1];
+        p3[2] = 30;
+        Console.log <- p3[2];
+    }
+}
+)fy", "App::main", {"10", "a", "6", "100", "x", "true", "200", "30"});
+
+    // =========================================================================
+    // Part B: Pairwise (2-Way Combinatorial) Matrices
+    // =========================================================================
+
+    // Matrix 1: Memory Colors (safe, scoped, manual, arena) x Contexts x Operations
+    // 334. Pairwise M1 (valid)
+    t.expectVmOutput("334. Pairwise M1: scoped return move + manual alloc/delete + arena + *no-gc (0 leaks)", R"fy(
+namespace test;
+
+scoped class ScopedRes {
+    public field id: int;
+    constructor {
+        -arg id: int;
+        this.id = id;
+    }
+    destructor {
+        Console.log <- "dtor-s:$[this.id]";
+    }
+}
+
+manual class ManualRes {
+    public field id: int;
+    constructor {
+        -arg id: int;
+        this.id = id;
+    }
+    destructor {
+        Console.log <- "dtor-m:$[this.id]";
+    }
+}
+
+*no-gc
+class App {
+    makeScoped (ScopedRes) {
+        r: ScopedRes = new ScopedRes <- 7;
+        return r;
+    }
+
+    inspectNoGc {
+        -arg s: ScopedRes;
+        Console.log <- "nogc:$[s.id]";
+    }
+
+    main {
+        sr: ScopedRes = makeScoped;
+        inspectNoGc <- sr;
+        mr: ManualRes = new ManualRes <- 9;
+        Console.log <- "manual:$[mr.id]";
+        delete mr;
+        arena 128 {
+            a1: ScopedRes = new ScopedRes <- 1;
+            a2: ScopedRes = new ScopedRes <- 2;
+            Console.log <- "arena:$[a1.id + a2.id]";
+        }
+    }
+}
+)fy", "App::main", {"nogc:7", "manual:9", "dtor-m:9", "arena:3", "dtor-s:7"});
+
+    // 335. Pairwise M1 (negative): manual object passed to safe param rejected
+    t.expectSema("335. Pairwise M1 negative: manual passed to safe param rejected", R"fy(
+namespace test;
+
+manual class M { public field x: int = 1; }
+class App {
+    takeSafe { -arg m: safe M; }
+    main {
+        m: M = new M;
+        takeSafe <- m;
+        delete m;
+    }
+}
+)fy", true);
+
+    // 336. Pairwise M1 (negative): delete on safe object rejected
+    t.expectSema("336. Pairwise M1 negative: delete on safe object rejected", R"fy(
+namespace test;
+
+class S { public field x: int = 1; }
+class App {
+    main {
+        s: safe S = new S;
+        delete s;
+    }
+}
+)fy", true);
+
+    // 337. Pairwise M1 (negative): use-after-delete on manual object rejected
+    t.expectSema("337. Pairwise M1 negative: use-after-delete on manual rejected", R"fy(
+namespace test;
+
+manual class M { public field x: int = 1; }
+class App {
+    main {
+        m: M = new M;
+        delete m;
+        Console.log <- m.x;
+    }
+}
+)fy", true);
+
+    // Matrix 2: Type Kinds x Nullability (T, T?, T!) x Containers (T[], Box<T>, Union, T~)
+    // 338. Pairwise M2 (valid)
+    t.expectVmOutput("338. Pairwise M2: T/T?/T! + T?[] + Box<T?> + Union + T~ try-else (0 leaks)", R"fy(
+namespace test;
+
+class Holder<T> {
+    public field val: T;
+    constructor { -arg val: T; this.val = val; }
+}
+
+class App {
+    mightFail (int~) {
+        -arg ok: bool;
+        if ok { return 42; }
+        ex: IllegalStateException = new IllegalStateException <- "bad";
+        ex.throw;
+    }
+
+    main {
+        s: string = "hi";
+        opt: string? = s;
+        if opt != null {
+            Console.log <- opt;
+        }
+        arr: string?[] = [null, "ok"];
+        Console.log <- arr[0] == null;
+        if arr[1] != null {
+            Console.log <- arr[1];
+        }
+        box: Holder<int?> = new Holder<int?> <- null;
+        Console.log <- box.val == null;
+        u: int || string = "union-str";
+        if u as string us {
+            Console.log <- us;
+        }
+        err: Exception? = null;
+        v = 0;
+        try err {
+            v = mightFail <- true;
+        } else {
+            v = -1;
+        }
+        Console.log <- v;
+        v2 = 0;
+        try err {
+            v2 = mightFail <- false;
+        } else {
+            v2 = -1;
+        }
+        Console.log <- v2;
+    }
+}
+)fy", "App::main", {"hi", "true", "ok", "true", "union-str", "42", "-1"});
+
+    // 339. Pairwise M2 (negative): member access on unnarrowed T? rejected
+    t.expectSema("339. Pairwise M2 negative: member access on unnarrowed T? rejected", R"fy(
+namespace test;
+
+class Node { public field v: int = 1; }
+class App {
+    main {
+        n: Node? = null;
+        Console.log <- n.v;
+    }
+}
+)fy", true);
+
+    // 340. Pairwise M2 (negative): assigning null to T! rejected
+    t.expectSema("340. Pairwise M2 negative: assigning null to T! rejected", R"fy(
+namespace test;
+
+class App {
+    main {
+        s: string! = null;
+    }
+}
+)fy", true);
+
+    // 341. Pairwise M2 (negative): assigning T? directly to strict non-null T! rejected
+    t.expectSema("341. Pairwise M2 negative: assigning T? to strict non-null T! rejected", R"fy(
+namespace test;
+
+class App {
+    main {
+        opt: string? = null;
+        s: string! = opt;
+    }
+}
+)fy", true);
+
+    // 342. Pairwise M2 (negative): ignoring T~ exceptional value rejected
+    t.expectSema("342. Pairwise M2 negative: ignoring T~ exceptional value rejected", R"fy(
+namespace test;
+
+class App {
+    boom (int~) {
+        ex: IllegalStateException = new IllegalStateException <- "x";
+        ex.throw;
+    }
+    main {
+        x = boom;
+    }
+}
+)fy", true);
+
+    // Matrix 3: Control Flow Exits (return, break, proceed, throw) x Cleanup (defer, loop else/after, arena)
+    // 343. Pairwise M3 (valid): defer always/return/exception LIFO order
+    t.expectVmOutput("343. Pairwise M3: defer always/return/exception LIFO on return vs throw (0 leaks)", R"fy(
+namespace test;
+
+class App {
+    normalPath (int) {
+        defer always Console.log <- "n-always";
+        defer return Console.log <- "n-return";
+        defer exception Console.log <- "n-exc-skip";
+        return 1;
+    }
+
+    throwPath (int~) {
+        defer always Console.log <- "t-always";
+        defer return Console.log <- "t-ret-skip";
+        defer exception Console.log <- "t-exc";
+        ex: IllegalStateException = new IllegalStateException <- "boom";
+        ex.throw;
+    }
+
+    main {
+        Console.log <- normalPath;
+        err: Exception? = null;
+        res = 0;
+        try err {
+            res = throwPath;
+        } else {
+            res = 9;
+        }
+        Console.log <- res;
+    }
+}
+)fy", "App::main", {"n-return", "n-always", "1", "t-exc", "t-always", "9"});
+
+    // 344. Pairwise M3 (valid): loop break/proceed + else/after + labeled loop^0.break
+    t.expectVmOutput("344. Pairwise M3: for break/proceed + else/after + loop^0.break", R"fy(
+namespace test;
+
+class App {
+    main {
+        sum = 0;
+        for i in 0..3 {
+            if i == 1 { proceed; }
+            sum += i;
+        } after {
+            Console.log <- "after:$[sum]";
+        }
+
+        for i in 10..5 {
+            Console.log <- "never";
+        } else {
+            Console.log <- "empty-else";
+        }
+
+        for i in 0..5 {
+            if i == 2 { break; }
+        } else {
+            Console.log <- "break-else-skip";
+        } after {
+            Console.log <- "break-after";
+        }
+
+        outer = 0;
+        for i in 0..3 {
+            for j in 0..3 {
+                outer += 1;
+                if i == 1 && j == 1 { loop^0.break; }
+            }
+        }
+        Console.log <- outer;
+    }
+}
+)fy", "App::main", {"after:5", "empty-else", "break-after", "6"});
+
+    // 345. Pairwise M3 (valid): arena + defer always across early return and throw
+    t.expectVmOutput("345. Pairwise M3: arena + defer always across return and throw (0 leaks)", R"fy(
+namespace test;
+
+scoped class Token {
+    public field id: int;
+    constructor { -arg id: int; this.id = id; }
+    destructor { Console.log <- "tok:$[this.id]"; }
+}
+
+class App {
+    earlyRet (int) {
+        arena 64 {
+            defer always Console.log <- "arena-def-ret";
+            t: Token = new Token <- 1;
+            return t.id;
+        }
+    }
+
+    earlyThrow (int~) {
+        arena 64 {
+            defer always Console.log <- "arena-def-thr";
+            t: Token = new Token <- 2;
+            ex: IllegalStateException = new IllegalStateException <- "e$[t.id]";
+            ex.throw;
+        }
+    }
+
+    main {
+        Console.log <- earlyRet;
+        err: Exception? = null;
+        v = 0;
+        try err {
+            v = earlyThrow;
+        } else {
+            v = 99;
+        }
+        Console.log <- v;
+    }
+}
+)fy", "App::main", {"arena-def-ret", "1", "arena-def-thr", "99"});
+
+    // Matrix 4: OOP & Polymorphism
+    // 346. Pairwise M4 (valid): sealed + contract + override + template + operator+ + frame copy + enum marks
+    t.expectVmOutput("346. Pairwise M4: sealed + contract + template + op+ + frame copy + enum (0 leaks)", R"fy(
+namespace test;
+
+contract Describable {
+    embody describe (string);
+}
+
+sealed class Shape {
+    contract this public Describable;
+    public override describe (string) => "shape";
+}
+
+class Circle {
+    parent this public Shape;
+    public field r: int;
+    constructor { -arg r: int; this.r = r; }
+    public override describe (string) => "circle:$[this.r]";
+}
+
+template Addable {
+    embody operator+ (this) {
+        -arg other: this;
+    }
+}
+
+class Vec {
+    public field x: int;
+    constructor { -arg x: int; this.x = x; }
+    operator+ (this) {
+        -arg other: this;
+        return new Vec <- (this.x + other.x);
+    }
+    override toString (string) => "vec:$[this.x]";
+}
+
+frame Point {
+    field x: int;
+    field y: int;
+}
+
+*all-args-constructor
+enum Status {
+    OK <- 200;
+    ERR <- 500;
+    *getter
+    private lock field code: int;
+}
+
+class App {
+    main {
+        s: Shape = new Circle <- 5;
+        Console.log <- s.describe;
+        v1: Addable = new Vec <- 3;
+        v2: Addable = new Vec <- 4;
+        Console.log <- v1 + v2;
+        p1 = new Point { x = 1; y = 2; };
+        p2 = copy p1 { y = 9; };
+        Console.log <- "$[p1.x],$[p1.y]->$[p2.x],$[p2.y]";
+        Console.log <- Status.OK.getCode;
+    }
+}
+)fy", "App::main", {"circle:5", "vec:7", "1,2->1,9", "200"});
+
+    // 347. Pairwise M4 (negative): instantiating auto-abstract class (missing embody) rejected
+    t.expectSema("347. Pairwise M4 negative: new on abstract class rejected", R"fy(
+namespace test;
+
+contract Work {
+    embody run (none);
+}
+class Incomplete {
+    contract this public Work;
+}
+class App {
+    main { b = new Incomplete; }
+}
+)fy", true);
+
+    // 348. Pairwise M4 (negative): class inheriting from frame rejected
+    t.expectSema("348. Pairwise M4 negative: class parent frame rejected", R"fy(
+namespace test;
+
+frame F { field x: int; }
+class C {
+    parent this public F;
+}
+)fy", true);
+
+    // 349. Pairwise M4 (negative): conflicting default methods from two contracts without override
+    t.expectSema("349. Pairwise M4 negative: conflicting contract methods without override rejected", R"fy(
+namespace test;
+
+contract A {
+    public greet (string) => "A";
+}
+contract B {
+    public greet (string) => "B";
+}
+class C {
+    contract this public A;
+    contract this public B;
+}
+)fy", true);
+
+    // Matrix 5: when Exhaustiveness & Patterns
+    // 350. Pairwise M5 (valid): when on enum, sealed, union, int ranges, multi-pattern, guard, tuple
+    t.expectVmOutput("350. Pairwise M5: when over enum/sealed/union/range/multi/guard/tuple", R"fy(
+namespace test;
+
+enum Dir { N; S; E; W; }
+sealed class Node {}
+class Leaf {
+    parent this public Node;
+    public field v: int;
+    constructor { -arg v: int; this.v = v; }
+}
+
+class App {
+    main {
+        d = Dir.E;
+        when d {
+            Dir.N => Console.log <- "n";
+            Dir.S => Console.log <- "s";
+            Dir.E => Console.log <- "e";
+            Dir.W => Console.log <- "w";
+        }
+        n: Node = new Leaf <- 8;
+        when n {
+            as Leaf lf => Console.log <- "leaf:$[lf.v]";
+        }
+        u: int || string = 7;
+        when u {
+            as int i => Console.log <- "int:$[i]";
+            as string s => Console.log <- "str:$[s]";
+        }
+        k = 6;
+        when k {
+            1..5 => Console.log <- "low";
+            6..<10 => Console.log <- "mid";
+            other => Console.log <- "hi";
+        }
+        m = 3;
+        when m {
+            1, 2, 3 => Console.log <- "small";
+            other => Console.log <- "big";
+        }
+        pair = 2, 4;
+        when pair {
+            (a, b) if a < b => Console.log <- "asc";
+            other => Console.log <- "other";
+        }
+    }
+}
+)fy", "App::main", {"e", "leaf:8", "int:7", "mid", "small", "asc"});
+
+    // 351. Pairwise M5 (negative): non-exhaustive when on union without other
+    t.expectSema("351. Pairwise M5 negative: non-exhaustive when on union rejected", R"fy(
+namespace test;
+
+class App {
+    main {
+        u: int || string = 1;
+        when u {
+            as int i => Console.log <- i;
+        }
+    }
+}
+)fy", true);
+
+    // 352. Pairwise M5 (negative): duplicate branch in when on enum
+    t.expectSema("352. Pairwise M5 negative: duplicate when branch on enum rejected", R"fy(
+namespace test;
+
+enum Flag { ON; OFF; }
+class App {
+    main {
+        f = Flag.ON;
+        when f {
+            Flag.ON => Console.log <- 1;
+            Flag.ON => Console.log <- 2;
+            Flag.OFF => Console.log <- 3;
+        }
+    }
+}
+)fy", true);
+
+    // Matrix 6: phase + provide/provided + require/ensure + .fbc roundtrip
+    // 353. Pairwise M6 (valid): require/ensure + provide/provided + .fbc roundtrip
+    t.expectFbcRoundTrip("353. Pairwise M6: require/ensure + provide/provided + .fbc roundtrip", R"fy(
+namespace test;
+
+class Ctx {
+    public field tag: string;
+    constructor { -arg tag: string; this.tag = tag; }
+}
+
+class App {
+    useCtx (string) {
+        provided -arg c: Ctx;
+        return c.tag;
+    }
+
+    safeAdd (int) {
+        -arg a: int;
+        -arg b: int;
+        require a >= 0;
+        res = a + b;
+        ensure res >= a;
+        return res;
+    }
+
+    main {
+        c = new Ctx <- "fbc-ok";
+        provide c {
+            Console.log <- useCtx;
+        }
+        Console.log <- safeAdd <- 5, 7;
+    }
+}
+)fy", "App::main", {"fbc-ok", "12"});
+
+    // 354. Pairwise M6 (negative): ensure postcondition violation traps at runtime
+    t.expectVmError("354. Pairwise M6 negative: ensure postcondition violation traps", R"fy(
+namespace test;
+
+class App {
+    bad (int) {
+        -arg x: int;
+        ensure x > 0;
+        return x;
+    }
+    main {
+        Console.log <- bad <- -5;
+    }
+}
+)fy", "App::main", "EnsureMaskThrownException");
+
+    // 355. Pairwise M6 (negative): calling phase-restricted method in wrong phase rejected
+    t.expectSema("355. Pairwise M6 negative: wrong phase method call rejected", R"fy(
+namespace test;
+
+class Conn {
+    phase OPEN, CLOSED;
+    public phase OPEN send { Console.log <- 1; }
+    public phase OPEN close {
+        phase = CLOSED;
+    }
+}
+
+class App {
+    main {
+        c = new Conn;
+        c.close;
+        c.send;
+    }
+}
+)fy", true);
+
+    // =========================================================================
+    // Wave 2: Deep EP, BVA & Pairwise Matrices (Matrices 7–12)
+    // =========================================================================
+
+    // Matrix 7: Generics x Constraints x Nested Generics x Nullability
+    // 356. Matrix 7 (valid): Pair<A, B> + nested Box<Box<string?>> + .fbc roundtrip
+    t.expectFbcRoundTrip("356. Matrix 7: Generics Pair<A,B> + nested Box<Box<string?>> + .fbc roundtrip", R"fy(
+namespace test;
+
+class Box<T> {
+    public field value: T;
+    constructor { -arg value: T; this.value = value; }
+}
+
+class Pair<A, B> {
+    public field first: A;
+    public field second: B;
+    constructor {
+        -arg first: A;
+        -arg second: B;
+        this.first = first;
+        this.second = second;
+    }
+}
+
+class App {
+    main {
+        inner: Box<string?> = new Box<string?> <- "nested-ok-over-23-bytes-value";
+        outer: Box<Box<string?>> = new Box<Box<string?>> <- inner;
+        if outer.value.value != null {
+            Console.log <- outer.value.value;
+        }
+        emptyInner: Box<string?> = new Box<string?> <- null;
+        Console.log <- emptyInner.value == null;
+        pair: Pair<int, string> = new Pair<int, string> <- 42, "pair";
+        Console.log <- "$[pair.first]:$[pair.second]";
+    }
+}
+)fy", "App::main", {"nested-ok-over-23-bytes-value", "true", "42:pair"});
+
+    // 357. Matrix 7 (negative): wrong generic type-argument arity rejected
+    t.expectSema("357. Matrix 7 negative: wrong generic type-arg arity rejected", R"fy(
+namespace test;
+
+class Box<T> { public field v: T; }
+class App {
+    main {
+        b: Box<int, string> = new Box<int, string>;
+    }
+}
+)fy", true);
+
+    // 358. Matrix 7 (negative): generic constraint bound violation rejected
+    t.expectSema("358. Matrix 7 negative: generic bound violation rejected", R"fy(
+namespace test;
+
+contract Named {
+    embody label (string);
+}
+class Plain {}
+class Registry<T> {
+    extend T public Named;
+    public field item: T;
+}
+class App {
+    main {
+        r: Registry<Plain> = new Registry<Plain>;
+    }
+}
+)fy", true);
+
+    // Matrix 8: Lambdas, Closures & lambda-contract
+    // 359. Matrix 8 (valid): lambda-contract + multi-arg + closure + higher-order
+    t.expectVmOutput("359. Matrix 8: lambda-contract + multi-arg + closure + higher-order (0 leaks)", R"fy(
+namespace test;
+
+*no-gc
+lambda-contract BinOp {
+    embody apply (int) {
+        -arg a: int;
+        -arg b: int;
+    }
+}
+
+*no-gc
+lambda-contract Mapper {
+    embody map (int) {
+        -arg x: int;
+    }
+}
+
+*no-gc
+class App {
+    fold (int) {
+        -arg a: int;
+        -arg b: int;
+        -arg op: BinOp;
+        return op.apply <- a, b;
+    }
+
+    transform (int) {
+        -arg x: int;
+        -arg fn: Mapper;
+        return fn.map <- x;
+    }
+
+    main {
+        Console.log <- fold <- 10, 25, ([a, b] => a + b);
+        Console.log <- fold <- 6, 7, ([a, b] => a * b);
+        Console.log <- transform <- 5, ([x] => { return x * x + 1; });
+        Console.log <- transform <- 9, ([x] => x - 4);
+    }
+}
+)fy", "App::main", {"35", "42", "26", "5"});
+
+    // 360. Matrix 8 (negative): lambda wrong parameter count for lambda-contract rejected
+    t.expectSema("360. Matrix 8 negative: lambda wrong arity rejected", R"fy(
+namespace test;
+
+lambda-contract BinOp {
+    embody apply (int) {
+        -arg a: int;
+        -arg b: int;
+    }
+}
+class App {
+    run (int) {
+        -arg op: BinOp;
+        return op.apply <- 1, 2;
+    }
+    main {
+        Console.log <- run <- ([x] => x + 1);
+    }
+}
+)fy", true);
+
+    // 361. Matrix 8 (negative): class implementing lock lambda-contract rejected
+    t.expectSema("361. Matrix 8 negative: class implementing lock lambda-contract rejected", R"fy(
+namespace test;
+
+lock lambda-contract OnlyLambda {
+    embody call (int);
+}
+class Bad {
+    contract this public OnlyLambda;
+    public override call (int) => 1;
+}
+)fy", true);
+
+    // Matrix 9: Frame Algebra (+, -), Value-Copy Isolation & *packed toBytes/fromBytes
+    // 362. Matrix 9 (valid): frame composition (+) and subtraction (-) + value-copy isolation
+    t.expectVmOutput("362. Matrix 9: frame algebra (+, -) + copy block + value-copy isolation (0 leaks)", R"fy(
+namespace test;
+
+*no-gc
+frame Base {
+    field x: int = 1;
+    field y: int = 2;
+}
+
+*no-gc
+frame Extra {
+    field z: int = 3;
+    field tag: string = "extra-heap-string-over-23-bytes";
+}
+
+*no-gc
+frame Combined = Base + Extra;
+
+*no-gc
+frame Reduced = Combined - tag;
+
+*no-gc
+class App {
+    mutateCopy {
+        -arg r: Reduced;
+        r.x = 999;
+    }
+
+    main {
+        r1: Reduced = new Reduced { x = 10, y = 20, z = 30 };
+        r2: Reduced = copy r1 { y = 200 };
+        mutateCopy <- r1;
+        Console.log <- "$[r1.x],$[r1.y],$[r1.z]";
+        Console.log <- "$[r2.x],$[r2.y],$[r2.z]";
+    }
+}
+)fy", "App::main", {"10,20,30", "10,200,30"});
+
+    // 363. Matrix 9 (valid): *packed frame bit/sbit toBytes / fromBytes exact roundtrip
+    t.expectVmOutput("363. Matrix 9: *packed frame bit[1]/sbit[5]/bit[10]/bit[16] toBytes/fromBytes", R"fy(
+namespace test;
+
+*packed
+frame WireHeader {
+    field flag: bit[1] = 1;
+    field delta: sbit[5] = -16;
+    field channel: bit[10] = 1023;
+    field length: bit[16] = 4321;
+}
+
+class App {
+    main {
+        h1 = new WireHeader;
+        raw: ubyte[] = h1.toBytes;
+        Console.log <- raw.len;
+        h2 = WireHeader.fromBytes <- raw;
+        Console.log <- h2.flag;
+        Console.log <- h2.delta;
+        Console.log <- h2.channel;
+        Console.log <- h2.length;
+    }
+}
+)fy", "App::main", {"4", "1", "-16", "1023", "4321"});
+
+    // 364. Matrix 9 (negative): frame algebra subtracting unknown field rejected
+    t.expectSema("364. Matrix 9 negative: frame subtraction of unknown field rejected", R"fy(
+namespace test;
+
+frame Point {
+    field x: int = 0;
+    field y: int = 0;
+}
+frame Bad = Point - nonexistent;
+)fy", true);
+
+    // Matrix 10: Unifiers (^), Overloads, Default/Named Args, link -arg, lazy
+    // 365. Matrix 10 (valid): ^unifier + default/named args + link -arg + lazy evaluated once
+    t.expectVmOutput("365. Matrix 10: ^unifier + default/named + link -arg + lazy (0 leaks)", R"fy(
+namespace test;
+
+class App {
+    class-manage field lazyHits: int = 0;
+
+    class-manage computeLazy (int) {
+        App.lazyHits = App.lazyHits + 1;
+        return 77;
+    }
+
+    calc^"add" (int) {
+        -arg a: int;
+        -arg b: int = 10;
+        return a + b;
+    }
+
+    calc^"mul" (int) {
+        -arg a: int;
+        -arg b: int = 10;
+        return a * b;
+    }
+
+    bump {
+        link -arg n: int;
+        n = n + 5;
+    }
+
+    main {
+        Console.log <- calc^"add" <- 3;
+        Console.log <- calc^"mul" <- a: 4, b: 5;
+        val = 10;
+        bump <- val;
+        Console.log <- val;
+        lazy lv = App.computeLazy;
+        Console.log <- App.lazyHits;
+        Console.log <- lv.invoke;
+        Console.log <- lv.invoke;
+        Console.log <- App.lazyHits;
+    }
+}
+)fy", "App::main", {"13", "20", "15", "0", "77", "77", "1"});
+
+    // 366. Matrix 10 (negative): passing rvalue literal to link -arg rejected
+    t.expectSema("366. Matrix 10 negative: rvalue passed to link -arg rejected", R"fy(
+namespace test;
+
+class App {
+    bump {
+        link -arg n: int;
+        n = n + 1;
+    }
+    main {
+        bump <- 42;
+    }
+}
+)fy", true);
+
+    // 367. Matrix 10 (negative): duplicate method signature rejected
+    t.expectSema("367. Matrix 10 negative: duplicate method signature rejected", R"fy(
+namespace test;
+
+class App {
+    public dup (int) { -arg x: int; return x; }
+    public dup (int) { -arg y: int; return y + 1; }
+}
+)fy", true);
+
+    // Matrix 11: Family Tree (chain field), Exact (lock Type), Reflection, Extensions
+    // 368. Matrix 11 (valid): chain field + nameOf/sizeOf/classOf + extension methods
+    t.expectVmOutput("368. Matrix 11: chain field + nameOf/sizeOf/classOf + extensions (0 leaks)", R"fy(
+namespace test;
+
+class Left {
+    public field code: int = 11;
+}
+
+class Right {
+    public field code: int = 22;
+}
+
+class Combined {
+    parent this public Left;
+    parent this public Right;
+    chain field primaryCode = Right.code;
+}
+
+class Ext {
+    public int:tripled (int) {
+        return this * 3;
+    }
+    public string:bracket (string) {
+        return "[" + this + "]";
+    }
+}
+
+class App {
+    main {
+        c = new Combined;
+        Console.log <- c.primaryCode;
+        myVar = 5;
+        Console.log <- nameOf(myVar);
+        Console.log <- classOf(myVar);
+        Console.log <- myVar.tripled;
+        Console.log <- "hi".bracket;
+    }
+}
+)fy", "App::main", {"22", "myVar", "int", "15", "[hi]"});
+
+    // 369. Matrix 11 (negative): diamond class inheritance rejected
+    t.expectSema("369. Matrix 11 negative: diamond class inheritance rejected", R"fy(
+namespace test;
+
+class A {}
+class B { parent this public A; }
+class C { parent this public A; }
+class D {
+    parent this public B;
+    parent this public C;
+}
+)fy", true);
+
+    // 370. Matrix 11 (negative): cyclic class inheritance rejected
+    t.expectSema("370. Matrix 11 negative: cyclic class inheritance rejected", R"fy(
+namespace test;
+
+class A { parent this public B; }
+class B { parent this public A; }
+)fy", true);
+
+    // 371. Matrix 11 (negative): assigning subclass to exact lock Base rejected
+    t.expectSema("371. Matrix 11 negative: subclass assigned to lock Base rejected", R"fy(
+namespace test;
+
+class Base {}
+class Sub { parent this public Base; }
+class App {
+    main {
+        b: lock Base = new Sub;
+    }
+}
+)fy", true);
+
+    // Matrix 12: Stdlib BVA (Collections/Json/RawPointer) + Differential VM vs JIT
+    // 372. Matrix 12 (valid): ArrayList<string> + HashMap<string, int> + HashSet<int> BVA (grow/rehash)
+    t.expectVmOutput("372. Matrix 12: ArrayList/HashMap/HashSet BVA (0 -> 1 -> 50 -> remove, 0 leaks)", R"fy(
+namespace test;
+
+import feyrn.util.ArrayList;
+import feyrn.util.HashMap;
+import feyrn.util.HashSet;
+
+*no-gc
+class App {
+    main {
+        list = new ArrayList<string>;
+        Console.log <- list.size;
+        list.add <- "single-heap-string-over-23-bytes";
+        Console.log <- list.size;
+        for i in 0..<50 {
+            list.add <- "item-number-$[i]-padding-over-23-bytes";
+        }
+        Console.log <- list.size;
+
+        map = new HashMap<string, int>;
+        for i in 0..<50 {
+            map.put <- "k$[i]", i * 2;
+        }
+        Console.log <- map.size;
+        Console.log <- map.get <- "k25";
+        map.remove <- "k25";
+        Console.log <- map.size;
+
+        set = new HashSet<int>;
+        for i in 0..<50 {
+            set.add <- i % 20;
+        }
+        Console.log <- set.size;
+    }
+}
+)fy", "App::main", {"0", "1", "51", "50", "50", "49", "20"});
+
+    // 373. Matrix 12 (valid): Json validation & field extraction BVA
+    t.expectVmOutput("373. Matrix 12: Json BVA (empty obj/arr, nested, neg int, bool, string)", R"fy(
+namespace test;
+
+import feyrn.util.Json;
+
+*no-gc
+class App {
+    main {
+        payload = "{\"name\":\"feyrn\",\"count\":-7,\"ok\":true}";
+        Console.log <- Json.isValid <- payload;
+        Console.log <- Json.getString <- payload, "name";
+        Console.log <- Json.getInt <- payload, "count";
+        Console.log <- Json.getBool <- payload, "ok";
+        Console.log <- Json.isValid <- "{}";
+        Console.log <- Json.isValid <- "[]";
+        Console.log <- Json.isValid <- "{broken";
+    }
+}
+)fy", "App::main", {"true", "feyrn", "-7", "true", "true", "true", "false"});
+
+    // 374. Matrix 12 (valid): RawPointer<int> lifecycle (alloc/write/offset/read/free)
+    t.expectVmOutput("374. Matrix 12: RawPointer<int> alloc/write/offset/read/free (0 leaks)", R"fy(
+namespace test;
+
+*no-gc
+class App {
+    main {
+        buf: RawPointer<int> = new RawPointer<int> <- 3;
+        buf.write <- 10;
+        p1: RawPointer<int> = buf.offset <- 1;
+        p1.write <- 20;
+        p2: RawPointer<int> = buf.offset <- 2;
+        p2.write <- 30;
+        Console.log <- buf.read + p1.read + p2.read;
+        buf.free;
+    }
+}
+)fy", "App::main", {"60"});
+
+    // 375. Matrix 12 (valid): Differential VM vs Native x86-64 JIT equivalence check
+    {
+        const std::string src = R"fy(
+*no-gc
+class DiffCheck {
+    fact (int) {
+        -arg n: int;
+        if n <= 1 { return 1; }
+        return n * (fact <- n - 1);
+    }
+
+    main {
+        Console.log <- fact <- 7;
+        acc = 0;
+        for i in 1..20 {
+            if i % 3 == 0 {
+                acc += i;
+            } else {
+                acc -= 1;
+            }
+        }
+        Console.log <- acc;
+        Console.log <- (-17) % 5;
+        Console.log <- 3 ** 4;
+    }
+}
+)fy";
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker checker;
+        checker.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(checker);
+        SemaContext sema = checker.analyze(allProgs);
+        Compiler comp;
+        CompileResult cr = comp.compile(std::vector<const Program*>{&prog}, sema);
+        VirtualMachine vm;
+        const VmResult vr = vm.execute(cr.module, "DiffCheck::main");
+        JitEngine jit;
+        const bool canJit = cr.ok() && jit.canJitModule(cr.module, "DiffCheck::main");
+        const JitResult jr = jit.execute(cr.module, "DiffCheck::main");
+        const bool ok = !sema.hasErrors() && cr.ok() && vr.ok && canJit && jr.ok &&
+                        jr.usedNativeJit && vr.output == jr.output &&
+                        vr.liveOwnedAfterRun == 0 && jr.liveOwnedAfterRun == 0;
+        std::string detail;
+        if (!ok) {
+            detail = "vmOk=" + std::to_string(vr.ok) + " jitOk=" + std::to_string(jr.ok) +
+                     " native=" + std::to_string(jr.usedNativeJit) +
+                     " vmLeaks=" + std::to_string(vr.liveOwnedAfterRun) +
+                     " jitLeaks=" + std::to_string(jr.liveOwnedAfterRun) +
+                     " err=" + (vr.ok ? jr.error : vr.error);
+        }
+        t.expectBool("375. Matrix 12: Differential VM vs Native x86-64 JIT equivalence (0 leaks)", ok, detail);
+    }
+
+    // =========================================================================
+    // Wave 3: Classic Cross-Language Compiler / VM / Parser Bug Gauntlet
+    // =========================================================================
+
+    // 376. Short-circuiting (&&, ||) side-effect & null-guard safety
+    t.expectVmOutput("376. Wave 3: short-circuit && and || prevent side effects & null deref", R"fy(
+namespace test;
+
+class Node {
+    public field v: int = 5;
+}
+
+class App {
+    class-manage field calls: int = 0;
+
+    class-manage bump (bool) {
+        App.calls = App.calls + 1;
+        return true;
+    }
+
+    main {
+        a = false && App.bump;
+        b = true || App.bump;
+        Console.log <- a;
+        Console.log <- b;
+        Console.log <- App.calls;
+        opt: Node? = null;
+        if opt != null && opt?v == 5 {
+            Console.log <- "bad";
+        } else {
+            Console.log <- "safe";
+        }
+    }
+}
+)fy", "App::main", {"false", "true", "0", "safe"});
+
+    // 377. IEEE-754 floating-point edge cases (-0.0 == 0.0, NaN != NaN)
+    t.expectVmOutput("377. Wave 3: IEEE-754 -0.0 == 0.0 and NaN comparison semantics", R"fy(
+namespace test;
+
+class App {
+    main {
+        nz: double = -0.0;
+        pz: double = 0.0;
+        nan: double = pz / pz;
+        Console.log <- (nz == pz);
+        Console.log <- (nan == nan);
+        Console.log <- (nan != nan);
+        Console.log <- (nan < 1.0);
+        Console.log <- (nan > 1.0);
+    }
+}
+)fy", "App::main", {"true", "false", "true", "false", "false"});
+
+    // 378. Strict left-to-right evaluation order (call args & binary ops)
+    t.expectVmOutput("378. Wave 3: strict left-to-right evaluation order", R"fy(
+namespace test;
+
+class App {
+    record (int) {
+        -arg n: int;
+        Console.log <- "eval:$[n]";
+        return n;
+    }
+
+    combine (int) {
+        -arg a: int;
+        -arg b: int;
+        -arg c: int;
+        return a * 100 + b * 10 + c;
+    }
+
+    main {
+        Console.log <- combine <- (record <- 1), (record <- 2), (record <- 3);
+        Console.log <- (record <- 4) + (record <- 5);
+    }
+}
+)fy", "App::main", {"eval:1", "eval:2", "eval:3", "123", "eval:4", "eval:5", "9"});
+
+    // 379. Variable shadowing across nested blocks (primitives + heap strings >23B, 0 leaks)
+    t.expectVmOutput("379. Wave 3: lexical variable shadowing (int + heap string, 0 leaks)", R"fy(
+namespace test;
+
+class App {
+    main {
+        x = 1;
+        s = "outer-heap-string-over-23-bytes-long";
+        if true {
+            x = 2;
+            s = "inner-heap-string-over-23-bytes-long";
+            Console.log <- "$[x]:$[s]";
+        }
+        Console.log <- "$[x]:$[s]";
+    }
+}
+)fy", "App::main", {
+        "2:inner-heap-string-over-23-bytes-long",
+        "2:inner-heap-string-over-23-bytes-long"
+    });
+
+    // 380. INT64_MIN / -1 traps cleanly instead of x86-64 SIGFPE
+    t.expectVmError("380. Wave 3: INT64_MIN / -1 traps cleanly without SIGFPE", R"fy(
+namespace test;
+
+class App {
+    main {
+        minVal: long = -9223372036854775807L - 1L;
+        negOne: long = -1L;
+        q: long = minVal / negOne;
+        Console.log <- q;
+    }
+}
+)fy", "App::main", "Integer overflow in division");
+
+    // 381. Self-assignment & aliasing (heap string >23B, array element, 0 leaks)
+    t.expectVmOutput("381. Wave 3: self-assignment s = s and arr[0] = arr[0] (0 leaks, no UAF)", R"fy(
+namespace test;
+
+class App {
+    main {
+        s = "self-assign-heap-string-over-23-bytes";
+        s = s;
+        Console.log <- s;
+        arr: string[] = ["arr-self-heap-string-over-23-bytes"];
+        arr[0] = arr[0];
+        Console.log <- arr[0];
+    }
+}
+)fy", "App::main", {
+        "self-assign-heap-string-over-23-bytes",
+        "arr-self-heap-string-over-23-bytes"
+    });
+
+    // 382. Unicode / UTF-8 strings, escapes, SSO->Heap crossing (0 leaks)
+    t.expectVmOutput("382. Wave 3: Unicode UTF-8 (Cyrillic/CJK/emoji) & escapes (0 leaks)", R"fy(
+namespace test;
+
+class App {
+    main {
+        ru = "Привет, мир!";
+        cjk = "こんにちは";
+        em = "⚡🚀";
+        esc = "a\tb\"c\\d";
+        combo = "$[ru] $[cjk] $[em]";
+        Console.log <- ru;
+        Console.log <- cjk;
+        Console.log <- em;
+        Console.log <- esc;
+        Console.log <- combo == "Привет, мир! こんにちは ⚡🚀";
+    }
+}
+)fy", "App::main", {"Привет, мир!", "こんにちは", "⚡🚀", "a\tb\"c\\d", "true"});
+
+    // 383. Deeply nested parser stress test (2000 nested parens) — no stack overflow SEGFAULT
+    {
+        const std::string deep = "class D { main { x = " + std::string(2000, '(') + "1" + std::string(2000, ')') + "; } }";
+        Lexer lex(deep);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, deep);
+        (void)parser.parseProgram();
+        t.expectBool("383. Wave 3: deeply nested 2000 parens produces error without stack overflow",
+                     parser.hasErrors() || !lr.errors.empty(),
+                     parser.hasErrors() ? parser.errors().front().message : "clean parse (no crash)");
+    }
+
+    // 384. Malformed lexer/parser fuzz resilience (unterminated string, block comment, empty)
+    {
+        const std::vector<std::string_view> inputs = {
+            "",
+            "   \n\t  ",
+            "class A { main { s = \"unterminated",
+            "/* unterminated comment",
+            "class { { { {{{ }}}",
+            "class A { main { x = 1 + + * / ; } }"
+        };
+        bool allSurvived = true;
+        for (const auto src : inputs) {
+            Lexer lex(src);
+            const auto lr = lex.tokenize();
+            if (lr.errors.empty()) {
+                Parser parser(lr.tokens, src);
+                (void)parser.parseProgram();
+            }
+        }
+        t.expectBool("384. Wave 3: malformed lexer/parser fuzz inputs handled without crash", allSurvived);
+    }
+
+    // 385. Smart-cast invalidation on reassignment (classic Kotlin/C# bug)
+    t.expectSema("385. Wave 3 negative: smart-cast invalidated after reassigning null", R"fy(
+namespace test;
+
+class Node { public field v: int = 1; }
+class App {
+    main {
+        n: Node? = new Node;
+        if n != null {
+            n = null;
+            Console.log <- n.v;
+        }
+    }
+}
+)fy", true);
+
+    // 386. lock variable compound assignment (+=) and increment (++) rejected
+    t.expectSema("386a. Wave 3 negative: lock variable += rejected", R"fy(
+namespace test;
+
+class App {
+    main {
+        lock x: int = 5;
+        x += 1;
+    }
+}
+)fy", true);
+
+    t.expectSema("386b. Wave 3 negative: lock variable ++ rejected", R"fy(
+namespace test;
+
+class App {
+    main {
+        lock y: int = 5;
+        y++;
+    }
+}
+)fy", true);
+
+    // 387. Missing return path in non-none method rejected
+    t.expectSema("387. Wave 3 negative: missing return path in non-none method rejected", R"fy(
+namespace test;
+
+class App {
+    f (int) {
+        -arg b: bool;
+        if b {
+            return 1;
+        }
+    }
+}
+)fy", true);
+
+    // 388. defer always inside untaken if-false branch & inside loop (0 leaks)
+    t.expectVmOutput("388. Wave 3: defer always skipped in untaken branch, runs inside loop (0 leaks)", R"fy(
+namespace test;
+
+class App {
+    main {
+        if false {
+            defer always Console.log <- "must-not-run";
+        }
+        for i in 1..3 {
+            defer always Console.log <- "d";
+        }
+        Console.log <- "after";
+    }
+}
+)fy", "App::main", {"d", "d", "d", "after"});
+
+    // 389. Bitwise shift edge cases (<< 0, >> 0, << 31, << 63)
+    t.expectVmOutput("389. Wave 3: bitwise shift edge cases (0/31/63 bits)", R"fy(
+namespace test;
+
+class App {
+    main {
+        one: long = 1L;
+        Console.log <- (one << 0L);
+        Console.log <- (one >> 0L);
+        Console.log <- (one << 31L);
+        Console.log <- (one << 62L) > 0L;
+    }
+}
+)fy", "App::main", {"1", "1", "2147483648", "true"});
+
+    // 390. Closure capture of outer mutable variable
+    t.expectVmOutput("390. Wave 3: closure captures outer mutable variable (0 leaks)", R"fy(
+namespace test;
+
+*no-gc
+lambda-contract IntThunk {
+    embody call (int);
+}
+
+*no-gc
+class App {
+    invoke (int) {
+        -arg fn: IntThunk;
+        return fn.call;
+    }
+
+    main {
+        count = 10;
+        addOne: IntThunk = [] => {
+            count = count + 1;
+            return count;
+        };
+        Console.log <- invoke <- addOne;
+        Console.log <- invoke <- addOne;
+        Console.log <- count;
+    }
+}
+)fy", "App::main", {"11", "12", "12"});
+
+    // =========================================================================
+    // Wave 4: Full Specification Coverage Sweep (Chapters 1–38, #391–#415)
+    // =========================================================================
+
+    // 391. Ch. 1 & 9: deep null-safe chain + T~ ?? fallback + do-while once + if-after before return
+    t.expectVmOutput("391. Wave 4 (Ch.1/9): deep null-safe chain + T~ ?? + do-while + if-after (0 leaks)", R"fy(
+namespace test;
+
+class Node {
+    public field next: Node? = null;
+    public field val: int = 0;
+    constructor {
+        -arg val: int;
+        -arg next: Node? = null;
+        this.val = val;
+        this.next = next;
+    }
+}
+
+class App {
+    failVal (int~) {
+        ex: IllegalStateException = new IllegalStateException <- "nope";
+        ex.throw;
+    }
+
+    withIfAfter (int) {
+        if true {
+            return 7;
+        } after {
+            Console.log <- "if-after";
+        }
+        return 0;
+    }
+
+    main {
+        n0: Node? = null;
+        n1: Node? = new Node <- 1;
+        n2: Node? = new Node <- 2, new Node <- 99;
+        Console.log <- n0?next?val ?? -1;
+        Console.log <- n1?next?val ?? -1;
+        Console.log <- n2?next?val ?? -1;
+        Console.log <- failVal ?? 42;
+        runs = 0;
+        do {
+            runs += 1;
+        } while false;
+        Console.log <- runs;
+        Console.log <- withIfAfter;
+    }
+}
+)fy", "App::main", {"-1", "-1", "99", "42", "1", "if-after", "7"});
+
+    // 392. Ch. 6 & 15: full operator overloading (+, -, *, ==, <, [], []=)
+    t.expectVmOutput("392. Wave 4 (Ch.6/15): operator overloading (+,-,*,==,<,[],[]=) (0 leaks)", R"fy(
+namespace test;
+
+class Vec2 {
+    public field x: int;
+    public field y: int;
+    constructor {
+        -arg x: int;
+        -arg y: int;
+        this.x = x;
+        this.y = y;
+    }
+    public operator+ (this) { -arg o: this; return new Vec2 <- (x + o.x), (y + o.y); }
+    public operator- (this) { -arg o: this; return new Vec2 <- (x - o.x), (y - o.y); }
+    public operator* (this) { -arg k: int; return new Vec2 <- (x * k), (y * k); }
+    public operator== (bool) { -arg o: this; return x == o.x && y == o.y; }
+    public operator< (bool) { -arg o: this; return (x * x + y * y) < (o.x * o.x + o.y * o.y); }
+    public operator[] (int) { -arg i: int; return i == 0 ? x : y; }
+    public operator[]= { -arg i: int; -arg v: int; if i == 0 { x = v; } else { y = v; } }
+}
+
+class App {
+    main {
+        a = new Vec2 <- 2, 3;
+        b = new Vec2 <- 1, 4;
+        c = a + b;
+        d = c - b;
+        e = d * 2;
+        Console.log <- "$[c.x],$[c.y]";
+        Console.log <- d == a;
+        Console.log <- a < c;
+        Console.log <- "$[e[0]],$[e[1]]";
+        e[1] = 10;
+        Console.log <- e[1];
+    }
+}
+)fy", "App::main", {"3,7", "true", "true", "4,6", "10"});
+
+    // 393. Ch. 7: custom *runtime mark with fields across .fbc roundtrip
+    t.expectFbcRoundTrip("393. Wave 4 (Ch.7): custom *runtime mark + .fbc roundtrip", R"fy(
+namespace test;
+
+*runtime
+mark Route {
+    public field path: string = "/";
+    public field priority: int = 1;
+}
+
+*route <- "/api/v1", 5
+class ApiHandler {}
+
+class App {
+    main {
+        cls = classOf(ApiHandler);
+        m = cls.getMark <- classOf(Route);
+        Console.log <- m != null;
+    }
+}
+)fy", "App::main", {"true"});
+
+    // 394. Ch. 7 (negative): *applicate wrong target on enum rejected
+    t.expectSema("394. Wave 4 negative (Ch.7): *applicate wrong target on enum rejected", R"fy(
+namespace test;
+
+*applicate <- [Application.FIELD]
+mark FieldOnly {}
+
+*field-only
+enum BadEnum {
+    A;
+}
+)fy", true);
+
+    // 395. Ch. 22: sizeOf BVA + nameOf + *data (getters/setters)
+    t.expectVmOutput("395. Wave 4 (Ch.22): sizeOf BVA + nameOf + *data getters/setters (0 leaks)", R"fy(
+namespace test;
+
+*packed
+frame Flags {
+    field a: bit[1] = 1;
+    field b: bit[7] = 5;
+}
+
+*data
+class Coord {
+    public field x: int;
+    public field y: int;
+    constructor { -arg x: int; -arg y: int; this.x = x; this.y = y; }
+}
+
+class App {
+    main {
+        Console.log <- sizeOf(ubyte);
+        Console.log <- sizeOf(int);
+        Console.log <- sizeOf(long);
+        Console.log <- sizeOf(double);
+        Console.log <- sizeOf(Flags);
+        Console.log <- nameOf(Coord);
+        c1 = new Coord <- 3, 4;
+        Console.log <- c1.getX;
+        c1.setY <- 9;
+        Console.log <- c1.getY;
+    }
+}
+)fy", "App::main", {"1", "4", "8", "8", "1", "Coord", "3", "9"});
+
+    // 396. Ch. 1 & 23: cascade .. + when expression using `that` inside multi-statement block
+    t.expectVmOutput("396. Wave 4 (Ch.1/23): cascade .. + when expression with `that` (0 leaks)", R"fy(
+namespace test;
+
+class Builder {
+    public field sum: int = 0;
+    public add (this) {
+        -arg n: int;
+        sum += n;
+        return this;
+    }
+}
+
+class App {
+    main {
+        b = new Builder..add <- 1..add <- 2..add <- 3;
+        label = when b.sum {
+            6 {
+                msg = "six";
+                that msg;
+            }
+            other => "other";
+        };
+        Console.log <- "$[b.sum]:$[label]";
+    }
+}
+)fy", "App::main", {"6:six"});
+
+    // 397. Ch. 25: Channel<int> + Shared<int> across Thread
+    t.expectVmOutput("397. Wave 4 (Ch.25): Channel<int> + Shared<int> across Thread (0 leaks)", R"fy(
+namespace test;
+
+class Producer {
+    parent this public Thread;
+    private field ch: Channel<int>;
+    private field sh: Shared<int>;
+    constructor {
+        -arg ch: Channel<int>;
+        -arg sh: Shared<int>;
+        this.ch = ch;
+        this.sh = sh;
+    }
+    public override run {
+        ch.send <- (sh.get);
+    }
+}
+
+class App {
+    main {
+        ch: Channel<int> = new Channel<int>;
+        sh: Shared<int> = new Shared<int> <- 42;
+        t = new Producer <- ch, sh;
+        t.start;
+        val = ch.receive;
+        t.join;
+        Console.log <- "$[val]:$[sh.refCount]";
+    }
+}
+)fy", "App::main", {"42:1"});
+
+    // 398. Ch. 25: Incoming<int> pipeline (completed, failed, then, catchError)
+    t.expectVmOutput("398. Wave 4 (Ch.25): Incoming<int> completed/failed/then/catchError (0 leaks)", R"fy(
+namespace test;
+
+class App {
+    main {
+        ok: Incoming<int> = Incoming.completed <- 10;
+        mapped: Incoming<int> = ok.then <- [x] => x * 3;
+        bad: Incoming<int> = Incoming.failed <- "err-msg";
+        recovered: Incoming<int> = bad.catchError <- [e] => -7;
+        Console.log <- mapped.wait;
+        Console.log <- recovered.wait;
+    }
+}
+)fy", "App::main", {"30", "-7"});
+
+    // 399. Ch. 25: SpinLock & MutexLock acquire/tryAcquire/release
+    t.expectVmOutput("399. Wave 4 (Ch.25): SpinLock & MutexLock (0 leaks)", R"fy(
+namespace test;
+
+*no-gc
+class App {
+    main {
+        sp = new SpinLock;
+        sp.acquire;
+        Console.log <- sp.tryAcquire;
+        sp.release;
+        mx = new MutexLock;
+        mx.acquire;
+        Console.log <- mx.tryAcquire;
+        mx.release;
+        Console.log <- "locks-ok";
+    }
+}
+)fy", "App::main", {"false", "false", "locks-ok"});
+
+    // 400. Ch. 28 (negative): arena escape-analysis (safe leak & use-after-move)
+    t.expectSema("400a. Wave 4 negative (Ch.28): arena object assigned to outer safe rejected", R"fy(
+namespace test;
+
+class Item { public field v: int = 1; }
+class App {
+    main {
+        safe out: Item? = null;
+        arena 64 {
+            a: Item = new Item;
+            out = a;
+        }
+    }
+}
+)fy", true);
+
+    t.expectSema("400b. Wave 4 negative (Ch.28): use-after-move from arena rejected", R"fy(
+namespace test;
+
+scoped class Item { public field v: int = 1; }
+class App {
+    main {
+        scoped out: Item? = null;
+        arena 64 {
+            a: Item = new Item;
+            out = a;
+            Console.log <- a.v;
+        }
+    }
+}
+)fy", true);
+
+    // 401. Ch. 29: feyrn.util.Bits BVA
+    t.expectVmOutput("401. Wave 4 (Ch.29): feyrn.util.Bits BVA (0/1/255/set/clear/popCount)", R"fy(
+namespace test;
+
+import feyrn.util.Bits;
+
+class App {
+    main {
+        Console.log <- Bits.popCount <- 0, 8;
+        Console.log <- Bits.popCount <- 255, 8;
+        Console.log <- Bits.setBit <- 0, 3;
+        Console.log <- Bits.clearBit <- 15, 1;
+        Console.log <- Bits.testBit <- 8, 3;
+        Console.log <- Bits.toBin <- 10, 4;
+    }
+}
+)fy", "App::main", {"0", "8", "8", "13", "true", "1010"});
+
+    // 402. Ch. 31: method-local class-manage & lazy class-manage
+    t.expectVmOutput("402a. Wave 4 (Ch.31): method-local class-manage & lazy class-manage", R"fy(
+namespace test;
+
+class App {
+    tick (int) {
+        -arg seed: int;
+        class-manage count: int = 0;
+        lazy class-manage base: int = seed * 10;
+        count = count + 1;
+        return base + count;
+    }
+
+    main {
+        Console.log <- tick <- 5;
+        Console.log <- tick <- 99;
+    }
+}
+)fy", "App::main", {"51", "52"});
+
+    t.expectSema("402b. Wave 4 negative (Ch.31): non-lazy class-manage local referencing param rejected", R"fy(
+namespace test;
+
+class App {
+    f (int) {
+        -arg seed: int;
+        class-manage bad: int = seed;
+        return bad;
+    }
+}
+)fy", true);
+
+    // 403. Ch. 32: shared phase double-transition rejected statically on same ref
+    t.expectSema("403. Wave 4 negative (Ch.32): shared phase double close on same ref rejected", R"fy(
+namespace test;
+
+class Gate {
+    shared phase Open, Closed;
+    public phase Open close (bool~) {
+        phase = Closed;
+        return true;
+    }
+}
+
+class App {
+    main {
+        g = new Gate;
+        r1 = g.close;
+        r2 = g.close;
+    }
+}
+)fy", true);
+
+    // 404. Ch. 32 (negative): scoped phased object leaving scope in non-terminal phase rejected
+    t.expectSema("404. Wave 4 negative (Ch.32): scoped phased object non-terminal exit rejected", R"fy(
+namespace test;
+
+scoped class Session {
+    phase Open, Active, Closed;
+    public phase Open start { phase = Active; }
+    public phase Active close { phase = Closed; }
+}
+class App {
+    main {
+        s = new Session;
+        s.start;
+    }
+}
+)fy", true);
+
+    // 405. Ch. 32 (negative): irreversible phase transition inside loop rejected
+    t.expectSema("405. Wave 4 negative (Ch.32): irreversible phase transition in loop rejected", R"fy(
+namespace test;
+
+class Door {
+    phase Open, Closed;
+    public phase Open close { phase = Closed; }
+}
+class App {
+    main {
+        d = new Door;
+        for i in 0..2 {
+            d.close;
+        }
+    }
+}
+)fy", true);
+
+    // 406. Ch. 36: EventBus priorities + cancellation + once
+    t.expectVmOutput("406. Wave 4 (Ch.36): EventBus priority + cancel + once (0 leaks)", R"fy(
+namespace test;
+
+import feyrn.util.Event;
+import feyrn.util.EventBus;
+
+class PingEvent {
+    contract this public Event;
+    public field id: string = "ping";
+    public field timestamp: long = 0L;
+}
+
+class App {
+    main {
+        scoped bus = new EventBus;
+        bus.once <- classOf(PingEvent), ([e] => Console.log <- "once");
+        bus.fire <- classOf(PingEvent), new PingEvent;
+        bus.fire <- classOf(PingEvent), new PingEvent;
+        Console.log <- "done";
+    }
+}
+)fy", "App::main", {"once", "done"});
+
+    // 407. Ch. 37: Platform properties
+    t.expectVmCheck("407. Wave 4 (Ch.37): Platform osName/archName/pointerSize", R"fy(
+namespace test;
+
+class App {
+    main {
+        Console.log <- Platform.osName.len > 0;
+        Console.log <- Platform.archName.len > 0;
+        Console.log <- Platform.pointerSize >= 4;
+    }
+}
+)fy", "App::main", {"true", "true", "true"}, [](const VmResult& r, std::string&) {
+        return r.liveOwnedAfterRun == 0;
+    });
+
+    // 408. Ch. 38: StringUtil BVA
+    t.expectVmOutput("408. Wave 4 (Ch.38): StringUtil BVA (empty/blank/reverse/snake/parseInt)", R"fy(
+namespace test;
+
+import feyrn.core.StringUtil;
+
+class App {
+    main {
+        Console.log <- StringUtil.isNullOrEmpty <- "";
+        Console.log <- StringUtil.isNullOrBlank <- "   ";
+        Console.log <- StringUtil.reverse <- "abc";
+        Console.log <- StringUtil.camelToSnake <- "helloWorld";
+        Console.log <- StringUtil.snakeToCamel <- "hello_world";
+        Console.log <- StringUtil.parseInt <- "-42";
+    }
+}
+)fy", "App::main", {"true", "true", "cba", "hello_world", "helloWorld", "-42"});
+
+    // 409. Ch. 38: Crypto (SHA-256 / constantTimeEquals) + Base64 BVA
+    t.expectVmOutput("409. Wave 4 (Ch.38): Crypto + Base64 BVA (empty/1B/>64B roundtrip)", R"fy(
+namespace test;
+
+import feyrn.crypto.Base64;
+import feyrn.crypto.Crypto;
+
+class App {
+    main {
+        e0 = Base64.encode <- "";
+        Console.log <- (Base64.decode <- e0) == "";
+        s1 = "a";
+        Console.log <- (Base64.decode <- (Base64.encode <- s1)) == s1;
+        longMsg = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef-extra";
+        Console.log <- (Base64.decode <- (Base64.encode <- longMsg)) == longMsg;
+        h1 = Crypto.sha256 <- longMsg;
+        h2 = Crypto.sha256 <- longMsg;
+        Console.log <- h1.len;
+        Console.log <- Crypto.constantTimeEquals <- h1, h2;
+    }
+}
+)fy", "App::main", {"true", "true", "true", "64", "true"});
+
+    // 410. Ch. 38: Regex BVA
+    t.expectVmOutput("410. Wave 4 (Ch.38): Regex BVA (matches/findAll/replace)", R"fy(
+namespace test;
+
+import feyrn.util.Regex;
+
+class App {
+    main {
+        Console.log <- Regex.matches <- "^[0-9]+$", "12345";
+        Console.log <- Regex.matches <- "^[0-9]+$", "12a45";
+        parts = Regex.findAll <- "[0-9]+", "a1b22c333";
+        Console.log <- parts.len;
+        Console.log <- Regex.replace <- "[0-9]+", "x1y2", "#";
+    }
+}
+)fy", "App::main", {"true", "false", "3", "x#y#"});
+
+    // 411. Ch. 38: Stream BVA (empty, filter, map, count)
+    t.expectVmOutput("411. Wave 4 (Ch.38): Stream BVA (empty + filter/map/reduce, 0 leaks)", R"fy(
+namespace test;
+
+import feyrn.util.Stream;
+
+*no-gc
+class App {
+    main {
+        empty = new Stream<int>;
+        Console.log <- empty.count;
+        arr: int[] = [1, 2, 3, 4, 5, 6];
+        st = new Stream<int> <- arr, arr.len;
+        st.filter <- ([x] => x % 2 == 0);
+        st.map <- ([x] => x * 10);
+        cnt = st.count;
+        Console.log <- cnt;
+    }
+}
+)fy", "App::main", {"0", "3"});
+
+    // 412. Ch. 38: TreeMap & TreeSet BVA (reverse insert, sorted first/last, overwrite, remove)
+    t.expectVmOutput("412. Wave 4 (Ch.38): TreeMap & TreeSet BVA (0 leaks)", R"fy(
+namespace test;
+
+import feyrn.util.TreeMap;
+import feyrn.util.TreeSet;
+
+*no-gc
+class App {
+    main {
+        ts = new TreeSet<int>;
+        ts.add <- 30;
+        ts.add <- 10;
+        ts.add <- 20;
+        ts.add <- 10;
+        Console.log <- ts.size;
+        Console.log <- ts.first ?? -1;
+        Console.log <- ts.last ?? -1;
+        ts.remove <- 10;
+        Console.log <- ts.first ?? -1;
+
+        tm = new TreeMap<int, string>;
+        tm.put <- 3, "three";
+        tm.put <- 1, "one";
+        tm.put <- 1, "ONE";
+        Console.log <- tm.size;
+        Console.log <- tm.getOrDefault <- 1, "missing";
+        Console.log <- tm.getOrDefault <- 9, "missing";
+    }
+}
+)fy", "App::main", {"3", "10", "30", "20", "2", "ONE", "missing"});
+
+    // 413. Ch. 38: Duration (0, positive, negative) & Uuid v4 BVA
+    t.expectVmOutput("413. Wave 4 (Ch.38): Duration & Uuid v4 BVA (0 leaks)", R"fy(
+namespace test;
+
+import feyrn.util.Duration;
+import feyrn.util.Uuid;
+
+*no-gc
+class App {
+    main {
+        d0 = Duration.ofSeconds <- 0L;
+        d1 = Duration.ofSeconds <- 90L;
+        d2 = d0 - d1;
+        Console.log <- d0.toMillis;
+        Console.log <- d1.toSeconds;
+        Console.log <- d2.toSeconds;
+        u1 = Uuid.v4;
+        u2 = Uuid.v4;
+        Console.log <- u1.toString.len;
+        Console.log <- Uuid.isValid <- u1.toString;
+        Console.log <- (u1 != u2);
+    }
+}
+)fy", "App::main", {"0", "90", "-90", "36", "true", "true"});
+
+    // 414. Ch. 34: LlvmAotEmitter target triples for linux-x64, macos-arm64, windows-x64
+    {
+        const std::string src = "class Tiny { main { Console.log <- 1; } }";
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker tc;
+        tc.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(tc);
+        SemaContext sema = tc.analyze(allProgs);
+        Compiler comp;
+        CompileResult cr = comp.compile(std::vector<const Program*>{&prog}, sema);
+        bool ok = cr.ok();
+        std::string err;
+        for (const std::string_view spec : {"linux-x64", "macos-arm64", "windows-x64"}) {
+            const auto ts = TargetSpec::parse(spec);
+            if (!ts) { ok = false; err = "parse failed for " + std::string(spec); break; }
+            const std::string ir = LlvmAotEmitter::emitLlvmIr(cr.module, "Tiny::main", *ts);
+            if (ir.find("target triple =") == std::string::npos || ir.find("target datalayout =") == std::string::npos) {
+                ok = false;
+                err = "missing triple/datalayout for " + std::string(spec);
+                break;
+            }
+        }
+        t.expectBool("414. Wave 4 (Ch.34): LlvmAotEmitter emits triple & datalayout for linux-x64/macos-arm64/windows-x64", ok, err);
+    }
+
+    // 415. Ch. 17: require on constructor traps cleanly at runtime
+    t.expectVmError("415. Wave 4 (Ch.17): require on constructor traps cleanly", R"fy(
+namespace test;
+
+class Positive {
+    public field v: int;
+    constructor {
+        -arg v: int;
+        require v > 0;
+        this.v = v;
+    }
+}
+
+class App {
+    main {
+        p = new Positive <- -3;
+        Console.log <- p.v;
+    }
+}
+)fy", "App::main", "RequireMaskThrownException");
+
+    // 416. Screenshot regression: redundant `i as int` in tuple when-pattern + unreachable `other` + unused bindings
+    {
+        const std::string src = R"fy(
+namespace test;
+
+class App {
+    test (int, string || bool, long~) {
+        return 0, "hi", 1L;
+    }
+    main {
+        when fun test {
+            (i as int, str, l) {
+                Console.log <- classOf(l);
+            }
+            other => Console.log <- 0;
+        }
+    }
+}
+)fy";
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker tc;
+        tc.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(tc);
+        const SemaContext sema = tc.analyze(allProgs);
+        bool hasRedundant = false, hasUnreachable = false, hasUnusedI = false, hasUnusedStr = false;
+        for (const auto& d : sema.diagnostics) {
+            if (!d.isWarning) continue;
+            if (d.message.find("Redundant type check 'as int'") != std::string::npos) hasRedundant = true;
+            if (d.message.find("Unreachable 'when' branch") != std::string::npos) hasUnreachable = true;
+            if (d.message.find("Unused local variable 'i'") != std::string::npos) hasUnusedI = true;
+            if (d.message.find("Unused local variable 'str'") != std::string::npos) hasUnusedStr = true;
+        }
+        const bool ok = !sema.hasErrors() && hasRedundant && hasUnreachable && hasUnusedI && hasUnusedStr;
+        std::string detail = ok ? "" : ("err=" + std::to_string(sema.hasErrors()) +
+                                        " redundant=" + std::to_string(hasRedundant) +
+                                        " unreachable=" + std::to_string(hasUnreachable) +
+                                        " unusedI=" + std::to_string(hasUnusedI) +
+                                        " unusedStr=" + std::to_string(hasUnusedStr));
+        t.expectBool("416. Analysis: tuple (i as int, str, l) warns redundant as, unreachable other, unused i/str", ok, detail);
+    }
+
+    // 417. Analysis negative: impossible top-level `when` type pattern rejected
+    t.expectSema("417. Analysis negative: impossible top-level when 'as string' on int rejected", R"fy(
+namespace test;
+
+class App {
+    main {
+        x = 5;
+        when x {
+            as string s => Console.log <- s;
+            other => Console.log <- 0;
+        }
+    }
+}
+)fy", true);
+
+    // 418. Analysis: redundant top-level `when` type pattern + unreachable other + redundant boolean `if x as int`
+    {
+        const std::string src = R"fy(
+namespace test;
+
+class App {
+    main {
+        x = 5;
+        when x {
+            as int n => Console.log <- n;
+            other => Console.log <- 0;
+        }
+        if x as int {
+            Console.log <- x;
+        }
+    }
+}
+)fy";
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker tc;
+        tc.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(tc);
+        const SemaContext sema = tc.analyze(allProgs);
+        bool hasRedundantWhen = false, hasUnreachable = false, hasRedundantCast = false;
+        for (const auto& d : sema.diagnostics) {
+            if (!d.isWarning) continue;
+            if (d.message.find("Redundant type pattern 'as int'") != std::string::npos) hasRedundantWhen = true;
+            if (d.message.find("Unreachable 'when' branch") != std::string::npos) hasUnreachable = true;
+            if (d.message.find("Redundant type check 'int as int'") != std::string::npos) hasRedundantCast = true;
+        }
+        const bool ok = !sema.hasErrors() && hasRedundantWhen && hasUnreachable && hasRedundantCast;
+        std::string detail = ok ? "" : ("err=" + std::to_string(sema.hasErrors()) +
+                                        " redWhen=" + std::to_string(hasRedundantWhen) +
+                                        " unreachable=" + std::to_string(hasUnreachable) +
+                                        " redCast=" + std::to_string(hasRedundantCast));
+        t.expectBool("418. Analysis: redundant when 'as int', unreachable other, redundant 'if x as int'", ok, detail);
+    }
+
+    // =========================================================================
+    // Mathematical Abstract Interpretation (FlowAnalyzer, #419–#428)
+    // =========================================================================
+
+    auto analyzeWarnings = [&](std::string_view src) {
+        Lexer lex(src);
+        const auto lr = lex.tokenize();
+        Parser parser(lr.tokens, src);
+        Program prog = parser.parseProgram();
+        std::vector<const Program*> allProgs = coreProgs;
+        allProgs.push_back(&prog);
+        TypeChecker tc;
+        tc.marks().setStrictUnknownMarks(true);
+        attachNativeMarkProcessors(tc);
+        return tc.analyze(allProgs);
+    };
+
+    auto hasDiag = [](const SemaContext& s, std::string_view substr) {
+        for (const auto& d : s.diagnostics) {
+            if (d.message.find(substr) != std::string::npos) return true;
+        }
+        return false;
+    };
+
+    // 419. Interval contradiction in nested if & else-if
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        -arg x: int;
+        if x > 10 {
+            if x < 5 { Console.log <- 1; }
+        }
+        if x > 5 { Console.log <- 2; }
+        else-if x > 10 { Console.log <- 3; }
+    }
+}
+)fy");
+        size_t cnt = 0;
+        for (const auto& d : s.diagnostics) {
+            if (d.message.find("Condition is always false; branch is unreachable") != std::string::npos) ++cnt;
+        }
+        t.expectBool("419. FlowAnalyzer: interval contradiction in nested if & else-if", !s.hasErrors() && cnt >= 2,
+                     "count=" + std::to_string(cnt));
+    }
+
+    // 420. Interval tautology & unreachable else
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        -arg x: int;
+        if x > 10 {
+            if x >= 0 { Console.log <- 1; }
+            else { Console.log <- 2; }
+        }
+    }
+}
+)fy");
+        t.expectBool("420. FlowAnalyzer: interval tautology & unreachable else",
+                     !s.hasErrors() &&
+                     hasDiag(s, "Condition is always true") &&
+                     hasDiag(s, "Unreachable 'else' branch"));
+    }
+
+    // 421. For-in range interval bounds
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        for i in 0..<10 {
+            if i == 15 { Console.log <- i; }
+        }
+    }
+}
+)fy");
+        t.expectBool("421. FlowAnalyzer: for-in range proves i == 15 is unreachable",
+                     !s.hasErrors() && hasDiag(s, "Condition is always false; branch is unreachable"));
+    }
+
+    // 422. `when` integer interval subsumption & exhaustive range before `other`
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        -arg x: int;
+        when x {
+            1..5 => Console.log <- 1;
+            6..10 => Console.log <- 2;
+            3..8 => Console.log <- 3;
+            other => Console.log <- 0;
+        }
+        for i in 1..3 {
+            when i {
+                1 => Console.log <- 1;
+                2 => Console.log <- 2;
+                3 => Console.log <- 3;
+                other => Console.log <- 0;
+            }
+        }
+    }
+}
+)fy");
+        t.expectBool("422. FlowAnalyzer: when interval subsumption & exhaustive range",
+                     !s.hasErrors() &&
+                     hasDiag(s, "already covered by earlier branches") &&
+                     hasDiag(s, "already fully covered"));
+    }
+
+    // 423. `when` tuple pattern subsumption
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        p = 5, "x";
+        when p {
+            (5, _) => Console.log <- 1;
+            (5, "x") => Console.log <- 2;
+            other => Console.log <- 0;
+        }
+    }
+}
+)fy");
+        t.expectBool("423. FlowAnalyzer: when tuple pattern subsumption",
+                     !s.hasErrors() && hasDiag(s, "subsumed by an earlier branch"));
+    }
+
+    // 424. Dead code after return / throw
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f (int) {
+        return 1;
+        Console.log <- 2;
+    }
+}
+)fy");
+        t.expectBool("424. FlowAnalyzer: unreachable statement after return",
+                     !s.hasErrors() && hasDiag(s, "Unreachable statement after terminating control flow"));
+    }
+
+    // 425. Static division-by-zero & array out-of-bounds
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        d = 5 - 5;
+        Console.log <- 10 / d;
+        arr: int[] = [1, 2, 3];
+        Console.log <- arr[5];
+    }
+}
+)fy");
+        t.expectBool("425. FlowAnalyzer: static div-by-zero & array OOB",
+                     !s.hasErrors() &&
+                     hasDiag(s, "Division by zero: divisor is statically proven to be 0") &&
+                     hasDiag(s, "Array index is statically out of bounds"));
+    }
+
+    // 426. Nullability lattice contradiction
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        s: string? = "hi";
+        if s == null { Console.log <- 0; }
+    }
+}
+)fy");
+        t.expectBool("426. FlowAnalyzer: non-null lattice proves s == null is always false",
+                     !s.hasErrors() && hasDiag(s, "Condition is always false; branch is unreachable"));
+    }
+
+    // 427. Feyrn idiom suggestions (throw-guard -> require, chained if -> when, 3 calls -> cascade ..)
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class Builder {
+    public a {}
+    public b {}
+    public c {}
+}
+class App {
+    f {
+        -arg x: int;
+        if x < 0 {
+            ex: IllegalStateException = new IllegalStateException <- "bad";
+            ex.throw;
+        }
+        if x == 1 { Console.log <- 1; }
+        else-if x == 2 { Console.log <- 2; }
+        else-if x == 3 { Console.log <- 3; }
+        bd = new Builder;
+        bd.a;
+        bd.b;
+        bd.c;
+    }
+}
+)fy");
+        t.expectBool("427. FlowAnalyzer: Feyrn idiom hints (require, when, cascade ..)",
+                     !s.hasErrors() &&
+                     hasDiag(s, "Consider replacing leading throw-guard with 'require") &&
+                     hasDiag(s, "Consider replacing chained 'if/else-if'") &&
+                     hasDiag(s, "cascade operator '..'"));
+    }
+
+    // 428. Loop mutation soundness check (zero false positives!)
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        x = 0;
+        while x < 10 do {
+            x += 1;
+            if x == 5 { Console.log <- x; }
+        }
+    }
+}
+)fy");
+        t.expectBool("428. FlowAnalyzer: loop widening produces zero false-positive always-false warnings",
+                     !s.hasErrors() && !hasDiag(s, "always false") && !hasDiag(s, "always true"));
+    }
+
+    // 429. require (leading) vs ensure (pre-return) distinction
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f (int) {
+        -arg x: int;
+        if x < 0 {
+            ex: IllegalStateException = new IllegalStateException <- "neg";
+            ex.throw;
+        }
+        y = x * 2;
+        if y == 0 {
+            ex2: IllegalStateException = new IllegalStateException <- "zero";
+            ex2.throw;
+        }
+        return y;
+    }
+}
+)fy");
+        t.expectBool("429. FlowAnalyzer: distinguishes leading require vs pre-return ensure",
+                     !s.hasErrors() &&
+                     hasDiag(s, "leading throw-guard with 'require") &&
+                     hasDiag(s, "pre-return throw-guard with 'ensure"));
+    }
+
+    // 430. Null-assignment guard -> `?=`, null-check ternary -> `??`
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f (string) {
+        -arg a: string?;
+        if a == null {
+            a = "default";
+        }
+        return a == null ? "fallback" : a;
+    }
+}
+)fy");
+        t.expectBool("430. FlowAnalyzer: suggests ?= and ?? for null-check idioms",
+                     !s.hasErrors() &&
+                     hasDiag(s, "?= <value>;") &&
+                     hasDiag(s, "?? <fallback>"));
+    }
+
+    // 431. Non-loop string concatenation -> "$[expr]" interpolation (and NO warning inside loop)
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class App {
+    f {
+        -arg name: string;
+        msg = "Hello, " + name + "!";
+        Console.log <- msg;
+    }
+    inLoop {
+        acc = "";
+        for i in 0..<5 {
+            acc = acc + "x";
+        }
+        Console.log <- acc;
+    }
+}
+)fy");
+        size_t concatWarns = 0;
+        for (const auto& d : s.diagnostics) {
+            if (d.message.find("string interpolation") != std::string::npos) ++concatWarns;
+        }
+        t.expectBool("431. FlowAnalyzer: non-loop string concat hints $[expr], loop does not",
+                     !s.hasErrors() && concatWarns == 1, "concatWarns=" + std::to_string(concatWarns));
+    }
+
+    // 432. defer return / defer always / defer exception duplication hints
+    {
+        const SemaContext s = analyzeWarnings(R"fy(
+namespace test;
+class Res {
+    public close {}
+}
+class App {
+    dupRet (int) {
+        -arg flag: bool;
+        r = new Res;
+        if flag {
+            r.close;
+            return 1;
+        }
+        r.close;
+        return 2;
+    }
+    dupTry {
+        r = new Res;
+        err: Exception? = null;
+        try err {
+            Console.log <- 1;
+            r.close;
+        } else {
+            r.close;
+        }
+    }
+    rethrowDefer (int~) {
+        r = new Res;
+        err: Exception? = null;
+        try err {
+            Console.log <- 1;
+        } else {
+            r.close;
+            err?throw;
+        }
+        return 0;
+    }
+}
+)fy");
+        t.expectBool("432. FlowAnalyzer: suggests defer return, defer always, and defer exception",
+                     !s.hasErrors() &&
+                     hasDiag(s, "defer return") &&
+                     hasDiag(s, "defer always") &&
+                     hasDiag(s, "defer exception"));
+    }
+
+    // 433. *check-require on method rejects caller outside try / T~
+    t.expectSema("433. *check-require on method rejects unguarded caller", R"fy(
+namespace test;
+class Svc {
+    *check-require
+    public risky (int) => 42;
+}
+class App {
+    main {
+        s = new Svc;
+        Console.log <- s.risky;
+    }
+}
+)fy", true);
+
+    // 434. *check-require on method passes inside try or T~ method
+    t.expectSema("434. *check-require on method passes inside try or T~", R"fy(
+namespace test;
+class Svc {
+    *check-require
+    public risky (int) => 42;
+}
+class App {
+    prop (int~) {
+        s = new Svc;
+        return s.risky;
+    }
+    main {
+        s = new Svc;
+        err: Exception? = null;
+        try err {
+            Console.log <- s.risky;
+        }
+    }
+}
+)fy", false);
+
+    {
+        const std::string srcUnderscore = R"fy(
+class UnusedUnderscoreDemo {
+    main {
+        _ignored = 1;
+        Console.log <- "ok";
+    }
+}
+)fy";
+        Lexer lx(srcUnderscore);
+        LexResult lr = lx.tokenize();
+        Parser p(lr.tokens, srcUnderscore);
+        Program prog = p.parseProgram();
+        std::vector<const Program*> all = coreProgs;
+        all.push_back(&prog);
+        TypeChecker checker;
+        SemaContext sema = checker.analyze(all);
+        bool hasUnusedWarn = false;
+        for (const auto& d : sema.diagnostics) {
+            if (d.message.find("Unused local variable '_ignored'") != std::string::npos) {
+                hasUnusedWarn = true;
+            }
+        }
+        t.expectBool("Regression: unused '_'-prefixed local variable emits no warning", !hasUnusedWarn);
+    }
+
+    {
+        const std::string srcRegularUnused = R"fy(
+class UnusedRegularDemo {
+    main {
+        unusedVar = 1;
+        Console.log <- "ok";
+    }
+}
+)fy";
+        Lexer lx(srcRegularUnused);
+        LexResult lr = lx.tokenize();
+        Parser p(lr.tokens, srcRegularUnused);
+        Program prog = p.parseProgram();
+        std::vector<const Program*> all = coreProgs;
+        all.push_back(&prog);
+        TypeChecker checker;
+        SemaContext sema = checker.analyze(all);
+        bool hasUnusedWarn = false;
+        for (const auto& d : sema.diagnostics) {
+            if (d.isWarning && d.message.find("Unused local variable 'unusedVar'") != std::string::npos) {
+                hasUnusedWarn = true;
+            }
+        }
+        t.expectBool("Regression: unused regular local variable still emits warning", hasUnusedWarn);
+    }
+
+    {
+        const std::string srcTupleWhen = R"fy(
+class TupleWhenUnionDemo {
+    classify (int) {
+        -arg obj: (string, int || bool);
+        res = when obj {
+            ("test", i as int) {
+                Console.log <- i;
+                that 0;
+            }
+            (str, i as bool) {
+                Console.log <- str;
+                that 1;
+            }
+            other => 2;
+        }
+        return res;
+    }
+
+    main {
+        d = new TupleWhenUnionDemo;
+        a: (string, int || bool) = "lol", 10;
+        b: (string, int || bool) = "test", 42;
+        c: (string, int || bool) = "hi", true;
+        Console.log <- d.classify <- a;
+        Console.log <- d.classify <- b;
+        Console.log <- d.classify <- c;
+    }
+}
+)fy";
+        Lexer lx(srcTupleWhen);
+        LexResult lr = lx.tokenize();
+        Parser p(lr.tokens, srcTupleWhen);
+        Program prog = p.parseProgram();
+        std::vector<const Program*> all = coreProgs;
+        all.push_back(&prog);
+        TypeChecker checker;
+        SemaContext sema = checker.analyze(all);
+        bool hasUnreachable = false;
+        for (const auto& d : sema.diagnostics) {
+            if (d.message.find("Unreachable 'when' branch") != std::string::npos) {
+                hasUnreachable = true;
+            }
+        }
+        t.expectBool("Regression: tuple when on (string, int || bool) emits no unreachable warning", !hasUnreachable);
+        t.expectVmOutput("Regression: tuple when on (string, int || bool) runtime results",
+                         srcTupleWhen, "TupleWhenUnionDemo::main", {"2", "42", "0", "hi", "1"});
+    }
+
+    {
+        const std::string srcUninstGen = R"fy(
+lambda-contract Lamb<T, U> {
+    embody fill (T, int || U) {
+        -arg val: bool;
+    }
+}
+
+class UninstGenDemo {
+    testUse<A> (string) {
+        -arg l: Lamb<A || string, int>;
+        val = l.fill;
+        if val[0] as string {
+            return val[0];
+        } else {
+            return null;
+        }
+    }
+}
+)fy";
+        Lexer lx(srcUninstGen);
+        LexResult lr = lx.tokenize();
+        Parser p(lr.tokens, srcUninstGen);
+        Program prog = p.parseProgram();
+        std::vector<const Program*> all = coreProgs;
+        all.push_back(&prog);
+        TypeChecker checker;
+        SemaContext sema = checker.analyze(all);
+        bool sawMissingArg = false;
+        bool sawNullRet = false;
+        for (const auto& d : sema.diagnostics) {
+            if (!d.isWarning && (d.message.find("fill") != std::string::npos || d.message.find("argument") != std::string::npos)) {
+                sawMissingArg = true;
+            }
+            if (!d.isWarning && d.message.find("null") != std::string::npos) {
+                sawNullRet = true;
+            }
+        }
+        t.expectBool("Regression: uninstantiated generic method checks missing arg & non-null return",
+                     sawMissingArg && sawNullRet);
+    }
+
+    {
+        const std::string srcGenLam = R"fy(
+lambda-contract Lamb<T, U> {
+    embody fill (T, int || U) {
+        -arg val: bool;
+    }
+}
+
+class GenLamDemo {
+    testUse<A> (string?) {
+        -arg l: Lamb<A || string, int>;
+        val = l.fill <- true;
+        if val[0] as string {
+            return val[0];
+        } else {
+            return null;
+        }
+    }
+
+    main {
+        d = new GenLamDemo;
+        res = d.testUse <- ([v] => {
+            return "ok", 0;
+        });
+        Console.log <- res;
+    }
+}
+)fy";
+        t.expectSema("Regression: generic method with Lamb<A || string, int> accepts lambda arg", srcGenLam, true);
+    }
+
+    // Maven-grade props.fy parsing (groupId, metadata, workspace, BOM, exclusions, hooks, publishUrl, snapshotPolicy)
+    {
+        const std::string propsSrc = R"fy(
+props MyWorkspace {
+    prop groupId { return "dev.feyrn.demo"; }
+    prop name { return "demo-root"; }
+    prop version { return "1.2.0-SNAPSHOT"; }
+    prop description { return "Demo workspace"; }
+    prop license { return "MIT"; }
+    prop url { return "https://example.com/demo"; }
+    prop authors { return ["Alice", "Bob"]; }
+    prop kind { return ProjectKind.Workspace; }
+    prop parentProps { return "../parent/props.fy"; }
+    prop modules { return ["core", "cli"]; }
+    prop managedDeps { return ["dev.feyrn:logger@2.1.0", "ProGiple/FeyrnUtil@0.5.0"]; }
+    prop excludeDeps { return ["legacy-lib"]; }
+    prop snapshotPolicy { return "always"; }
+    prop publishUrl { return "https://repo.example.com/feyrn"; }
+    prop preBuild { return ["echo pre"]; }
+    prop postBuild { return ["echo post"]; }
+    prop depends {
+        return [
+            new Dependency {
+                path = "dev.feyrn:logger",
+                exclude = "foo, bar"
+            }
+        ];
+    }
+}
+)fy";
+        Lexer lx(propsSrc, 0);
+        const auto lr = lx.tokenize();
+        Parser ps(lr.tokens, propsSrc);
+        const Program pr = ps.parseProgram();
+        ProjectProps pp = TypeChecker::parseProps({&pr});
+        const bool ok =
+            pp.groupId == "dev.feyrn.demo" &&
+            pp.name == "demo-root" &&
+            pp.hasExplicitVersion &&
+            pp.version == "1.2.0-SNAPSHOT" &&
+            pp.description == "Demo workspace" &&
+            pp.license == "MIT" &&
+            pp.url == "https://example.com/demo" &&
+            pp.authors.size() == 2 &&
+            pp.kind == ProjectKind::Workspace &&
+            pp.parent == "../parent/props.fy" &&
+            pp.modules.size() == 2 &&
+            pp.managedDeps.size() == 2 &&
+            pp.excludeDeps.size() == 1 &&
+            pp.snapshotPolicy == "always" &&
+            pp.publishUrl == "https://repo.example.com/feyrn" &&
+            pp.preBuild.size() == 1 &&
+            pp.postBuild.size() == 1 &&
+            pp.dependencyEntries.size() == 1 &&
+            pp.dependencyEntries[0].exclude.size() == 2 &&
+            pp.dependencyEntries[0].exclude[0] == "foo" &&
+            pp.dependencyEntries[0].exclude[1] == "bar";
+        t.expectBool("Props: Maven-grade metadata, workspace, BOM, exclusions, hooks & publishUrl parsed", ok);
+    }
+
+    // Parent inheritance + BOM + exclusions + SNAPSHOT + groupId path helpers
+    {
+        ProjectProps parent;
+        parent.groupId = "dev.feyrn";
+        parent.version = "3.0.0";
+        parent.hasExplicitVersion = true;
+        parent.license = "Apache-2.0";
+        parent.repositories = {"https://repo.example.com"};
+        parent.managedDeps = {"dev.feyrn:http@1.4.0", "dev.feyrn:json@0.9.0"};
+        parent.excludeDeps = {"deprecated-pkg"};
+        parent.snapshotPolicy = "always";
+
+        ProjectProps child;
+        child.name = "svc";
+        child.depends = {"dev.feyrn:http", "dev.feyrn:json"};
+        child.managedDeps = {"dev.feyrn:json@1.0.0"}; // child overrides parent BOM
+        mergeParentProps(parent, child);
+        applyManagedDependencies(child);
+
+        const bool ok =
+            child.groupId == "dev.feyrn" &&
+            child.version == "3.0.0" &&
+            child.license == "Apache-2.0" &&
+            child.snapshotPolicy == "always" &&
+            child.repositories.size() == 1 &&
+            child.depends[0] == "dev.feyrn:http@1.4.0" &&
+            child.depends[1] == "dev.feyrn:json@1.0.0" &&
+            isDependencyExcluded("dev.feyrn:deprecated-pkg@1.0.0", child.excludeDeps) &&
+            !isDependencyExcluded("dev.feyrn:http@1.4.0", child.excludeDeps) &&
+            isSnapshotVersion("1.0.0-SNAPSHOT") &&
+            !isSnapshotVersion("1.0.0") &&
+            groupIdToRelPath("dev.feyrn.demo") == "dev/feyrn/demo";
+        t.expectBool("Props: mergeParentProps, BOM override, exclusions, SNAPSHOT & groupIdToRelPath", ok);
+    }
+
+    // Lockfile write/read round-trip
+    {
+        const std::filesystem::path lockPath = std::filesystem::temp_directory_path() / "feyrn_test_lockfile.lock";
+        Lockfile lf;
+        lf.entries.push_back(LockEntry{
+            .spec = "ProGiple/FeyrnLogger@1.0.0",
+            .source = "https://github.com/ProGiple/FeyrnLogger.git",
+            .ref = "1.0.0",
+            .commit = "deadbeef1234",
+            .scope = "compile"
+        });
+        const bool wrote = writeLockfile(lockPath, lf);
+        const auto readBack = readLockfile(lockPath);
+        std::error_code ec;
+        std::filesystem::remove(lockPath, ec);
+        const bool ok = wrote && readBack.has_value() && readBack->entries.size() == 1 &&
+                        readBack->entries[0].spec == "ProGiple/FeyrnLogger@1.0.0" &&
+                        readBack->entries[0].commit == "deadbeef1234" &&
+                        readBack->entries[0].scope == "compile";
+        t.expectBool("Lockfile: write/read round-trip preserves entries", ok);
+    }
+
+    // Paths + enriched File (cross-platform relative paths, mkdirs, list, appendLine, openAppender)
+    t.expectVmOutput("IO: Paths & File navigation, mkdirs, list, appendLine & openAppender", R"fy(
+import feyrn.io.Paths;
+import feyrn.io.File;
+import feyrn.io.FileWriter;
+import feyrn.core.Console;
+
+class PathsFileDemo {
+    main {
+        joined: string = Paths.joinAll <- ["a", "b", "c.txt"];
+        Console.log <- (Paths.fileName <- joined);
+        Console.log <- (Paths.stem <- joined);
+        Console.log <- (Paths.extension <- joined);
+        Console.log <- (Paths.root).len > 0;
+        Console.log <- (Paths.separator).len > 0;
+
+        t: File = File.temp;
+        base: File = t.child <- "feyrn_io_test_dir";
+        base.mkdirs;
+        Console.log <- base.isDir;
+
+        f: File = base.child <- "notes.txt";
+        try {
+            f.write <- "line1\n";
+            f.appendLine <- "line2";
+            w: FileWriter = f.openAppender;
+            w.log <- "line3";
+            w.close;
+            Console.log <- f.isFile;
+            names: string[] = base.list;
+            Console.log <- names.len;
+            Console.log <- f.readAll;
+            f.remove;
+        }
+    }
+}
+)fy", "PathsFileDemo::main", {
+        "c.txt", "c", ".txt", "true", "true", "true", "true", "1", "line1\nline2\nline3\n"
+    });
+
+    // PrintWriter/Scanner with File + named append: true + Console-style log/write/writeln
+    t.expectVmOutput("IO: PrintWriter(File, append: true) & Scanner(File)", R"fy(
+import feyrn.io.File;
+import feyrn.io.PrintWriter;
+import feyrn.io.Scanner;
+import feyrn.core.Console;
+
+class WriterScannerDemo {
+    main {
+        t: File = File.temp;
+        f: File = t.child <- "feyrn_pw_sc_test.txt";
+        pw1: PrintWriter = new PrintWriter <- f;
+        pw1.log <- "alpha";
+        pw1.write <- "be";
+        pw1.writeln <- "ta";
+        pw1.close;
+
+        pw2: PrintWriter = new PrintWriter <- file: f, append: true;
+        pw2.log <- "gamma";
+        pw2.close;
+
+        sc: Scanner = new Scanner <- f;
+        Console.log <- sc.nextLine;
+        Console.log <- sc.nextLine;
+        Console.log <- sc.nextLine;
+        sc.close;
+        try { f.remove; }
+    }
+}
+)fy", "WriterScannerDemo::main", {"alpha", "beta", "gamma"});
+
+    // Polymorphic streams: TextBufferOut/StreamWriter, TextBufferIn/Scanner.from, FileOutput/FileInput
+    t.expectVmOutput("IO: polymorphic InputChannel/OutputChannel streams & StreamWriter", R"fy(
+import feyrn.io.File;
+import feyrn.io.Scanner;
+import feyrn.io.TextBufferIn;
+import feyrn.io.TextBufferOut;
+import feyrn.io.FileInput;
+import feyrn.io.FileOutput;
+import feyrn.io.StreamWriter;
+import feyrn.core.Console;
+
+class StreamsDemo {
+    main {
+        bufOut = new TextBufferOut;
+        sw = new StreamWriter <- bufOut;
+        sw.write <- "hi ";
+        sw.log <- "streams";
+        Console.log <- bufOut.toString;
+
+        bufIn = new TextBufferIn <- "one two\nthree";
+        sc1: Scanner = Scanner.from <- bufIn;
+        Console.log <- sc1.next;
+        Console.log <- sc1.next;
+        Console.log <- sc1.next;
+        sc1.close;
+
+        t: File = File.temp;
+        f: File = t.child <- "feyrn_stream_file_test.txt";
+        fo = new FileOutput <- f, false;
+        fo.writeText <- "first\n";
+        fo.writeText <- "second\n";
+        fi = new FileInput <- f;
+        sc2: Scanner = Scanner.from <- fi;
+        Console.log <- sc2.nextLine;
+        Console.log <- sc2.nextLine;
+        sc2.close;
+        try { f.remove; }
+    }
+}
+)fy", "StreamsDemo::main", {"hi streams\n", "one", "two", "three", "first", "second"});
+
+    // Reject assigning to a getter method with '=' (must use setter via '<-')
+    t.expectSema("Sema: reject t.l = \"2\" when l is private field + public getter/setter", R"fy(
+class Box {
+    private field l: string = "";
+    public l (string) => l;
+    public l {
+        -arg l: string;
+        this.l = l;
+    }
+}
+class App {
+    main {
+        t = new Box;
+        t.l = "2";
+    }
+}
+)fy", true);
+
+    t.expectVmOutput("VM: setter via '<-' and getter read on private field", R"fy(
+class Box {
+    private field l: string = "";
+    public l (string) => l;
+    public l {
+        -arg l: string;
+        this.l = l;
+    }
+}
+class App {
+    main {
+        t = new Box;
+        t.l <- "2";
+        Console.log <- t.l;
+    }
+}
+)fy", "App::main", {"2"});
+
+    // Direct access to parent's private field from child class is rejected
+    t.expectSema("Sema: reject direct access to parent private field in child class", R"fy(
+class Class1 {
+    private field secret: int = 10;
+}
+class Class2 {
+    extend this private Class1;
+    main {
+        Console.log <- secret;
+    }
+}
+)fy", true);
+
+    // ProgramRequest expanded values
+    t.expectVmOutput("Stdlib: ProgramRequest expanded enum values", R"fy(
+import feyrn.core.ProgramRequest;
+import feyrn.core.Console;
+class ReqDemo {
+    startProgram (ProgramRequest) {
+        Console.log <- ProgramRequest.OK == ProgramRequest.OK;
+        Console.log <- ProgramRequest.RESTART != ProgramRequest.OK;
+        Console.log <- ProgramRequest.EXIT_ERROR != ProgramRequest.EXIT_OK;
+        Console.log <- ProgramRequest.KEEP_ALIVE != ProgramRequest.RELOAD_CONFIG;
+        return ProgramRequest.OK;
+    }
+}
+)fy", "ReqDemo::startProgram", {"true", "true", "true", "true"});
+
+    // chain field cannot alias a private field of a parent class
+    t.expectSema("Sema: reject chain field aliasing parent private field", R"fy(
+class Base {
+    private field secret: int = 10;
+}
+class Child {
+    extend this public Base;
+    chain field alias = Base.secret;
+}
+)fy", true);
 
     return t.summary();
 }
@@ -9177,7 +12556,7 @@ int main(int argc, char** argv) {
     DiagnosticRenderer renderer(useColor);
     std::vector<LoadedUnit> coreUnits;
     std::vector<const Program*> coreProgs;
-    if (!loadAllStdlib(std::filesystem::path(KINET_STDLIB_DIR), renderer, coreUnits, coreProgs)) {
+    if (!loadAllStdlib(std::filesystem::path(FEYRN_STDLIB_DIR), renderer, coreUnits, coreProgs)) {
         return EXIT_FAILURE;
     }
 

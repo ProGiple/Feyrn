@@ -1,0 +1,2 @@
+/usr/bin/ar qc libfeyrn-sema.a "CMakeFiles/feyrn-sema.dir/libs/feyrn-sema/src/TypeChecker.cpp.o" "CMakeFiles/feyrn-sema.dir/libs/feyrn-sema/src/FlowAnalyzer.cpp.o"
+/usr/bin/ranlib libfeyrn-sema.a
