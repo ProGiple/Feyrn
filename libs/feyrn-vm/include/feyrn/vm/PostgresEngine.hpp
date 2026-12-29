@@ -20,6 +20,7 @@ struct PGresult;
 
 struct PgApi {
     using FnConnectdb = PGconn* (*)(const char* conninfo);
+    using FnConnectdbParams = PGconn* (*)(const char* const* keywords, const char* const* values, int expand_dbname);
     using FnStatus = int (*)(const PGconn* conn);
     using FnErrorMessage = const char* (*)(const PGconn* conn);
     using FnFinish = void (*)(PGconn* conn);
@@ -49,6 +50,7 @@ struct PgApi {
     std::string loadError{};
 
     FnConnectdb connectdb = nullptr;
+    FnConnectdbParams connectdbParams = nullptr;
     FnStatus status = nullptr;
     FnErrorMessage errorMessage = nullptr;
     FnFinish finish = nullptr;
@@ -95,6 +97,7 @@ struct PgApi {
                 return true;
             };
             if (!loadSym(a.connectdb, "PQconnectdb") ||
+                !loadSym(a.connectdbParams, "PQconnectdbParams") ||
                 !loadSym(a.status, "PQstatus") ||
                 !loadSym(a.errorMessage, "PQerrorMessage") ||
                 !loadSym(a.finish, "PQfinish") ||

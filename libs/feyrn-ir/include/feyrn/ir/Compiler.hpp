@@ -46,12 +46,14 @@ private:
         uint16_t totalSlots = 0;
         std::unordered_map<std::string_view, FieldLayout> fields{};
         std::vector<FieldLayout> orderedFields{};
+        std::vector<FieldLayout> ownOrderedFields{};
         std::vector<FieldLayout> scopedFields{};
         std::unordered_map<sema::TypeID, uint8_t> baseFieldOffsets{};
         std::unordered_map<std::string_view, uint16_t> enumEntrySlots{};
         std::unordered_map<std::string_view, uint16_t> staticFieldSlots{};
         std::optional<uint16_t> defaultCtorFuncIdx{};
         std::optional<uint16_t> userDtorFuncIdx{};
+        std::vector<uint16_t> ancestorDtorFuncIndices{};
         std::optional<uint16_t> destroyFuncIdx{};
     };
 
@@ -99,6 +101,9 @@ private:
     std::string vtableKeyWithParamSubst(const sema::MethodSig& sig, sema::TypeID fromTid, sema::TypeID toTid) const;
     uint8_t slotWidth(sema::TypeID type) const noexcept;
     bool isHeapRefType(sema::TypeID type) const noexcept;
+    bool isTaggedNullable(sema::TypeID type) const noexcept;
+    void emitFieldRead(uint8_t dst, uint8_t objReg, const FieldLayout& fl, uint8_t fieldOff, uint32_t line);
+    void emitFieldWrite(uint8_t objReg, uint8_t valReg, const FieldLayout& fl, uint8_t fieldOff, uint32_t line);
     sema::TypeID exprType(const frontend::Expr& expr) const noexcept;
 
     void buildClassLayouts(const std::vector<const frontend::Program*>& programs);
@@ -315,6 +320,9 @@ private:
     const sema::ClassSymbol* outerThisCaptureClass_ = nullptr;
     bool inProtoHandlerBody_ = false;
     std::unordered_map<std::string_view, uint8_t> reifiedParamRegs_{};
+    struct LinkMirrorSlot { uint8_t paramReg; uint8_t mirrorReg; uint8_t slots; };
+    std::vector<LinkMirrorSlot> linkMirrorSlots_{};
+    std::unordered_map<const sema::MethodSig*, std::vector<LinkMirrorSlot>> sigLinkMirrors_{};
 };
 
 }

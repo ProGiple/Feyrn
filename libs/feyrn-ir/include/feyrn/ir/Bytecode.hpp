@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iomanip>
 #include <optional>
 #include <sstream>
@@ -763,6 +764,10 @@ enum class HostFuncId : uint16_t {
     Base64Decode = 771,
     Base64UrlEncode = 772,
     Base64UrlDecode = 773,
+    CryptoArgon2idHash = 774,
+    CryptoArgon2idVerify = 775,
+    CryptoAes256GcmEncrypt = 776,
+    CryptoAes256GcmDecrypt = 777,
 
     TcpConnect = 780,
     TcpSend = 781,
@@ -903,6 +908,18 @@ enum class HostFuncId : uint16_t {
     ReflectArrayGet = 967,
     ReflectArraySet = 968,
     PrototypeAsHandler = 969,
+    ArgName = 970,
+    ArgIndex = 971,
+    ArgParam = 972,
+    RuntimeArgIsLock = 973,
+    RuntimeArgIsLink = 974,
+    ArgHasMark = 975,
+    ArgGetMark = 976,
+    MethodCallArgByName = 977,
+    MethodCallHasArg = 978,
+    ClassIsGeneric = 979,
+    MethodIsGeneric = 980,
+    MethodTypeArguments = 981,
     MutexNew = 680,
     MutexAcquire = 681,
     MutexRelease = 682,
@@ -938,7 +955,7 @@ constexpr int16_t decodeSBx(uint32_t inst) noexcept { return static_cast<int16_t
 struct ConstantPool {
     std::vector<int64_t> ints{};
     std::vector<double> floats{};
-    std::vector<std::string> strings{};
+    std::deque<std::string> strings{};
     std::unordered_map<int64_t, uint16_t> intDedup{};
     std::unordered_map<uint64_t, uint16_t> floatDedup{};
     std::unordered_map<std::string, uint16_t> stringDedup{};
@@ -1120,6 +1137,8 @@ struct ReflectMethodEntry {
     bool isLazy = false;
     bool isConstructor = false;
     bool isDestructor = false;
+    bool isGeneric = false;
+    std::vector<uint32_t> typeArgIndices{};
     uint16_t funcIdx = 0xFFFFu;
     uint16_t vtableSlot = 0xFFFFu;
     std::vector<ReflectMarkEntry> marks{};
@@ -1146,6 +1165,7 @@ struct ReflectTypeEntry {
     bool isLock = false;
     bool isNoGc = false;
     bool isPrimitive = false;
+    bool isGeneric = false;
     int32_t sizeOfBytes = 0;
     std::vector<uint32_t> fieldIndices{};
     std::vector<uint32_t> methodIndices{};

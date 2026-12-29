@@ -6,6 +6,7 @@
 #include "feyrn/core/Lockfile.hpp"
 #include "feyrn/core/PackageFetcher.hpp"
 #include "feyrn/core/Platform.hpp"
+#include "feyrn/core/Sha256.hpp"
 #include "feyrn/core/Target.hpp"
 #include "feyrn/core/ProjectTemplate.hpp"
 #include "feyrn/core/StdlibLoader.hpp"
@@ -27,6 +28,9 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -164,6 +168,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     bool emitLlvmOnly = false;
     bool forceUpdateDeps = false;
     bool cleanCache = false;
+    bool allowUnsafeProps = false;
     std::optional<TargetMode> forcedMode;
     std::optional<TargetSpec> forcedTarget;
     std::string sysrootPath;
@@ -195,6 +200,12 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             forceUpdateDeps = true;
         } else if (args[i] == "--clean" || args[i] == "--no-cache") {
             cleanCache = true;
+        } else if (args[i] == "--allow-hooks") {
+            // Handled in main()
+        } else if (args[i] == "--allow-unsafe-props") {
+            allowUnsafeProps = true;
+        } else if (args[i] == "--allow-insecure-http") {
+            // Handled in main()
         } else if (args[i] == "--vm") {
             forcedMode = TargetMode::VM;
         } else if (args[i] == "--jit") {
@@ -344,19 +355,33 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         hashFiles.erase(std::unique(hashFiles.begin(), hashFiles.end()), hashFiles.end());
 
         bool hashOk = !hashFiles.empty();
+        feyrn::core::Sha256 cacheSha;
+        cacheSha.update("feyrn-cache-v2\0");
+        cacheSha.update(platform::executablePath(nullptr).string());
+        cacheSha.update("\0");
+        cacheSha.update(stdlibDir.string());
+        cacheSha.update("\0");
         for (const auto& hf : hashFiles) {
             std::ifstream ifs(hf, std::ios::binary);
             if (!ifs) { hashOk = false; break; }
             std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            fnv1a(h, hf.string());
-            fnv1a(h, "\0");
-            fnv1a(h, buf);
-            fnv1a(h, "\xFF");
+            cacheSha.update(hf.string());
+            cacheSha.update("\0");
+            cacheSha.update(buf);
+            cacheSha.update("\xFF");
         }
-        if (hashOk && !projectRoot.empty()) {
-            char hexBuf[17];
-            std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", static_cast<unsigned long long>(h));
-            runCacheFile = projectRoot / "build" / ".feyrn-cache" / (std::string(hexBuf) + ".fbc");
+        if (hashOk && !projectRoot.empty() && (!forcedMode || *forcedMode == TargetMode::VM)) {
+            const std::string hexKey = cacheSha.finalizeHex();
+            const auto home = platform::homeDir();
+            const std::filesystem::path cacheDir = home.empty()
+                ? (projectRoot / "build" / ".feyrn-cache")
+                : (home / ".feyrn" / "cache");
+            std::error_code dirEc;
+            std::filesystem::create_directories(cacheDir, dirEc);
+#ifndef _WIN32
+            if (!home.empty()) ::chmod(cacheDir.c_str(), 0700);
+#endif
+            runCacheFile = cacheDir / (hexKey + ".fbc");
             std::error_code ec;
             if (std::filesystem::is_regular_file(runCacheFile, ec)) {
                 const auto tCache = Clock::now();
@@ -598,6 +623,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             std::string propsErr;
             PropsExecOptions peo;
             if (forcedTarget) peo.target = *forcedTarget;
+            peo.allowUnsafeProps = allowUnsafeProps && command != "check" && command != "lsp";
             if (!executeProps(coreProgPtrs, preProgs, preProps, &propsErr, peo)) {
                 std::cerr << renderer.render(Diagnostic{
                     .severity = DiagSeverity::Error,
@@ -1028,6 +1054,17 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         entryName = sema.props.entry;
     }
     if (outExePath.empty() && !sema.props.output.empty()) {
+        std::filesystem::path outBase = files.front().parent_path();
+        if (outBase.empty()) {
+            std::error_code ec;
+            outBase = std::filesystem::current_path(ec);
+        }
+        std::filesystem::path outCand(sema.props.output);
+        if (outCand.is_relative() && !outBase.empty()) outCand = outBase / outCand;
+        if (!outBase.empty() && !isPathWithinBase(outBase, outCand)) {
+            std::cerr << "Refusing props.output outside project root: " << sema.props.output << "\n";
+            return EXIT_FAILURE;
+        }
         outExePath = sema.props.output;
     }
 
@@ -1128,7 +1165,18 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     if (!runCacheFile.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(runCacheFile.parent_path(), ec);
-        (void)FbcSerializer::saveToFile(runCacheFile.string(), compiled.module);
+#ifndef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(::getpid());
+#else
+        const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
+#endif
+        const std::filesystem::path tmpCache = runCacheFile.string() + ".tmp." + std::to_string(pid);
+        if (FbcSerializer::saveToFile(tmpCache.string(), compiled.module)) {
+            std::filesystem::rename(tmpCache, runCacheFile, ec);
+            if (ec) std::filesystem::remove(tmpCache, ec);
+        } else {
+            std::filesystem::remove(tmpCache, ec);
+        }
     }
 
     entryName = resolveEntryPoint(compiled.module, entryName, !programArgs.empty());
@@ -1196,12 +1244,9 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             true
         });
         if (!quietMode) std::cout << renderer.renderPipelineBanner(entryName, phases, debugMode);
-        std::string aotCmd = feyrn::core::platform::quoteShellArg(tmpExe.string());
-        for (const auto& pa : programArgs) {
-            aotCmd += " ";
-            aotCmd += feyrn::core::platform::quoteShellArg(pa);
-        }
-        const int rc = std::system(aotCmd.c_str());
+        std::vector<std::string> aotArgs = {tmpExe.string()};
+        aotArgs.insert(aotArgs.end(), programArgs.begin(), programArgs.end());
+        const int rc = feyrn::core::platform::runProcessNoShell(aotArgs);
         std::error_code ec;
         std::filesystem::remove(tmpExe, ec);
         return rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -2746,7 +2791,7 @@ static int runLspServer(const std::vector<LoadedUnit>& coreUnits) {
         if (method == "initialize") {
             const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
                 ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
-                "\"serverInfo\":{\"name\":\"feyrn-lsp\",\"version\":\"1.8.0\"}}}";
+                "\"serverInfo\":{\"name\":\"feyrn-lsp\",\"version\":\"" FEYRN_VERSION "\"}}}";
             lspSendMessage(resp);
         } else if (method == "shutdown") {
             shutdownRequested = true;
@@ -2983,7 +3028,7 @@ int main(int argc, char** argv) {
             }
             cxxArgs.push_back("-o");
             cxxArgs.push_back(libOutPath.string());
-            if (!feyrn::core::runProcessNoShell(cxxArgs)) {
+            if (platform::runProcessNoShell(cxxArgs) != 0) {
                 std::cerr << "fy cpp error: C++ compilation failed\n";
                 return EXIT_FAILURE;
             }
@@ -3022,6 +3067,12 @@ int main(int argc, char** argv) {
     }
 
     const std::filesystem::path stdlibDir = resolveStdlibDir(argc > 0 ? argv[0] : nullptr, FEYRN_STDLIB_DIR);
+    bool allowHooksFlag = false;
+    bool allowInsecureHttpFlag = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--allow-hooks") allowHooksFlag = true;
+        else if (std::string_view(argv[i]) == "--allow-insecure-http") allowInsecureHttpFlag = true;
+    }
 
     if (argc >= 2) {
         const std::string cmd = argv[1];
@@ -3470,14 +3521,105 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
 #endif
         };
         auto isSafePkgToken = [](const std::string& s) noexcept -> bool {
-            if (s.empty() || s.find("..") != std::string::npos ||
-                s.find('/') != std::string::npos || s.find('\\') != std::string::npos) return false;
+            if (s.empty() || s == "." || s == ".." || s.find("..") != std::string::npos) return false;
+            for (const char ch : s) {
+                const unsigned char c = static_cast<unsigned char>(ch);
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+                    return false;
+                }
+            }
             return true;
+        };
+        if (cmd == "trust") {
+            const auto home = platform::homeDir();
+            if (home.empty()) {
+                std::cerr << "fy trust: cannot determine home directory\n";
+                return EXIT_FAILURE;
+            }
+            const std::filesystem::path feyrnDir = home / ".feyrn";
+            const std::filesystem::path trustFile = feyrnDir / "trusted_projects.txt";
+            std::error_code tec;
+            bool listMode = false;
+            bool removeMode = false;
+            std::filesystem::path targetDir = std::filesystem::current_path(tec);
+            for (int i = 2; i < argc; ++i) {
+                const std::string_view a = argv[i];
+                if (a == "--list" || a == "-l") listMode = true;
+                else if (a == "--remove" || a == "-r") removeMode = true;
+                else targetDir = std::filesystem::path(a);
+            }
+            std::vector<std::string> entries;
+            if (std::filesystem::is_regular_file(trustFile, tec)) {
+                std::ifstream tf(trustFile);
+                std::string line;
+                while (std::getline(tf, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (!line.empty()) entries.push_back(line);
+                }
+            }
+            if (listMode) {
+                for (const auto& e : entries) std::cout << e << "\n";
+                return EXIT_SUCCESS;
+            }
+            const auto canonTarget = std::filesystem::weakly_canonical(targetDir, tec);
+            if (tec || canonTarget.empty()) {
+                std::cerr << "fy trust: invalid directory '" << targetDir.string() << "'\n";
+                return EXIT_FAILURE;
+            }
+            const std::string canonStr = canonTarget.string();
+            if (removeMode) {
+                entries.erase(std::remove(entries.begin(), entries.end(), canonStr), entries.end());
+            } else if (std::find(entries.begin(), entries.end(), canonStr) == entries.end()) {
+                entries.push_back(canonStr);
+            }
+            std::filesystem::create_directories(feyrnDir, tec);
+#ifndef _WIN32
+            ::chmod(feyrnDir.c_str(), 0700);
+#endif
+            std::ofstream out(trustFile, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                std::cerr << "fy trust: failed to write " << trustFile.string() << "\n";
+                return EXIT_FAILURE;
+            }
+            for (const auto& e : entries) out << e << "\n";
+            out.close();
+#ifndef _WIN32
+            ::chmod(trustFile.c_str(), 0600);
+#endif
+            std::cout << (removeMode ? "[feyrn] untrusted: " : "[feyrn] trusted: ") << canonStr << "\n";
+            return EXIT_SUCCESS;
+        }
+        auto isProjectTrusted = [&](const std::filesystem::path& projRoot) -> bool {
+            if (allowHooksFlag) return true;
+            if (std::getenv("FEYRN_ALLOW_HOOKS") && std::string_view(std::getenv("FEYRN_ALLOW_HOOKS")) == "1") return true;
+            const auto home = platform::homeDir();
+            if (home.empty()) return false;
+            const std::filesystem::path trustFile = home / ".feyrn" / "trusted_projects.txt";
+            std::error_code tec;
+            const auto canonProj = std::filesystem::weakly_canonical(projRoot, tec);
+            if (tec || !std::filesystem::is_regular_file(trustFile, tec)) return false;
+            std::ifstream tf(trustFile);
+            std::string line;
+            while (std::getline(tf, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                if (!line.empty() && std::filesystem::weakly_canonical(std::filesystem::path(line), tec) == canonProj) {
+                    return true;
+                }
+            }
+            return false;
         };
         auto runBuildHooks = [&](const std::vector<std::string>& hooks,
                                 const std::filesystem::path& projRoot,
                                 const char* phaseLabel,
                                 bool quiet) -> bool {
+            if (hooks.empty()) return true;
+            if (!isProjectTrusted(projRoot)) {
+                std::cerr << "[feyrn] refusing to execute " << phaseLabel << " hook(s) in untrusted project '"
+                          << projRoot.string() << "'. Run `fy trust " << projRoot.string()
+                          << "` or set FEYRN_ALLOW_HOOKS=1 to allow.\n";
+                return false;
+            }
             for (const auto& h : hooks) {
                 if (h.empty()) continue;
                 if (!quiet) std::cout << "[feyrn] " << phaseLabel << " hook: " << h << "\n";
@@ -3620,8 +3762,8 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
                 for (const auto& cur : lock.entries) {
                     auto it = std::find_if(existing->entries.begin(), existing->entries.end(),
                         [&](const LockEntry& e) { return e.spec == cur.spec && e.scope == cur.scope; });
-                    if (it == existing->entries.end() || (!it->commit.empty() && !cur.commit.empty() && it->commit != cur.commit)) {
-                        std::cerr << "fy install --frozen: lockfile mismatch for '" << cur.spec << "' (" << cur.scope << ")\n";
+                    if (it == existing->entries.end() || it->commit.empty() || cur.commit.empty() || it->commit != cur.commit) {
+                        std::cerr << "fy install --frozen: lockfile mismatch or missing commit for '" << cur.spec << "' (" << cur.scope << ")\n";
                         return EXIT_FAILURE;
                     }
                 }
@@ -3715,6 +3857,10 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             }
             const std::string pkgName = pr.name.empty() ? projRoot.filename().string() : pr.name;
             const std::string pkgVer = pr.version.empty() ? "0.1.0" : pr.version;
+            if (!isSafePkgToken(pkgName) || !isSafePkgToken(pkgVer)) {
+                std::cerr << "fy pack: invalid package name or version\n";
+                return EXIT_FAILURE;
+            }
             if (outPath.empty()) {
                 outPath = projRoot / "build" / (pkgName + "-" + pkgVer + ".far");
             }
@@ -3738,10 +3884,14 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
                 for (const auto& mod : pr.modules) {
                     std::filesystem::path modDir(mod);
                     if (modDir.is_relative()) modDir = projRoot / modDir;
-                    std::string subCmd = shellQuote(argv[0]) + " pack " + shellQuote(modDir.string());
-                    if (installToRepo) subCmd += " --install";
-                    if (quiet) subCmd += " -q";
-                    if (std::system(subCmd.c_str()) != 0) {
+                    if (!isPathWithinBase(projRoot, modDir)) {
+                        std::cerr << "fy pack: module path escapes project root: " << mod << "\n";
+                        return EXIT_FAILURE;
+                    }
+                    std::vector<std::string> subArgs = {argv[0], "pack", modDir.string()};
+                    if (installToRepo) subArgs.push_back("--install");
+                    if (quiet) subArgs.push_back("-q");
+                    if (platform::runProcessNoShell(subArgs) != 0) {
                         std::cerr << "fy pack: failed to pack module '" << mod << "'\n";
                         return EXIT_FAILURE;
                     }
@@ -3792,6 +3942,10 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             for (const auto& r : pr.resources) {
                 std::filesystem::path rp = std::filesystem::path(r);
                 if (rp.is_relative()) rp = projRoot / rp;
+                if (!isPathWithinBase(projRoot, rp)) {
+                    std::cerr << "fy pack: refusing resource outside project root: " << r << "\n";
+                    return EXIT_FAILURE;
+                }
                 if (std::filesystem::is_regular_file(rp, ec)) {
                     arch.addEntry("resources/" + std::filesystem::relative(rp, projRoot, ec).generic_string(), readBinary(rp));
                 } else if (std::filesystem::is_directory(rp, ec)) {
@@ -3806,6 +3960,10 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             for (const auto& nl : pr.nativeLibs) {
                 std::filesystem::path np(nl);
                 if (np.is_relative()) np = projRoot / np;
+                if (!isPathWithinBase(projRoot, np)) {
+                    std::cerr << "fy pack: refusing nativeLib outside project root: " << nl << "\n";
+                    return EXIT_FAILURE;
+                }
                 if (std::filesystem::is_regular_file(np, ec)) {
                     const std::string plat = TargetSpec::host().farPlatformId();
                     arch.addEntry("native/" + plat + "/" + np.filename().string(), readBinary(np));
@@ -3907,6 +4065,10 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
                                 for (const auto& nl : subProps.nativeLibs) {
                                     std::filesystem::path np(nl);
                                     if (np.is_relative()) np = p / np;
+                                    if (!isPathWithinBase(p, np)) {
+                                        std::cerr << "fy pack: refusing transitive nativeLib outside dependency root: " << nl << "\n";
+                                        return false;
+                                    }
                                     if (std::filesystem::is_regular_file(np, dec)) {
                                         arch.addEntry("native/" + plat + "/" + np.filename().string(), readBinary(np));
                                     }
@@ -4089,28 +4251,65 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             }
             const std::string relPath = (groupRel.empty() ? "" : groupRel + "/") + pkgName + "/" + pkgVer + "/" + farName;
 
-            std::string packCmd = shellQuote(argv[0]) + " pack " + shellQuote(projRoot.string()) + " -o " + shellQuote(builtFar.string());
-            if (quiet) packCmd += " -q";
-            if (std::system(packCmd.c_str()) != 0) {
-                std::cerr << "fy publish: pack step failed\n";
-                return EXIT_FAILURE;
-            }
-
             if (dryRun) {
                 std::cout << "[feyrn] dry-run publish: " << builtFar.string() << " -> " << dest << "/" << relPath << "\n";
                 return EXIT_SUCCESS;
             }
 
+            std::vector<std::string> packArgs = {argv[0], "pack", projRoot.string(), "-o", builtFar.string()};
+            if (quiet) packArgs.push_back("-q");
+            if (platform::runProcessNoShell(packArgs) != 0) {
+                std::cerr << "fy publish: pack step failed\n";
+                return EXIT_FAILURE;
+            }
+
             if (dest.starts_with("http://") || dest.starts_with("https://")) {
+                const bool allowInsecureHttp = allowInsecureHttpFlag ||
+                    (std::getenv("FEYRN_ALLOW_INSECURE_HTTP") &&
+                     std::string_view(std::getenv("FEYRN_ALLOW_INSECURE_HTTP")) == "1");
+                if (dest.starts_with("http://") && !allowInsecureHttp) {
+                    std::cerr << "fy publish: refusing cleartext http:// upload (use https:// or set FEYRN_ALLOW_INSECURE_HTTP=1)\n";
+                    return EXIT_FAILURE;
+                }
                 std::string url = dest;
                 if (!url.empty() && url.back() != '/') url.push_back('/');
                 url += relPath;
-                std::string curlCmd = "curl -fsS -T " + shellQuote(builtFar.string());
-                if (const char* tok = std::getenv("FEYRN_PUBLISH_TOKEN"); tok && *tok) {
-                    curlCmd += " -H " + shellQuote("Authorization: Bearer " + std::string(tok));
+                std::vector<std::string> curlArgs = {"curl", "-fsS", "--globoff"};
+                if (!allowInsecureHttp) {
+                    curlArgs.push_back("--proto");
+                    curlArgs.push_back("=https");
+                    curlArgs.push_back("--proto-redir");
+                    curlArgs.push_back("=https");
                 }
-                curlCmd += " " + shellQuote(url);
-                if (std::system(curlCmd.c_str()) != 0) {
+                std::filesystem::path tmpCfgDir;
+                if (const char* tok = std::getenv("FEYRN_PUBLISH_TOKEN"); tok && *tok) {
+                    const std::string tokStr(tok);
+                    if (tokStr.find('\r') != std::string::npos || tokStr.find('\n') != std::string::npos) {
+                        std::cerr << "fy publish: invalid control character in FEYRN_PUBLISH_TOKEN\n";
+                        return EXIT_FAILURE;
+                    }
+                    tmpCfgDir = platform::createPrivateTempDir("feyrn_pub_");
+                    if (tmpCfgDir.empty()) {
+                        std::cerr << "fy publish: failed to create private temp dir for curl config\n";
+                        return EXIT_FAILURE;
+                    }
+                    const std::filesystem::path cfgFile = tmpCfgDir / "curl.cfg";
+                    std::ofstream cf(cfgFile, std::ios::binary | std::ios::trunc);
+                    cf << "header = \"Authorization: Bearer " << tokStr << "\"\n";
+                    cf.close();
+#ifndef _WIN32
+                    ::chmod(cfgFile.c_str(), 0600);
+#endif
+                    curlArgs.push_back("--config");
+                    curlArgs.push_back(cfgFile.string());
+                }
+                curlArgs.push_back("-T");
+                curlArgs.push_back(builtFar.string());
+                curlArgs.push_back("--");
+                curlArgs.push_back(url);
+                const int rc = platform::runProcessNoShell(curlArgs);
+                if (!tmpCfgDir.empty()) std::filesystem::remove_all(tmpCfgDir, ec);
+                if (rc != 0) {
                     std::cerr << "fy publish: HTTP upload failed to " << url << "\n";
                     return EXIT_FAILURE;
                 }

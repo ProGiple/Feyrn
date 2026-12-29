@@ -325,6 +325,37 @@ public class Json {
                 else-if nx == 110 => rep = "\n";
                 else-if nx == 114 => rep = "\r";
                 else-if nx == 116 => rep = "\t";
+                else-if nx == 117 && i + 5 < n {
+                    cp: int = 0;
+                    okHex: bool = true;
+                    for hi in 0 ..< 4 {
+                        hc: int = slice.charCodeAt <- (i + 2 + hi);
+                        dv: int = -1;
+                        if hc >= 48 && hc <= 57 => dv = hc - 48;
+                        else-if hc >= 65 && hc <= 70 => dv = 10 + (hc - 65);
+                        else-if hc >= 97 && hc <= 102 => dv = 10 + (hc - 97);
+                        if dv < 0 { okHex = false; break; }
+                        cp = cp * 16 + dv;
+                    }
+                    if okHex {
+                        if cp == 8 { rep = "\b"; }
+                        else-if cp == 9 { rep = "\t"; }
+                        else-if cp == 10 { rep = "\n"; }
+                        else-if cp == 12 { rep = "\f"; }
+                        else-if cp == 13 { rep = "\r"; }
+                        else-if cp >= 32 && cp <= 126 {
+                            asciiTbl: string = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+                            rep = asciiTbl.substring <- (cp - 32), (cp - 31);
+                        } else {
+                            rep = slice.substring <- i, i + 6;
+                        }
+                        parts[count] = rep;
+                        count += 1;
+                        i += 6;
+                        last = i;
+                        proceed;
+                    }
+                }
                 parts[count] = rep;
                 count += 1;
                 i += 2;

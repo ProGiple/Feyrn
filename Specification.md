@@ -1652,8 +1652,9 @@ class App {
 ### Описание
 Помимо модулей, подробно рассмотренных в отдельных главах (`Platform`, `Http`, `Events`, `Concurrency`, `Reflect`, `Marks`/`Processors`), стандартная библиотека включает следующие пакеты:
 
+* **`feyrn.core.Objects`** — статические null-safe утилиты в духе `java.util.Objects` (`hashCode`, `hash`, `equals`, `requireNonNull<T>`).
 * **`feyrn.core.StringUtil`** — статические утилиты для строк (`isNullOrEmpty`, `isNullOrBlank`, `defaultIfEmpty`, `defaultIfBlank`, `reverse`, `padLeft`, `padRight`, `center`, `truncate`, `capitalize`, `uncapitalize`, `camelToSnake`, `snakeToCamel`, `countOccurrences`, `removePrefix`, `removeSuffix`, `join`, `substringBetween`, `isDigits`, `isAlpha`, `isAlphaNumeric`, `parseInt`, `parseLong`).
-* **`feyrn.crypto`** — кодирование `Base64` (`encode`, `decode`, `encodeUrl`, `decodeUrl`) и криптография `Crypto` (`sha1`, `sha1Base64`, `sha256`, `sha512`, `hmacSha256`, `pbkdf2Sha256`, `bcryptHash`, `bcryptVerify`, `randomHex`, `constantTimeEquals`).
+* **`feyrn.crypto`** — кодирование `Base64` (`encode`, `decode`, `encodeUrl`, `decodeUrl`) и криптография `Crypto` (`sha1`, `sha1Base64`, `sha256`, `sha512`, `hmacSha256`, `pbkdf2Sha256` с дефолтом `600_000` раундов, `bcryptHash`/`bcryptVerify` с дефолтом `cost = 12`, `argon2idHash`/`argon2idVerify`, AEAD `aes256GcmEncrypt`/`aes256GcmDecrypt`, `randomHex`, `constantTimeEquals`).
 * **`feyrn.io.File`** — файловый ввод-вывод с `scoped`-ресурсами: `File`, `FileReader`, `FileWriter`, `PrintWriter`, `Scanner`, `IOException`.
 * **`feyrn.net.Socket`** — фазовый TCP-сокет `scoped class TcpSocket` (`connect`, `isOpen`, `send`, `recv`, `close` с фазами `Open` / `Closed`) и `SocketException`.
 * **`feyrn.db.Sql`** — унифицированный драйвер СУБД для **SQLite** (включая WAL), **MySQL** и **PostgreSQL**: `Database` (`openSqlite`, `openSqliteWal`, `openMysql`, `openPostgres`, `open`), `DbConfig`, фазовые `Connection`, `PreparedStatement`, `ResultSet`, `Transaction` (включая `savepoint`, `rollbackTo`, `releaseSavepoint`), `IsolationLevel`, `TxCallback`, `Transactions.inTransaction` и `SqlException`.
@@ -1667,6 +1668,19 @@ class App {
 ---
 
 ## Глава 39. История изменений (Changelog)
+
+### v2.0.0 — Bytecode Verifier, VM Sandbox, Strict Null-Safety, Nested Generic Reflection, AEAD/TLS & Smart `*no-gc`
+* **Bytecode Verifier и формат `.fbc` v9:** добавлен статический CFG dataflow-верификатор байткода (`validateBytecodeModule`) с проверкой стековых слотов, типов регистров и терминаторов; обновлён формат сериализации `.fbc` до версии `9` с жёсткими лимитами размера и проверкой хвоста файла.
+* **VM Sandbox и `fy trust`:** добавлена политика изоляции `VmSandboxPolicy` (лимиты инструкций, памяти `maxHeapBytes`, запрет записи на ФС в `strictProps`), атомарный `.fbc`-кэш, защита от path traversal при распаковке `zip`/`tar`, отказ от shell-вызовов в `LlvmAotEmitter` и `CrossToolchain`.
+* **Strict Null-Safety и Definite Return:** запрещены неявные преобразования `T? -> T` и `null -> T~`; добавлены проверки видимости/`lock` в инициализаторах полей `new T { ... }` и строгий анализ гарантированного `return` на всех путях исполнения.
+* **Crypto & Network Hardening:** добавлены **Argon2id** (`libsodium`), **AEAD AES-256-GCM** (OpenSSL, случайный 12-байтный IV и 16-байтный тег), fail-closed CSPRNG; `HttpEngine` переведён на OpenSSL TLS 1.2/1.3 с проверкой сертификатов и SNI, добавлена защита от HTTP request smuggling (RFC 9112) и опциональный SSRF-блок приватных сетей; `ValueHashCode` переведён на keyed **SipHash-1-3**.
+* **Nested Generic & Prototype Reflection:**
+  * Разбор `>>` в generic-вызовах (`Prototype.of<GenC<string>>` без пробела).
+  * `Class.isGeneric`, `Class.rawType`, рекурсивные `Class.typeArguments` для вложенных типов (`TestClass<TestComponent<ArrayList<int>>>`), `RuntimeMethod.isGeneric` / `typeArguments`.
+  * Расширенная рефлексия `Arg` (`name`, `index`, `param`, `isLock`, `isLink`, `hasMark`, `getMark`) и `MethodCall` (`arg <- "name"`, `hasArg <- "name"`).
+  * Исправлен `SIGSEGV` при `return when ...` внутри `PrototypeHandler`, добавлена проверка `isLiveObjectPtr` и прямая интерполяция `Arg` / `Arg?` через `HostFuncId::ArgToString`.
+* **`feyrn.core.Objects` и Smart `*no-gc` Inference:** добавлен `*no-gc` класс `Objects` (`hashCode`, `hash`, `equals`, `requireNonNull<T>`); мета-контракты в `Reflect.fy` помечены `*no-gc`; в `TypeChecker` добавлен рекурсивный циклически-безопасный вывод `isEffectivelyNoGc` для подавления ложных предупреждений `noGcLint`.
+* **Надёжность `stdlib` и исправления VM:** `HashMap`/`HashSet` перестроены для предотвращения thrashing при коллизиях; UTF-8 `StringUtil.reverse`; `Bits.mask(31)`; симметричный NaN в `Math.min`/`max`; декодирование `\uXXXX` в `Json`; строгий `DateTime.parseIso`; `PRAGMA foreign_keys=ON` для SQLite; исправлен UAF в `RegexMatch::groups` (`scoped`), union boxing и compound assignments.
 
 ### v1.6.0
 * **Исполняемые `props.fy` (`PropsExecutor`):** добавлено выполнение настоящего Feyrn-кода внутри `props { ... }` в реальной ВМ (условия, циклы, вспомогательные поля/методы, `Platform.os`/`Platform.env`, интерполяция строк); добавлен `enum ProjectKind` в `stdlib/feyrn/core/Props.fy`.

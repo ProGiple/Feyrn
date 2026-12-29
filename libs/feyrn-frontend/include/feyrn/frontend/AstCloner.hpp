@@ -97,7 +97,9 @@ public:
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
                 return makeExpr(sp, UnaryExpr{node.op, cloneExpr(node.operand.get(), subst), node.isPostfix});
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
-                return makeExpr(sp, BinaryExpr{cloneExpr(node.left.get(), subst), node.op, cloneExpr(node.right.get(), subst)});
+                BinaryExpr be{cloneExpr(node.left.get(), subst), node.op, cloneExpr(node.right.get(), subst)};
+                be.isInterpolated = node.isInterpolated;
+                return makeExpr(sp, std::move(be));
             } else if constexpr (std::is_same_v<T, TernaryExpr>) {
                 return makeExpr(sp, TernaryExpr{cloneExpr(node.condition.get(), subst), cloneExpr(node.thenExpr.get(), subst), cloneExpr(node.elseExpr.get(), subst)});
             } else if constexpr (std::is_same_v<T, MemberExpr>) {
@@ -139,6 +141,7 @@ public:
                 bo.opName = node.opName;
                 bo.target = node.target;
                 if (node.targetType) bo.targetType = cloneTypeRef(*node.targetType, subst);
+                bo.argExpr = cloneExpr(node.argExpr.get(), subst);
                 return makeExpr(sp, std::move(bo));
             } else if constexpr (std::is_same_v<T, FunExpr>) {
                 return makeExpr(sp, FunExpr{cloneExpr(node.target.get(), subst)});
@@ -179,6 +182,7 @@ public:
                 ce.assignOp = node.assignOp;
                 ce.assignRhs = cloneExpr(node.assignRhs.get(), subst);
                 ce.hasFlowArgs = node.hasFlowArgs;
+                ce.isChain = node.isChain;
                 for (const auto& a : node.args) ce.args.push_back(cloneCallArg(a, subst));
                 return makeExpr(sp, std::move(ce));
             }
@@ -320,6 +324,14 @@ public:
             out->inheritances.push_back(std::move(ni));
         }
 
+        for (const auto& ee : src.enumEntries) {
+            EnumEntryDecl ne;
+            ne.span = ee.span;
+            ne.name = ee.name;
+            for (const auto& arg : ee.args) ne.args.push_back(cloneCallArg(arg, subst));
+            out->enumEntries.push_back(std::move(ne));
+        }
+
         for (const auto& f : src.fields) {
             FieldDecl nf;
             for (const auto& m : f.marks) nf.marks.push_back(cloneMark(m, subst));
@@ -357,6 +369,7 @@ public:
         nm.isConstructor = m.isConstructor;
         nm.isDestructor = m.isDestructor;
         nm.externLib = m.externLib;
+        nm.externLibIdent = m.externLibIdent;
         nm.requiredPhases = m.requiredPhases;
         nm.overrideQualifier = m.overrideQualifier;
         if (m.extensionTargetType) nm.extensionTargetType = cloneTypeRef(*m.extensionTargetType, subst);

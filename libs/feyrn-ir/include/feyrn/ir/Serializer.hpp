@@ -13,7 +13,7 @@
 namespace feyrn::ir {
 
 inline constexpr uint32_t kFbcMagic   = 0x00434246u;
-inline constexpr uint32_t kFbcVersion = 8u;
+inline constexpr uint32_t kFbcVersion = 9u;
 
 class FbcSerializer {
 public:
@@ -183,6 +183,8 @@ public:
             writeStr(out, rm.unifier);
             writeVecU32(rm.paramIndices);
             writeU8(out, static_cast<uint8_t>((rm.isLock ? 1u : 0u) | (rm.isEmbody ? 2u : 0u) | (rm.isClassManage ? 4u : 0u) | (rm.isNoGc ? 8u : 0u) | (rm.isAsync ? 16u : 0u) | (rm.isLazy ? 32u : 0u) | (rm.isConstructor ? 64u : 0u) | (rm.isDestructor ? 128u : 0u)));
+            writeU8(out, rm.isGeneric ? 1u : 0u);
+            writeVecU32(rm.typeArgIndices);
             writeU16(out, rm.funcIdx);
             writeU16(out, rm.vtableSlot);
             writeMarks(rm.marks);
@@ -205,7 +207,8 @@ public:
             const uint16_t flags = static_cast<uint16_t>(
                 (rt.isFrame ? 1u : 0u) | (rt.isContract ? 2u : 0u) | (rt.isEnum ? 4u : 0u) |
                 (rt.isSealed ? 8u : 0u) | (rt.isAbstract ? 16u : 0u) | (rt.isPacked ? 32u : 0u) |
-                (rt.isLock ? 64u : 0u) | (rt.isNoGc ? 128u : 0u) | (rt.isPrimitive ? 256u : 0u));
+                (rt.isLock ? 64u : 0u) | (rt.isNoGc ? 128u : 0u) | (rt.isPrimitive ? 256u : 0u) |
+                (rt.isGeneric ? 512u : 0u));
             writeU16(out, flags);
             writeU32(out, static_cast<uint32_t>(rt.sizeOfBytes));
             writeVecU32(rt.fieldIndices);
@@ -246,11 +249,14 @@ public:
     }
 
     static std::optional<BytecodeModule> deserialize(const std::vector<uint8_t>& data, std::string* outError = nullptr) {
+        static constexpr size_t kMaxFbcBytes = 256ull * 1024ull * 1024ull;
         size_t pos = 0;
         auto fail = [&](std::string msg) -> std::optional<BytecodeModule> {
             if (outError) *outError = std::move(msg);
             return std::nullopt;
         };
+
+        if (data.size() > kMaxFbcBytes) return fail(".fbc exceeds maximum allowed size (256 MiB)");
 
         uint32_t magic = 0, ver = 0;
         if (!readU32(data, pos, magic) || magic != kFbcMagic) return fail("Invalid .fbc magic header");
@@ -258,13 +264,12 @@ public:
 
         BytecodeModule mod;
 
-        auto checkCount = [&](uint32_t count, size_t minElemBytes) -> bool {
-            return static_cast<size_t>(count) <= (data.size() - pos) / minElemBytes;
+        auto checkCount = [&](uint32_t count, size_t minElemBytes, uint32_t maxCap = 0xFFFEu) -> bool {
+            return count <= maxCap && static_cast<size_t>(count) <= (data.size() - pos) / minElemBytes;
         };
 
         uint32_t nInts = 0;
         if (!readU32(data, pos, nInts) || !checkCount(nInts, 8)) return fail("Truncated int constant pool");
-        mod.constants.ints.reserve(nInts);
         for (uint32_t i = 0; i < nInts; ++i) {
             uint64_t raw = 0;
             if (!readU64(data, pos, raw)) return fail("Truncated int constant");
@@ -275,7 +280,6 @@ public:
 
         uint32_t nFloats = 0;
         if (!readU32(data, pos, nFloats) || !checkCount(nFloats, 8)) return fail("Truncated float constant pool");
-        mod.constants.floats.reserve(nFloats);
         for (uint32_t i = 0; i < nFloats; ++i) {
             uint64_t raw = 0;
             if (!readU64(data, pos, raw)) return fail("Truncated float constant");
@@ -287,7 +291,6 @@ public:
 
         uint32_t nStrs = 0;
         if (!readU32(data, pos, nStrs) || !checkCount(nStrs, 4)) return fail("Truncated string constant pool");
-        mod.constants.strings.reserve(nStrs);
         for (uint32_t i = 0; i < nStrs; ++i) {
             std::string s;
             if (!readStr(data, pos, s)) return fail("Truncated string constant");
@@ -357,7 +360,7 @@ public:
         }
 
         uint32_t nPs = 0;
-        if (!readU32(data, pos, nPs) || !checkCount(nPs, 6)) return fail("Truncated phase specs");
+        if (!readU32(data, pos, nPs) || !checkCount(nPs, 6, 255u)) return fail("Truncated phase specs");
         mod.phaseSpecs.resize(nPs);
         for (uint32_t i = 0; i < nPs; ++i) {
             if (!readU32(data, pos, mod.phaseSpecs[i].expectedMask) ||
@@ -535,13 +538,16 @@ public:
             for (uint32_t i = 0; i < nRm; ++i) {
                 auto& rm = mod.reflectMethods[i];
                 uint8_t flags = 0;
+                uint8_t isGen = 0;
                 if (!readStr(data, pos, rm.name) || !readU32(data, pos, rm.ownerTypeIdx) ||
                     !readU32(data, pos, rm.returnTypeIdx) || !readStr(data, pos, rm.returnTypeName) ||
                     !readU8(data, pos, rm.access) || !readStr(data, pos, rm.unifier) ||
                     !readVecU32(rm.paramIndices) || !readU8(data, pos, flags) ||
+                    !readU8(data, pos, isGen) || !readVecU32(rm.typeArgIndices) ||
                     !readU16(data, pos, rm.funcIdx) || !readU16(data, pos, rm.vtableSlot) || !readMarks(rm.marks)) {
                     return fail("Truncated reflectMethod entry");
                 }
+                rm.isGeneric = (isGen != 0);
                 rm.isLock = (flags & 1u) != 0;
                 rm.isEmbody = (flags & 2u) != 0;
                 rm.isClassManage = (flags & 4u) != 0;
@@ -588,6 +594,7 @@ public:
                 rt.isLock = (flags & 64u) != 0;
                 rt.isNoGc = (flags & 128u) != 0;
                 rt.isPrimitive = (flags & 256u) != 0;
+                rt.isGeneric = (flags & 512u) != 0;
                 rt.sizeOfBytes = static_cast<int32_t>(szBytes);
             }
             if (!readU16(data, pos, mod.accessEnumGlobalBase) ||
@@ -636,16 +643,20 @@ public:
 
         if (pos < data.size()) {
             uint32_t nVtKeys = 0;
-            if (readU32(data, pos, nVtKeys) && checkCount(nVtKeys, 6)) {
-                for (uint32_t i = 0; i < nVtKeys; ++i) {
-                    std::string vkey;
-                    uint16_t vslot = 0;
-                    if (!readStr(data, pos, vkey) || !readU16(data, pos, vslot)) {
-                        return fail("Truncated vtableKeyToSlot entry");
-                    }
-                    mod.vtableKeyToSlot.emplace(std::move(vkey), vslot);
-                }
+            if (!readU32(data, pos, nVtKeys) || !checkCount(nVtKeys, 6)) {
+                return fail("Truncated or invalid vtableKeyToSlot table");
             }
+            for (uint32_t i = 0; i < nVtKeys; ++i) {
+                std::string vkey;
+                uint16_t vslot = 0;
+                if (!readStr(data, pos, vkey) || !readU16(data, pos, vslot)) {
+                    return fail("Truncated vtableKeyToSlot entry");
+                }
+                mod.vtableKeyToSlot.emplace(std::move(vkey), vslot);
+            }
+        }
+        if (pos != data.size()) {
+            return fail("Trailing garbage bytes at end of .fbc file");
         }
 
         return mod;
@@ -666,8 +677,8 @@ public:
             return std::nullopt;
         }
         const auto sz = in.tellg();
-        if (sz < 0) {
-            if (outError) *outError = "Failed sizing .fbc file: " + path;
+        if (sz < 0 || static_cast<uint64_t>(sz) > 256ull * 1024ull * 1024ull) {
+            if (outError) *outError = "Invalid or oversized .fbc file: " + path;
             return std::nullopt;
         }
         in.seekg(0, std::ios::beg);

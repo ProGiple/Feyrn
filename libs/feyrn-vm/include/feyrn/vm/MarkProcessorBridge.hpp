@@ -2980,6 +2980,7 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
 
                         VmConfig cfg;
                         cfg.skipValidation = true;
+                        cfg.sandbox = VmSandboxPolicy::strictMarkProcessor();
                         cfg.initRegs = [&mctx, markClassName, isBatch, rootH](VmHeap& heap, const ir::BytecodeModule& m, uint64_t* regs) {
                             if (!mctx.sema) return;
                             if (isBatch) {

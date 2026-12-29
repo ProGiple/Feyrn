@@ -1,5 +1,7 @@
 #pragma once
 
+#include "feyrn/core/Sha256.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -214,7 +216,7 @@ inline std::vector<std::string> loadTrustedPrefixes(bool forceRefresh = false) {
 #endif
             const std::filesystem::path tmpFile = cacheFile.string() + tmpSuffix;
             const std::vector<std::string> curlArgs = {
-                "curl", "-fsSL", "--max-time", "3", "-o", tmpFile.string(), "--", url
+                "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "3", "-o", tmpFile.string(), "--", url
             };
             if (runProcessNoShell(curlArgs) && std::filesystem::exists(tmpFile, ec)) {
                 std::filesystem::rename(tmpFile, cacheFile, ec);
@@ -230,16 +232,46 @@ inline std::vector<std::string> loadTrustedPrefixes(bool forceRefresh = false) {
     return prefixes;
 }
 
+inline bool isValidGitHubSegment(std::string_view seg) noexcept {
+    if (seg.empty() || seg == "." || seg == "..") return false;
+    for (const char ch : seg) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool isTrustedOwnerRepo(std::string_view ownerRepo,
                                const std::vector<std::string>& trustedPrefixes) {
-    const std::string lowOwner = toLowerAscii(ownerRepo);
+    // Strictly reject traversal/authority tricks like "ProGiple/../../attacker/evil".
+    if (ownerRepo.find("..") != std::string_view::npos ||
+        ownerRepo.find('@') != std::string_view::npos ||
+        ownerRepo.find('?') != std::string_view::npos ||
+        ownerRepo.find('#') != std::string_view::npos ||
+        ownerRepo.find('%') != std::string_view::npos ||
+        ownerRepo.find('\\') != std::string_view::npos) {
+        return false;
+    }
+    const size_t s1 = ownerRepo.find('/');
+    if (s1 == std::string_view::npos || s1 == 0) return false;
+    const std::string_view owner = ownerRepo.substr(0, s1);
+    const std::string_view rest = ownerRepo.substr(s1 + 1);
+    const size_t s2 = rest.find('/');
+    std::string_view repo = (s2 == std::string_view::npos) ? rest : rest.substr(0, s2);
+    if (repo.ends_with(".git")) repo.remove_suffix(4);
+    if (!isValidGitHubSegment(owner) || !isValidGitHubSegment(repo)) return false;
+
+    const std::string strictNorm = toLowerAscii(std::string(owner) + "/" + std::string(repo));
     for (const auto& pref : trustedPrefixes) {
         if (pref.empty()) continue;
         const std::string lowPref = toLowerAscii(pref);
         if (lowPref.back() == '/') {
-            if (lowOwner.starts_with(lowPref)) return true;
+            if (strictNorm.starts_with(lowPref)) return true;
         } else {
-            if (lowOwner == lowPref || lowOwner.starts_with(lowPref + "/")) return true;
+            if (strictNorm == lowPref || strictNorm.starts_with(lowPref + "/")) return true;
         }
     }
     return false;
@@ -465,8 +497,12 @@ inline PackageSpec parsePackageSpec(std::string_view raw,
 
     // 3. Direct Git/HTTPS/SSH URL: https://..., ssh://..., git@...
     if (base.starts_with("https://") || base.starts_with("ssh://") || base.starts_with("git@")) {
+        if (base.starts_with("ssh://-")) {
+            spec.isRemote = false;
+            return spec;
+        }
         spec.ref = ref;
-        spec.cacheKey = sanitizeCacheKey(base + (ref.empty() ? "" : "_" + ref));
+        spec.cacheKey = sanitizeCacheKey(base + (ref.empty() ? "" : "_" + ref)) + "_" + Sha256::hex(base + "@" + ref).substr(0, 12);
         if (auto cached = findInLocalRepo(base, ref, spec.cacheKey)) {
             spec.isRemote = false;
             spec.resolvedLocal = *cached;
@@ -504,7 +540,7 @@ inline PackageSpec parsePackageSpec(std::string_view raw,
             std::string hostBase = "https://github.com";
             for (const auto& repo : repositories) {
                 std::string norm = normalizeRepoBaseUrl(repo);
-                if (norm.starts_with("https://") || norm.starts_with("http://")) {
+                if (norm.starts_with("https://")) {
                     const size_t schemeEnd = norm.find("://");
                     const size_t pathSlash = norm.find('/', schemeEnd + 3);
                     if (pathSlash == std::string::npos) {
@@ -642,7 +678,7 @@ inline bool fetchRemotePackage(const PackageSpec& spec,
         if (!cloned) {
             std::filesystem::remove_all(pkgDir, ec);
             if (runProcessNoShell({"git", "-c", "protocol.file.allow=never", "clone", "--", spec.gitUrl, pkgDir.string()})) {
-                cloned = runProcessNoShell({"git", "-C", pkgDir.string(), "checkout", "--", spec.ref});
+                cloned = runProcessNoShell({"git", "-C", pkgDir.string(), "checkout", "--detach", spec.ref});
             }
         }
     }

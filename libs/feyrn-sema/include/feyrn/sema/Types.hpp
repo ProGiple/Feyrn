@@ -495,7 +495,9 @@ public:
         }
 
         if (t.kind == TypeKind::Nullable) {
-            return source == kNullType || isAssignable(t.inner, source);
+            if (source == kNullType) return true;
+            if (s.kind == TypeKind::Nullable) return isAssignable(t.inner, s.inner);
+            return isAssignable(t.inner, source);
         }
         if (t.kind == TypeKind::Exceptional) {
             return isAssignable(t.inner, source);
@@ -513,9 +515,6 @@ public:
             return s.kind == TypeKind::NonNull && isAssignable(t.inner, s.inner);
         }
         if (s.kind == TypeKind::NonNull) {
-            return isAssignable(target, s.inner);
-        }
-        if (s.kind == TypeKind::Nullable) {
             return isAssignable(target, s.inner);
         }
 

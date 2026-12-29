@@ -85,6 +85,7 @@ private:
                 if (eh.tryEnd < n)    isTarget[eh.tryEnd] = 1u;
             }
 
+            std::vector<uint32_t> staged = fn.code;
             std::vector<uint8_t> keep(n, 1u);
             bool dead = false;
             for (size_t i = 0; i < n; ++i) {
@@ -95,7 +96,7 @@ private:
                     continue;
                 }
 
-                const uint32_t inst = fn.code[i];
+                const uint32_t inst = staged[i];
                 const OpCode op = decodeOp(inst);
                 if (op == OpCode::Nop) {
                     keep[i] = 0u;
@@ -112,15 +113,15 @@ private:
                 } else if (op == OpCode::LoadI16 && i + 1 < n && !isTarget[i + 1]) {
                     const int16_t imm = decodeSBx(inst);
                     const uint8_t litReg = decodeA(inst);
-                    const uint32_t nextInst = fn.code[i + 1];
+                    const uint32_t nextInst = staged[i + 1];
                     const OpCode nextOp = decodeOp(nextInst);
                     if (imm >= -128 && imm <= 127 &&
                         (nextOp == OpCode::AddI64 || nextOp == OpCode::SubI64 ||
                          nextOp == OpCode::CmpLtI64 || nextOp == OpCode::CmpLeI64) &&
                         decodeC(nextInst) == litReg && decodeB(nextInst) != litReg) {
                         bool litDead = (decodeA(nextInst) == litReg);
-                        if (!litDead && i + 2 < n && !isTarget[i + 2]) {
-                            const uint32_t n2Inst = fn.code[i + 2];
+                        if (!litDead && litReg >= fn.paramSlots && i + 2 < n && !isTarget[i + 2]) {
+                            const uint32_t n2Inst = staged[i + 2];
                             const OpCode n2 = decodeOp(n2Inst);
                             if (n2 == OpCode::Ret) {
                                 const uint8_t retBase = decodeA(n2Inst);
@@ -134,8 +135,8 @@ private:
                             else if (nextOp == OpCode::CmpLtI64) immOp = OpCode::CmpLtI64Imm;
                             else if (nextOp == OpCode::CmpLeI64) immOp = OpCode::CmpLeI64Imm;
                             keep[i] = 0u;
-                            fn.code[i + 1] = encodeABC(immOp, decodeA(nextInst), decodeB(nextInst),
-                                                       static_cast<uint8_t>(static_cast<int8_t>(imm)));
+                            staged[i + 1] = encodeABC(immOp, decodeA(nextInst), decodeB(nextInst),
+                                                      static_cast<uint8_t>(static_cast<int8_t>(imm)));
                             changed = true;
                         }
                     }
@@ -143,6 +144,16 @@ private:
 
                 if (keep[i] && isUnconditionalTerminator(op)) {
                     dead = true;
+                }
+            }
+
+            // Never delete a targeted instruction if doing so would push its remap index to newCount (out of bounds).
+            for (size_t i = n; i > 0; --i) {
+                const size_t idx = i - 1;
+                if (keep[idx]) break;
+                if (isTarget[idx]) {
+                    keep[idx] = 1u;
+                    break;
                 }
             }
 
@@ -155,6 +166,7 @@ private:
             remap[n] = newCount;
 
             if (newCount == n) {
+                if (changed) fn.code = std::move(staged);
                 if (!changed) break;
                 continue;
             }
@@ -166,7 +178,7 @@ private:
 
             for (size_t i = 0; i < n; ++i) {
                 if (!keep[i]) continue;
-                uint32_t inst = fn.code[i];
+                uint32_t inst = staged[i];
                 const OpCode op = decodeOp(inst);
                 if (isJumpOp(op)) {
                     const int32_t oldTarget = static_cast<int32_t>(i) + 1 + static_cast<int32_t>(decodeSBx(inst));

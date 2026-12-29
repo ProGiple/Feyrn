@@ -534,6 +534,7 @@ public:
         }
         ownedHead_ = nullptr;
         liveOwnedCount_ = 0;
+        liveBytes_ = 0;
         slab_.releaseAllPages();
         grayStack_.clear();
         sweepCursor_ = nullptr;
@@ -555,15 +556,20 @@ public:
     size_t arenaChunkReuses() const noexcept { return mainArena_.arenaChunkReuses; }
     size_t slabAllocs() const noexcept { return slab_.slabAllocs(); }
     size_t slabPages() const noexcept { return slab_.pageCount(); }
+    void setMaxHeapBytes(size_t bytes) noexcept { maxHeapBytes_ = bytes; }
+    size_t maxHeapBytes() const noexcept { return maxHeapBytes_; }
+    size_t approxLiveBytes() const noexcept { return liveBytes_; }
     size_t gcCycles() const noexcept { return gcCycles_; }
     size_t gcObjectsCollected() const noexcept { return gcObjectsCollected_; }
 
 private:
     ObjectHeader* allocObjectSlabUnlocked(uint16_t classIdx, uint16_t totalSlots, HeapColor color) {
         const size_t bytes = sizeof(ObjectHeader) + static_cast<size_t>(totalSlots) * sizeof(uint64_t);
+        if (maxHeapBytes_ > 0 && liveBytes_ + bytes > maxHeapBytes_) return nullptr;
         uint8_t slabCls = kSlabClassNone;
         auto* raw = static_cast<ObjectHeader*>(slab_.alloc(bytes, slabCls));
         if (!raw) return nullptr;
+        liveBytes_ += bytes;
         raw->classIdx  = classIdx;
         raw->kind      = static_cast<uint8_t>(HeapKind::Object);
         raw->color     = static_cast<uint8_t>(color);
@@ -584,9 +590,11 @@ private:
     }
 
     ArrayHeader* allocArraySlabUnlocked(uint64_t length, uint64_t elemSlots, size_t bytes, uint8_t elemFlags, HeapColor color) {
+        if (maxHeapBytes_ > 0 && liveBytes_ + bytes > maxHeapBytes_) return nullptr;
         uint8_t slabCls = kSlabClassNone;
         auto* raw = static_cast<ArrayHeader*>(slab_.alloc(bytes, slabCls));
         if (!raw) return nullptr;
+        liveBytes_ += bytes;
         raw->header.kind      = static_cast<uint8_t>(HeapKind::Array);
         raw->header.color     = static_cast<uint8_t>(color);
         raw->header.flags     = elemFlags;
@@ -607,13 +615,26 @@ private:
         return raw;
     }
 
+    static size_t approxHeaderBytes(const ObjectHeader* hdr, const ir::BytecodeModule& mod) noexcept {
+        if (!hdr) return 0;
+        if (hdr->kind == static_cast<uint8_t>(HeapKind::Array)) {
+            const auto* arr = reinterpret_cast<const ArrayHeader*>(hdr);
+            return sizeof(ArrayHeader) + static_cast<size_t>(arr->length * arr->elemSlots) * sizeof(uint64_t);
+        }
+        if (hdr->classIdx < mod.classes.size()) {
+            return sizeof(ObjectHeader) + static_cast<size_t>(mod.classes[hdr->classIdx].totalSlots) * sizeof(uint64_t);
+        }
+        return sizeof(ObjectHeader);
+    }
+
     void writeBarrierUnlocked(ObjectHeader* container, ObjectHeader* newChild, ObjectHeader* oldChild) noexcept {
-        if (oldChild && oldChild->color == static_cast<uint8_t>(HeapColor::Safe) &&
+        if (oldChild && isLiveObjectPtrUnlocked(oldChild) &&
+            oldChild->color == static_cast<uint8_t>(HeapColor::Safe) &&
             oldChild->gcColor() == GcMarkColor::White) {
             shadeGray(oldChild);
         }
         if (container && container->gcColor() == GcMarkColor::Black &&
-            newChild &&
+            newChild && isLiveObjectPtrUnlocked(newChild) &&
             (newChild->color == static_cast<uint8_t>(HeapColor::Safe) || newChild->color == static_cast<uint8_t>(HeapColor::Owned)) &&
             newChild->gcColor() == GcMarkColor::White) {
             shadeGray(newChild);
@@ -664,6 +685,8 @@ private:
         hdr->setGcColor(GcMarkColor::White);
         unlinkNode(ownedHead_, hdr);
         --liveOwnedCount_;
+        const size_t freedBytes = approxHeaderBytes(hdr, mod);
+        liveBytes_ = (liveBytes_ > freedBytes) ? (liveBytes_ - freedBytes) : 0;
         const uint8_t sCls = hdr->slabClass;
         if ((hdr->flags & (kHdrFlagPrototype | kHdrFlagArgOrCall)) != 0 && onFreeCallback_) [[unlikely]] {
             onFreeCallback_(hdr);
@@ -896,6 +919,8 @@ private:
                 unlinkNode(gcHead_, obj);
                 --liveGcCount_;
                 ++gcObjectsCollected_;
+                const size_t freedBytes = approxHeaderBytes(obj, mod);
+                liveBytes_ = (liveBytes_ > freedBytes) ? (liveBytes_ - freedBytes) : 0;
                 const uint8_t sCls = obj->slabClass;
                 if ((obj->flags & (kHdrFlagPrototype | kHdrFlagArgOrCall)) != 0 && onFreeCallback_) [[unlikely]] {
                     onFreeCallback_(obj);
@@ -1049,6 +1074,8 @@ private:
     size_t liveOwnedCount_ = 0;
     size_t totalGcAllocs_ = 0;
     size_t totalOwnedAllocs_ = 0;
+    size_t maxHeapBytes_ = 0;
+    size_t liveBytes_ = 0;
 
     std::atomic<GcPhase> gcPhase_{GcPhase::Idle};
     size_t gcThreshold_ = kMinGcThreshold;

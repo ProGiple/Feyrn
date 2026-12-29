@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(feyrn VERSION 1.8.0 LANGUAGES CXX)
+project(feyrn VERSION 2.0.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 
@@ -91,7 +91,7 @@ endif()
 
 find_package(OpenSSL QUIET)
 if (OpenSSL_FOUND)
-    target_link_libraries(feyrn-vm PUBLIC OpenSSL::Crypto)
+    target_link_libraries(feyrn-vm PUBLIC OpenSSL::SSL OpenSSL::Crypto)
     target_compile_definitions(feyrn-vm PUBLIC FEYRN_HAVE_OPENSSL=1)
 endif()
 

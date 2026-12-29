@@ -81,6 +81,18 @@ public class IllegalStateException {
     }
 }
 
+/// Thrown when an array, string, or collection index is outside valid bounds.
+*no-gc
+public class IndexOutOfBoundsException {
+    parent this public RuntimeException;
+
+    constructor {
+        -arg msg: string = "IndexOutOfBoundsException";
+        -arg hintText: string = "";
+        construct RuntimeException <- msg, hintText;
+    }
+}
+
 /// Thrown when a phased object violates its expected `@Phase` state at runtime.
 *no-gc
 public class PhaseConflictException {

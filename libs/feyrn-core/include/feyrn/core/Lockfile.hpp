@@ -1,5 +1,7 @@
 #pragma once
 
+#include "feyrn/core/Sha256.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -70,23 +72,7 @@ inline std::string readGitHeadCommit(const std::filesystem::path& repoDir) {
 inline std::string computeFileFingerprint(const std::filesystem::path& p) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(p, ec)) {
-        std::ifstream in(p, std::ios::binary);
-        if (!in) return {};
-        uint64_t hash = 14695981039346656037ULL;
-        uint64_t size = 0;
-        char buf[4096];
-        while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
-            const std::streamsize n = in.gcount();
-            for (std::streamsize i = 0; i < n; ++i) {
-                hash ^= static_cast<uint8_t>(buf[i]);
-                hash *= 1099511628211ULL;
-            }
-            size += static_cast<uint64_t>(n);
-        }
-        std::ostringstream oss;
-        oss << "fnv1a64:" << std::hex << std::setfill('0') << std::setw(16) << hash
-            << std::dec << ":" << size;
-        return oss.str();
+        return Sha256::hexFile(p);
     }
     if (std::filesystem::is_directory(p, ec)) {
         const std::string commit = readGitHeadCommit(p);
@@ -94,6 +80,15 @@ inline std::string computeFileFingerprint(const std::filesystem::path& p) {
         return "local-dir";
     }
     return {};
+}
+
+inline std::string sanitizeLockValue(std::string_view v) {
+    std::string out;
+    out.reserve(v.size());
+    for (const char ch : v) {
+        if (ch != '\r' && ch != '\n') out.push_back(ch);
+    }
+    return out;
 }
 
 inline bool writeLockfile(const std::filesystem::path& path, const Lockfile& lock) {
@@ -113,11 +108,11 @@ inline bool writeLockfile(const std::filesystem::path& path, const Lockfile& loc
     out << "version = " << lock.version << "\n\n";
     for (const auto& e : sorted) {
         out << "[[package]]\n";
-        out << "spec = " << e.spec << "\n";
-        out << "source = " << e.source << "\n";
-        out << "ref = " << e.ref << "\n";
-        out << "commit = " << e.commit << "\n";
-        out << "scope = " << e.scope << "\n\n";
+        out << "spec = " << sanitizeLockValue(e.spec) << "\n";
+        out << "source = " << sanitizeLockValue(e.source) << "\n";
+        out << "ref = " << sanitizeLockValue(e.ref) << "\n";
+        out << "commit = " << sanitizeLockValue(e.commit) << "\n";
+        out << "scope = " << sanitizeLockValue(e.scope) << "\n\n";
     }
     return static_cast<bool>(out);
 }

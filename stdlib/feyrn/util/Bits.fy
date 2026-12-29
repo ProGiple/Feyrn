@@ -11,8 +11,8 @@ public class Bits {
         -arg width: int;
 
         if width <= 0 => return 0;
-        if width >= 31 => return -1;
-        return (1 << width) - 1;
+        if width >= 32 => return -1;
+        return ((1L << (width as long)) - 1L) as int;
     }
 
     /// Returns `0` or `1` for bit at `index` (LSB-first: index 0 is the least significant bit).

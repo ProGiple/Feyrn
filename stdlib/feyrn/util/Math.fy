@@ -66,6 +66,8 @@ public class Math {
         -arg a: double;
         -arg b: double;
 
+        if a != a => return a;
+        if b != b => return b;
         if a < b => return a;
         return b;
     }
@@ -94,6 +96,8 @@ public class Math {
         -arg a: double;
         -arg b: double;
 
+        if a != a => return a;
+        if b != b => return b;
         if a > b => return a;
         return b;
     }

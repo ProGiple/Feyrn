@@ -97,8 +97,21 @@ public class StringUtil {
         if n <= 1 => return s;
 
         scoped parts = new string[n];
-        for i in 0 ..< n => parts[i] = s.charAt <- (n - 1 - i);
-        return joinParts <- parts, n;
+        count: int = 0;
+        i: int = 0;
+        while i < n do {
+            b: int = (s.charCodeAt <- i) & 255;
+            seqLen: int = 1;
+            if b >= 240 && i + 4 <= n => seqLen = 4;
+            else-if b >= 224 && i + 3 <= n => seqLen = 3;
+            else-if b >= 192 && i + 2 <= n => seqLen = 2;
+            parts[count] = s.substring <- i, i + seqLen;
+            count += 1;
+            i += seqLen;
+        }
+        scoped rev = new string[count];
+        for j in 0 ..< count => rev[j] = parts[count - 1 - j];
+        return joinParts <- rev, count;
     }
 
     /// Left-pads `s` with `padChar` until its length reaches at least `width`.

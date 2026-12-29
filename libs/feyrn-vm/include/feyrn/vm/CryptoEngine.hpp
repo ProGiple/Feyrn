@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -128,13 +129,26 @@ inline void fillRandomBytes(uint8_t* out, size_t len) {
         if (done == len) return;
     }
 #endif
-    std::random_device rd;
-    for (size_t i = 0; i < len;) {
-        const uint32_t v = rd();
-        for (int b = 0; b < 4 && i < len; ++b, ++i) {
-            out[i] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
-        }
+    throw std::runtime_error("CSPRNG failure: unable to obtain cryptographically secure random bytes");
+}
+
+inline std::vector<uint8_t> fromHex(std::string_view hex) {
+    if (hex.size() % 2 != 0) return {};
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::vector<uint8_t> out;
+    out.reserve(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        const int hi = nibble(hex[i]);
+        const int lo = nibble(hex[i + 1]);
+        if (hi < 0 || lo < 0) return {};
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
     }
+    return out;
 }
 
 } // namespace detail
@@ -309,7 +323,9 @@ inline std::array<uint8_t, 32> sha256Raw(std::string_view data) {
 #ifdef FEYRN_HAVE_OPENSSL
     std::array<uint8_t, 32> out{};
     unsigned int outLen = 0;
-    EVP_Digest(data.data(), data.size(), out.data(), &outLen, EVP_sha256(), nullptr);
+    if (EVP_Digest(data.data(), data.size(), out.data(), &outLen, EVP_sha256(), nullptr) != 1 || outLen != 32) {
+        throw std::runtime_error("OpenSSL EVP_Digest(SHA-256) failed");
+    }
     return out;
 #else
     static constexpr uint32_t kK[64] = {
@@ -475,8 +491,10 @@ inline std::array<uint8_t, 32> hmacSha256Raw(std::string_view key, std::string_v
 #ifdef FEYRN_HAVE_OPENSSL
     std::array<uint8_t, 32> out{};
     unsigned int outLen = 0;
-    HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
-         reinterpret_cast<const unsigned char*>(msg.data()), msg.size(), out.data(), &outLen);
+    if (!HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+              reinterpret_cast<const unsigned char*>(msg.data()), msg.size(), out.data(), &outLen) || outLen != 32) {
+        throw std::runtime_error("OpenSSL HMAC(SHA-256) failed");
+    }
     return out;
 #else
     uint8_t kPad[64]{};
@@ -522,10 +540,13 @@ inline std::string pbkdf2Sha256Hex(std::string_view password,
     if (dkLen == 0 || dkLen > 128) dkLen = 32;
 #ifdef FEYRN_HAVE_OPENSSL
     std::vector<uint8_t> dk(dkLen);
-    PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
-                      reinterpret_cast<const unsigned char*>(salt.data()), static_cast<int>(salt.size()),
-                      static_cast<int>(iterations), EVP_sha256(),
-                      static_cast<int>(dkLen), dk.data());
+    if (PKCS5_PBKDF2_HMAC(password.data(), static_cast<int>(password.size()),
+                          reinterpret_cast<const unsigned char*>(salt.data()), static_cast<int>(salt.size()),
+                          static_cast<int>(iterations), EVP_sha256(),
+                          static_cast<int>(dkLen), dk.data()) != 1) {
+        detail::secureZero(dk.data(), dk.size());
+        throw std::runtime_error("OpenSSL PKCS5_PBKDF2_HMAC failed");
+    }
     std::string hex = detail::toHex(dk.data(), dk.size());
     detail::secureZero(dk.data(), dk.size());
     return hex;
@@ -902,7 +923,7 @@ inline std::string hashWithSalt(std::string_view password, int cost, const uint8
 
 } // namespace bcrypt_detail
 
-inline std::string bcryptHash(std::string_view password, int cost = 10) {
+inline std::string bcryptHash(std::string_view password, int cost = 12) {
 #ifdef FEYRN_HAVE_LIBCRYPT
     uint8_t salt[16]{};
 #ifdef FEYRN_HAVE_LIBSODIUM
@@ -966,6 +987,165 @@ inline bool bcryptVerify(std::string_view password, std::string_view hash) {
     const bool ok = (computed.size() == 60) && constantTimeEquals(computed.substr(7), hash.substr(7));
     detail::secureZero(computed.data(), computed.size());
     return ok;
+#endif
+}
+
+// -------------------- Argon2id (libsodium) --------------------
+
+inline std::string argon2idHash(std::string_view password) {
+#ifdef FEYRN_HAVE_LIBSODIUM
+    if (sodium_init() < 0) {
+        throw std::runtime_error("libsodium initialization failed");
+    }
+    char out[crypto_pwhash_STRBYTES]{};
+    if (crypto_pwhash_str(out, password.data(), password.size(),
+                          crypto_pwhash_OPSLIMIT_INTERACTIVE,
+                          crypto_pwhash_MEMLIMIT_INTERACTIVE) != 0) {
+        detail::secureZero(out, sizeof(out));
+        throw std::runtime_error("Argon2id hashing failed (out of memory?)");
+    }
+    std::string res(out);
+    detail::secureZero(out, sizeof(out));
+    return res;
+#else
+    (void)password;
+    throw std::runtime_error("Argon2id requires Feyrn built with libsodium");
+#endif
+}
+
+inline bool argon2idVerify(std::string_view password, std::string_view hash) {
+#ifdef FEYRN_HAVE_LIBSODIUM
+    if (sodium_init() < 0) return false;
+    if (hash.empty() || hash.size() >= crypto_pwhash_STRBYTES) return false;
+    std::string h(hash);
+    const int rc = crypto_pwhash_str_verify(h.c_str(), password.data(), password.size());
+    detail::secureZero(h.data(), h.size());
+    return rc == 0;
+#else
+    (void)password;
+    (void)hash;
+    return false;
+#endif
+}
+
+// -------------------- AEAD AES-256-GCM (OpenSSL) --------------------
+// Format: hex(12-byte IV || ciphertext || 16-byte GCM tag)
+
+inline std::string aes256GcmEncryptHex(std::string_view keyHex,
+                                      std::string_view plaintext,
+                                      std::string_view aad = {}) {
+#ifdef FEYRN_HAVE_OPENSSL
+    auto key = detail::fromHex(keyHex);
+    if (key.size() != 32) {
+        detail::secureZero(key.data(), key.size());
+        throw std::runtime_error("AES-256-GCM requires a 32-byte (64 hex chars) key");
+    }
+    uint8_t iv[12]{};
+    detail::fillRandomBytes(iv, sizeof(iv));
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        detail::secureZero(key.data(), key.size());
+        throw std::runtime_error("EVP_CIPHER_CTX_new failed");
+    }
+    std::vector<uint8_t> out(12 + plaintext.size() + 16);
+    std::memcpy(out.data(), iv, 12);
+    int len = 0;
+    int ctLen = 0;
+    bool ok = (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1) &&
+              (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1) &&
+              (EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(), iv) == 1);
+    if (ok && !aad.empty()) {
+        ok = (EVP_EncryptUpdate(ctx, nullptr, &len,
+                                reinterpret_cast<const unsigned char*>(aad.data()),
+                                static_cast<int>(aad.size())) == 1);
+    }
+    if (ok && !plaintext.empty()) {
+        ok = (EVP_EncryptUpdate(ctx, out.data() + 12, &len,
+                                reinterpret_cast<const unsigned char*>(plaintext.data()),
+                                static_cast<int>(plaintext.size())) == 1);
+        ctLen = len;
+    }
+    if (ok) {
+        ok = (EVP_EncryptFinal_ex(ctx, out.data() + 12 + ctLen, &len) == 1);
+        ctLen += len;
+    }
+    if (ok) {
+        ok = (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out.data() + 12 + ctLen) == 1);
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    detail::secureZero(key.data(), key.size());
+    if (!ok) {
+        detail::secureZero(out.data(), out.size());
+        throw std::runtime_error("AES-256-GCM encryption failed");
+    }
+    out.resize(12 + static_cast<size_t>(ctLen) + 16);
+    return detail::toHex(out.data(), out.size());
+#else
+    (void)keyHex; (void)plaintext; (void)aad;
+    throw std::runtime_error("AES-256-GCM requires Feyrn built with OpenSSL");
+#endif
+}
+
+inline bool aes256GcmDecryptHex(std::string_view keyHex,
+                                std::string_view combinedHex,
+                                std::string_view aad,
+                                std::string& outPlaintext) {
+    outPlaintext.clear();
+#ifdef FEYRN_HAVE_OPENSSL
+    auto key = detail::fromHex(keyHex);
+    if (key.size() != 32) {
+        detail::secureZero(key.data(), key.size());
+        return false;
+    }
+    auto raw = detail::fromHex(combinedHex);
+    if (raw.size() < 12 + 16) {
+        detail::secureZero(key.data(), key.size());
+        return false;
+    }
+    const uint8_t* iv = raw.data();
+    const size_t ctLen = raw.size() - 12 - 16;
+    const uint8_t* ct = raw.data() + 12;
+    const uint8_t* tag = raw.data() + 12 + ctLen;
+
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        detail::secureZero(key.data(), key.size());
+        return false;
+    }
+    std::vector<uint8_t> pt(ctLen);
+    int len = 0;
+    int ptLen = 0;
+    bool ok = (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1) &&
+              (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1) &&
+              (EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(), iv) == 1);
+    if (ok && !aad.empty()) {
+        ok = (EVP_DecryptUpdate(ctx, nullptr, &len,
+                                reinterpret_cast<const unsigned char*>(aad.data()),
+                                static_cast<int>(aad.size())) == 1);
+    }
+    if (ok && ctLen > 0) {
+        ok = (EVP_DecryptUpdate(ctx, pt.data(), &len, ct, static_cast<int>(ctLen)) == 1);
+        ptLen = len;
+    }
+    if (ok) {
+        ok = (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, const_cast<uint8_t*>(tag)) == 1);
+    }
+    if (ok) {
+        ok = (EVP_DecryptFinal_ex(ctx, pt.data() + ptLen, &len) == 1);
+        ptLen += len;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    detail::secureZero(key.data(), key.size());
+    if (!ok) {
+        detail::secureZero(pt.data(), pt.size());
+        return false;
+    }
+    outPlaintext.assign(reinterpret_cast<const char*>(pt.data()), static_cast<size_t>(ptLen));
+    detail::secureZero(pt.data(), pt.size());
+    return true;
+#else
+    (void)keyHex; (void)combinedHex; (void)aad;
+    return false;
 #endif
 }
 

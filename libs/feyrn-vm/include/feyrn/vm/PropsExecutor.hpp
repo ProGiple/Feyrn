@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <string_view>
@@ -26,6 +28,7 @@ namespace feyrn::vm {
 struct PropsExecOptions {
     core::TargetSpec target = core::TargetSpec::host();
     size_t initialGcThreshold = 128;
+    bool allowUnsafeProps = false;
 };
 
 namespace props_detail {
@@ -285,7 +288,7 @@ inline std::string inferListPropTypeFromBody(const frontend::MethodDecl& m) {
     return hint.empty() ? "string[]" : hint;
 }
 
-inline frontend::TypeRef makeSimpleTypeRef(std::string_view typeStr, std::vector<std::string>& storage) {
+inline frontend::TypeRef makeSimpleTypeRef(std::string_view typeStr, std::deque<std::string>& storage) {
     frontend::TypeRef tr;
     std::string s(typeStr);
     if (s.ends_with("[]")) {
@@ -297,14 +300,17 @@ inline frontend::TypeRef makeSimpleTypeRef(std::string_view typeStr, std::vector
     return tr;
 }
 
-inline std::string emitCallForProp(std::string_view propObj,
+inline std::string emitCallForProp(size_t classIdx,
+                                   std::string_view propObj,
                                    const std::string& propName,
                                    bool isOutParam,
                                    const std::string& outParamType,
-                                   const std::string& retTypeStr) {
+                                   const std::string& retTypeStr,
+                                   const std::string& nonce) {
+    const std::string pfx = "__KPROP_" + nonce + "_";
     std::string code;
     if (isOutParam) {
-        const std::string varName = "__v_" + propName;
+        const std::string varName = "__v_c" + std::to_string(classIdx) + "_" + propName;
         std::string initExpr = "null";
         if (outParamType == "string") initExpr = "\"\"";
         else if (outParamType == "bool") initExpr = "false";
@@ -313,29 +319,29 @@ inline std::string emitCallForProp(std::string_view propObj,
         code += "        " + varName + ": " + outParamType + " = " + initExpr + ";\n";
         code += "        " + std::string(propObj) + "." + propName + " <- " + varName + ";\n";
         if (isKnownListProp(propName)) {
-            code += "        emitList_" + propName + " <- " + varName + ";\n";
+            code += "        emitList_c" + std::to_string(classIdx) + "_" + propName + " <- " + varName + ";\n";
         } else {
-            code += "        Console.log <- \"__KPROP__:" + propName + "=\" + " + varName + ";\n";
+            code += "        Console.log <- \"" + pfx + ":" + propName + "=\" + " + varName + ";\n";
         }
         return code;
     }
 
     if (isKnownListProp(propName)) {
         if (retTypeStr == "string") {
-            code += "        Console.log <- \"__KPROP_ITEM__:" + propName + "=\" + " +
+            code += "        Console.log <- \"" + pfx + "ITEM:" + propName + "=\" + " +
                     std::string(propObj) + "." + propName + ";\n";
         } else if (retTypeStr == "Dependency") {
-            code += "        __d_" + propName + ": Dependency = " + std::string(propObj) + "." + propName + ";\n";
-            code += "        emitDep <- \"" + propName + "\", __d_" + propName + ";\n";
+            code += "        __d_c" + std::to_string(classIdx) + "_" + propName + ": Dependency = " + std::string(propObj) + "." + propName + ";\n";
+            code += "        emitDep <- \"" + propName + "\", __d_c" + std::to_string(classIdx) + "_" + propName + ";\n";
         } else if (retTypeStr == "Plugin") {
-            code += "        __pl_" + propName + ": Plugin = " + std::string(propObj) + "." + propName + ";\n";
-            code += "        emitPlugin <- \"" + propName + "\", __pl_" + propName + ";\n";
+            code += "        __pl_c" + std::to_string(classIdx) + "_" + propName + ": Plugin = " + std::string(propObj) + "." + propName + ";\n";
+            code += "        emitPlugin <- \"" + propName + "\", __pl_c" + std::to_string(classIdx) + "_" + propName + ";\n";
         } else if (retTypeStr == "Repository") {
-            code += "        __rp_" + propName + ": Repository = " + std::string(propObj) + "." + propName + ";\n";
-            code += "        emitRepo <- \"" + propName + "\", __rp_" + propName + ";\n";
+            code += "        __rp_c" + std::to_string(classIdx) + "_" + propName + ": Repository = " + std::string(propObj) + "." + propName + ";\n";
+            code += "        emitRepo <- \"" + propName + "\", __rp_c" + std::to_string(classIdx) + "_" + propName + ";\n";
         } else if (retTypeStr == "NativeLib") {
-            code += "        __nl_" + propName + ": NativeLib = " + std::string(propObj) + "." + propName + ";\n";
-            code += "        emitNative <- \"" + propName + "\", __nl_" + propName + ";\n";
+            code += "        __nl_c" + std::to_string(classIdx) + "_" + propName + ": NativeLib = " + std::string(propObj) + "." + propName + ";\n";
+            code += "        emitNative <- \"" + propName + "\", __nl_c" + std::to_string(classIdx) + "_" + propName + ";\n";
         } else if (retTypeStr == "Dependency[]") {
             code += "        for __it in " + std::string(propObj) + "." + propName + " => emitDep <- \"" + propName + "\", __it;\n";
         } else if (retTypeStr == "Plugin[]") {
@@ -347,19 +353,20 @@ inline std::string emitCallForProp(std::string_view propObj,
         } else {
             // string[] or ArrayList<string>
             code += "        for __it in " + std::string(propObj) + "." + propName +
-                    " => Console.log <- \"__KPROP_ITEM__:" + propName + "=\" + __it;\n";
+                    " => Console.log <- \"" + pfx + "ITEM:" + propName + "=\" + __it;\n";
         }
         return code;
     }
 
-    code += "        Console.log <- \"__KPROP__:" + propName + "=\" + " +
+    code += "        Console.log <- \"" + pfx + ":" + propName + "=\" + " +
             std::string(propObj) + "." + propName + ";\n";
     return code;
 }
 
 inline void applyPropOutput(const std::vector<std::string>& lines,
                             const std::unordered_set<std::string>& executedListProps,
-                            core::ProjectProps& props) {
+                            core::ProjectProps& props,
+                            const std::string& nonce) {
     // Clear list props that were dynamically executed so partial static extraction doesn't duplicate items.
     for (const auto& name : executedListProps) {
         if (name == "depends") props.depends.clear();
@@ -407,9 +414,16 @@ inline void applyPropOutput(const std::vector<std::string>& lines,
         }
     };
 
+    const std::string pfxScalar = "__KPROP_" + nonce + "_:";
+    const std::string pfxItem   = "__KPROP_" + nonce + "_ITEM:";
+    const std::string pfxDep    = "__KPROP_" + nonce + "_DEP:";
+    const std::string pfxPlug   = "__KPROP_" + nonce + "_PLUG:";
+    const std::string pfxRepo   = "__KPROP_" + nonce + "_REPO:";
+    const std::string pfxNative = "__KPROP_" + nonce + "_NATIVE:";
+
     for (const auto& line : lines) {
-        if (line.starts_with("__KPROP__:")) {
-            const std::string_view rest = std::string_view(line).substr(10);
+        if (line.starts_with(pfxScalar)) {
+            const std::string_view rest = std::string_view(line).substr(pfxScalar.size());
             const size_t eq = rest.find('=');
             if (eq == std::string_view::npos) continue;
             const std::string_view key = rest.substr(0, eq);
@@ -454,8 +468,8 @@ inline void applyPropOutput(const std::vector<std::string>& lines,
                 else if (up.find("AOT") != std::string::npos) props.targetMode = core::TargetMode::AOT;
                 else if (up.find("VM") != std::string::npos) props.targetMode = core::TargetMode::VM;
             }
-        } else if (line.starts_with("__KPROP_ITEM__:")) {
-            const std::string_view rest = std::string_view(line).substr(15);
+        } else if (line.starts_with(pfxItem)) {
+            const std::string_view rest = std::string_view(line).substr(pfxItem.size());
             const size_t eq = rest.find('=');
             if (eq == std::string_view::npos) continue;
             const std::string_view key = rest.substr(0, eq);
@@ -479,8 +493,8 @@ inline void applyPropOutput(const std::vector<std::string>& lines,
                 e.scope = defaultScopeForProp(key);
                 pushDepEntry(props, e);
             }
-        } else if (line.starts_with("__KPROP_DEP__:")) {
-            const std::string_view rest = std::string_view(line).substr(14);
+        } else if (line.starts_with(pfxDep)) {
+            const std::string_view rest = std::string_view(line).substr(pfxDep.size());
             const size_t eq = rest.find('=');
             if (eq == std::string_view::npos) continue;
             const std::string_view key = rest.substr(0, eq);
@@ -509,8 +523,8 @@ inline void applyPropOutput(const std::vector<std::string>& lines,
                 e.path += "@" + e.version;
             }
             if (!e.path.empty()) pushDepEntry(props, e);
-        } else if (line.starts_with("__KPROP_PLUG__:")) {
-            const std::string_view rest = std::string_view(line).substr(15);
+        } else if (line.starts_with(pfxPlug)) {
+            const std::string_view rest = std::string_view(line).substr(pfxPlug.size());
             const size_t eq = rest.find('=');
             if (eq == std::string_view::npos) continue;
             const auto f = splitPipeFields(rest.substr(eq + 1));
@@ -526,14 +540,14 @@ inline void applyPropOutput(const std::vector<std::string>& lines,
                 else if (!e.version.empty()) e.path += "@" + e.version;
             }
             if (!e.path.empty()) pushDepEntry(props, e);
-        } else if (line.starts_with("__KPROP_REPO__:")) {
-            const std::string_view rest = std::string_view(line).substr(15);
+        } else if (line.starts_with(pfxRepo)) {
+            const std::string_view rest = std::string_view(line).substr(pfxRepo.size());
             const size_t eq = rest.find('=');
             if (eq == std::string_view::npos) continue;
             const std::string val(rest.substr(eq + 1));
             if (!val.empty()) props.repositories.push_back(val);
-        } else if (line.starts_with("__KPROP_NATIVE__:")) {
-            const std::string_view rest = std::string_view(line).substr(17);
+        } else if (line.starts_with(pfxNative)) {
+            const std::string_view rest = std::string_view(line).substr(pfxNative.size());
             const size_t eq = rest.find('=');
             if (eq == std::string_view::npos) continue;
             const std::string val(rest.substr(eq + 1));
@@ -570,11 +584,16 @@ inline bool executeProps(const std::vector<const frontend::Program*>& coreProgra
     }
     if (found.empty() || !anyDynamic) return true;
 
-    std::vector<std::string> strPool;
-    strPool.reserve(64);
+    std::deque<std::string> strPool;
     std::vector<frontend::Program> syntheticPrograms;
     syntheticPrograms.reserve(found.size());
     std::unordered_set<std::string> executedListProps;
+
+    std::random_device rd;
+    const uint64_t n1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    const uint64_t n2 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    const std::string nonce = std::to_string(n1 ^ (n2 * 0x9e3779b97f4a7c15ull));
+    const std::string pfx = "__KPROP_" + nonce + "_";
 
     std::string driverSrc;
     driverSrc += "class __FeyrnPropsDriver {\n";
@@ -582,23 +601,23 @@ inline bool executeProps(const std::vector<const frontend::Program*>& coreProgra
     driverSrc += "        -arg key: string;\n";
     driverSrc += "        -arg d: Dependency;\n";
     driverSrc += "        sep: string = \"\\x1f\";\n";
-    driverSrc += "        Console.log <- \"__KPROP_DEP__:\" + key + \"=\" + d.path + sep + d.url + sep + d.ref + sep + d.subpath + sep + d.scope.name + sep + d.transitive + sep + d.optional + sep + d.version + sep + d.exclude;\n";
+    driverSrc += "        Console.log <- \"" + pfx + "DEP:\" + key + \"=\" + d.path + sep + d.url + sep + d.ref + sep + d.subpath + sep + d.scope.name + sep + d.transitive + sep + d.optional + sep + d.version + sep + d.exclude;\n";
     driverSrc += "    }\n";
     driverSrc += "    emitPlugin {\n";
     driverSrc += "        -arg key: string;\n";
     driverSrc += "        -arg p: Plugin;\n";
     driverSrc += "        sep: string = \"\\x1f\";\n";
-    driverSrc += "        Console.log <- \"__KPROP_PLUG__:\" + key + \"=\" + p.path + sep + p.url + sep + p.ref + sep + p.version + sep + p.enabled;\n";
+    driverSrc += "        Console.log <- \"" + pfx + "PLUG:\" + key + \"=\" + p.path + sep + p.url + sep + p.ref + sep + p.version + sep + p.enabled;\n";
     driverSrc += "    }\n";
     driverSrc += "    emitRepo {\n";
     driverSrc += "        -arg key: string;\n";
     driverSrc += "        -arg r: Repository;\n";
-    driverSrc += "        Console.log <- \"__KPROP_REPO__:\" + key + \"=\" + r.url;\n";
+    driverSrc += "        Console.log <- \"" + pfx + "REPO:\" + key + \"=\" + r.url;\n";
     driverSrc += "    }\n";
     driverSrc += "    emitNative {\n";
     driverSrc += "        -arg key: string;\n";
     driverSrc += "        -arg n: NativeLib;\n";
-    driverSrc += "        Console.log <- \"__KPROP_NATIVE__:\" + key + \"=\" + n.path;\n";
+    driverSrc += "        Console.log <- \"" + pfx + "NATIVE:\" + key + \"=\" + n.path;\n";
     driverSrc += "    }\n";
 
     std::string mainBody;
@@ -661,7 +680,7 @@ inline bool executeProps(const std::vector<const frontend::Program*>& coreProgra
                 outParamType = std::string(pt.name) + (pt.isArray ? "[]" : "");
                 if (props_detail::isKnownListProp(propName)) {
                     executedListProps.insert(propName);
-                    extraListEmitters += "    emitList_" + propName + " {\n";
+                    extraListEmitters += "    emitList_c" + std::to_string(ci) + "_" + propName + " {\n";
                     extraListEmitters += "        -arg v: " + outParamType + ";\n";
                     if (outParamType == "Dependency[]") {
                         extraListEmitters += "        for __it in v => emitDep <- \"" + propName + "\", __it;\n";
@@ -672,9 +691,9 @@ inline bool executeProps(const std::vector<const frontend::Program*>& coreProgra
                     } else if (outParamType == "NativeLib[]") {
                         extraListEmitters += "        for __it in v => emitNative <- \"" + propName + "\", __it;\n";
                     } else if (outParamType == "string") {
-                        extraListEmitters += "        Console.log <- \"__KPROP_ITEM__:" + propName + "=\" + v;\n";
+                        extraListEmitters += "        Console.log <- \"" + pfx + "ITEM:" + propName + "=\" + v;\n";
                     } else {
-                        extraListEmitters += "        for __it in v => Console.log <- \"__KPROP_ITEM__:" + propName + "=\" + __it;\n";
+                        extraListEmitters += "        for __it in v => Console.log <- \"" + pfx + "ITEM:" + propName + "=\" + __it;\n";
                     }
                     extraListEmitters += "    }\n";
                 }
@@ -697,13 +716,13 @@ inline bool executeProps(const std::vector<const frontend::Program*>& coreProgra
                 }
             }
 
-            mainBody += props_detail::emitCallForProp("__p" + std::to_string(ci), propName,
-                                                      isOutParam, outParamType, retTypeStr);
+            mainBody += props_detail::emitCallForProp(ci, "__p" + std::to_string(ci), propName,
+                                                      isOutParam, outParamType, retTypeStr, nonce);
             cls.methods.push_back(std::move(nm));
         }
 
         auto decl = std::make_unique<frontend::Decl>();
-        decl->span = srcCls.methods.empty() ? core::Span{} : srcCls.methods.front().body->span;
+        decl->span = (srcCls.methods.empty() || !srcCls.methods.front().body) ? core::Span{} : srcCls.methods.front().body->span;
         decl->node = std::move(cls);
         synProg.declarations.push_back(std::move(decl));
         syntheticPrograms.push_back(std::move(synProg));
@@ -764,13 +783,14 @@ inline bool executeProps(const std::vector<const frontend::Program*>& coreProgra
     cfg.stdoutStream = nullptr;
     cfg.initialGcThreshold = options.initialGcThreshold;
     cfg.target = options.target;
+    cfg.sandbox = options.allowUnsafeProps ? VmSandboxPolicy{} : VmSandboxPolicy::strictProps();
     const VmResult res = vm.execute(compRes.module, "__FeyrnPropsDriver::main", cfg);
     if (!res.ok) {
         if (outError) *outError = "props.fy runtime error: " + res.error;
         return false;
     }
 
-    props_detail::applyPropOutput(res.output, executedListProps, props);
+    props_detail::applyPropOutput(res.output, executedListProps, props, nonce);
     return true;
 }
 

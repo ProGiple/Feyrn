@@ -78,6 +78,8 @@ bool collectReachableFunctions(const ir::BytecodeModule& mod,
         outOrder.push_back(idx);
         const auto& fn = mod.functions[idx];
         const size_t codeLen = fn.code.size();
+        if (codeLen == 0 || fn.maxRegs == 0) return false;
+        const auto checkReg = [&](uint8_t r) { return r < fn.maxRegs; };
         for (size_t ip = 0; ip < codeLen; ++ip) {
             const uint32_t inst = fn.code[ip];
             const ir::OpCode op = ir::decodeOp(inst);
@@ -85,19 +87,62 @@ bool collectReachableFunctions(const ir::BytecodeModule& mod,
             const uint8_t a = ir::decodeA(inst);
             const uint8_t b = ir::decodeB(inst);
             const uint8_t c = ir::decodeC(inst);
-            if (op == ir::OpCode::LoadKI64) {
-                if (ir::decodeBx(inst) >= mod.constants.ints.size()) return false;
-            } else if (op == ir::OpCode::MovN) {
-                if (c > 0 && (static_cast<uint16_t>(a) + c > fn.maxRegs || static_cast<uint16_t>(b) + c > fn.maxRegs)) return false;
-            } else if (op == ir::OpCode::Jmp || op == ir::OpCode::JmpIfFalse || op == ir::OpCode::JmpIfTrue) {
-                const ptrdiff_t target = static_cast<ptrdiff_t>(ip + 1) + ir::decodeSBx(inst);
-                if (target < 0 || static_cast<size_t>(target) > codeLen) return false;
-            } else if (op == ir::OpCode::Call) {
-                const uint16_t calleeIdx = ir::decodeBx(inst);
-                if (calleeIdx >= mod.functions.size()) return false;
-                if (visited.insert(calleeIdx).second) {
-                    q.push(calleeIdx);
+            if (op == ir::OpCode::Nop) continue;
+            if (!checkReg(a)) return false;
+            switch (op) {
+                case ir::OpCode::LoadKI64:
+                    if (ir::decodeBx(inst) >= mod.constants.ints.size()) return false;
+                    break;
+                case ir::OpCode::Mov:
+                case ir::OpCode::NegI64:
+                case ir::OpCode::NotBool:
+                case ir::OpCode::AddI64Imm:
+                case ir::OpCode::SubI64Imm:
+                case ir::OpCode::CmpLtI64Imm:
+                case ir::OpCode::CmpLeI64Imm:
+                    if (!checkReg(b)) return false;
+                    break;
+                case ir::OpCode::AddI64:
+                case ir::OpCode::SubI64:
+                case ir::OpCode::MulI64:
+                case ir::OpCode::DivI64:
+                case ir::OpCode::ModI64:
+                case ir::OpCode::PowI64:
+                case ir::OpCode::BandI64:
+                case ir::OpCode::BorI64:
+                case ir::OpCode::ShlI64:
+                case ir::OpCode::ShrI64:
+                case ir::OpCode::CmpEqI64:
+                case ir::OpCode::CmpNeI64:
+                case ir::OpCode::CmpLtI64:
+                case ir::OpCode::CmpLeI64:
+                case ir::OpCode::CmpGtI64:
+                case ir::OpCode::CmpGeI64:
+                    if (!checkReg(b) || !checkReg(c)) return false;
+                    break;
+                case ir::OpCode::MovN:
+                    if (c > 0 && (static_cast<uint16_t>(a) + c > fn.maxRegs || static_cast<uint16_t>(b) + c > fn.maxRegs)) return false;
+                    break;
+                case ir::OpCode::Ret:
+                    if (b > 0 && (static_cast<uint16_t>(a) + b > fn.maxRegs || b > fn.maxRegs)) return false;
+                    break;
+                case ir::OpCode::Jmp:
+                case ir::OpCode::JmpIfFalse:
+                case ir::OpCode::JmpIfTrue: {
+                    const ptrdiff_t target = static_cast<ptrdiff_t>(ip + 1) + ir::decodeSBx(inst);
+                    if (target < 0 || static_cast<size_t>(target) > codeLen) return false;
+                    break;
                 }
+                case ir::OpCode::Call: {
+                    const uint16_t calleeIdx = ir::decodeBx(inst);
+                    if (calleeIdx >= mod.functions.size()) return false;
+                    if (visited.insert(calleeIdx).second) {
+                        q.push(calleeIdx);
+                    }
+                    break;
+                }
+                default:
+                    break;
             }
         }
     }
@@ -222,10 +267,12 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
         std::vector<RelCallPatch> relCallPatches;
 
         em.emit8(0x53);
+        em.emit8(0x41); em.emit8(0x55); // push r13 (call depth counter)
         em.emit8(0x41); em.emit8(0x56);
         em.emit8(0x41); em.emit8(0x57);
         em.emit8(0x48); em.emit8(0x89); em.emit8(0xFB);
         em.emit8(0x49); em.emit8(0x89); em.emit8(0xF7);
+        em.emit8(0x45); em.emit8(0x31); em.emit8(0xED); // xor r13d, r13d
         em.emit8(0x45); em.emit8(0x31); em.emit8(0xF6);
         em.emit8(0xE8);
         relCallPatches.push_back({em.buf.size(), funcs.front()});
@@ -233,10 +280,14 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
         em.emit8(0x4C); em.emit8(0x89); em.emit8(0xF0);
         em.emit8(0x41); em.emit8(0x5F);
         em.emit8(0x41); em.emit8(0x5E);
+        em.emit8(0x41); em.emit8(0x5D); // pop r13
         em.emit8(0x5B);
         em.emit8(0xC3);
 
+        static constexpr size_t kMaxJitCodeBytes = 64ull * 1024ull * 1024ull;
+        bool codeTooLarge = false;
         for (const uint16_t fIdx : funcs) {
+            if (em.buf.size() > kMaxJitCodeBytes) { codeTooLarge = true; break; }
             funcOffsets[fIdx] = em.buf.size();
             const auto& fn = mod.functions[fIdx];
             const size_t codeLen = fn.code.size();
@@ -447,9 +498,16 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
                         em.emit8(0x76); em.emit8(0x0B);
                         em.emit8(0x41); em.emit8(0xBE); em.emit32(2);
                         em.emit8(0xE9); jumpPatches.push_back({em.buf.size(), codeLen}); em.emit32(0);
+                        // Call depth guard (<= 4096)
+                        em.emit8(0x49); em.emit8(0x81); em.emit8(0xFD); em.emit32(4096); // cmp r13, 4096
+                        em.emit8(0x72); em.emit8(0x0B); // jb +11
+                        em.emit8(0x41); em.emit8(0xBE); em.emit32(2); // mov r14d, 2
+                        em.emit8(0xE9); jumpPatches.push_back({em.buf.size(), codeLen}); em.emit32(0);
+                        em.emit8(0x49); em.emit8(0xFF); em.emit8(0xC5); // inc r13
                         em.emit8(0xE8);
                         relCallPatches.push_back({em.buf.size(), bx});
                         em.emit32(0);
+                        em.emit8(0x49); em.emit8(0xFF); em.emit8(0xCD); // dec r13
                         em.emit8(0x45); em.emit8(0x85); em.emit8(0xF6);
                         em.emit8(0x0F); em.emit8(0x85); jumpPatches.push_back({em.buf.size(), codeLen}); em.emit32(0);
                         break;
@@ -492,7 +550,7 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
         }
 
         const size_t codeSize = em.buf.size();
-        if (core::TargetSpec::host().supportsJit()) {
+        if (!codeTooLarge && codeSize <= kMaxJitCodeBytes && core::TargetSpec::host().supportsJit()) {
             if (void* mem = core::platform::allocExecMem(codeSize)) {
                 for (const auto& cp : relCallPatches) {
                     const int32_t rel = static_cast<int32_t>(

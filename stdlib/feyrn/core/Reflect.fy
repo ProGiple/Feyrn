@@ -54,6 +54,7 @@ public enum ProgramRequest {
 public contract Mark {}
 
 /// Shared read-only reflection base contract for both compile-time `CompileTarget` and runtime reflection targets.
+*no-gc
 public contract ReflectTarget {
     embody name (string);
     embody markCount (int);
@@ -76,6 +77,7 @@ public contract ReflectTarget {
 }
 
 /// Shared read-only metadata contract describing a method parameter (`type`, `memoryColor`, `isLink`, `isProvided`).
+*no-gc
 public contract ParamMeta {
     contract this public ReflectTarget;
 
@@ -89,6 +91,7 @@ public contract ParamMeta {
 }
 
 /// Shared read-only metadata contract describing a class or frame field (`type`, `access`, `memoryColor`, `isChain`).
+*no-gc
 public contract FieldMeta {
     contract this public ReflectTarget;
 
@@ -105,6 +108,7 @@ public contract FieldMeta {
 }
 
 /// Shared read-only metadata contract describing a method signature (`returnType`, `params`, `access`, `isLazy`).
+*no-gc
 public contract MethodMeta {
     contract this public ReflectTarget;
 
@@ -126,6 +130,7 @@ public contract MethodMeta {
 }
 
 /// Shared read-only metadata contract describing a type (`fqn`, `fields`, `methods`, `isClass`, `isFrame`, `isContract`, `isUnion`).
+*no-gc
 public contract TypeMeta {
     contract this public ReflectTarget;
 
@@ -248,6 +253,8 @@ public lock class RuntimeMethod {
     public override isLazy (bool) => false;
     public override isConstructor (bool) => false;
     public override isDestructor (bool) => false;
+    public isGeneric (bool) => false;
+    public typeArguments (Class<any>[]) => [];
     public newInstance (any?) { -arg args: any[]; return null; }
     public invoke (any?) { -arg target: any?; -arg args: any[] = []; return null; }
     public invokeStr (any?) { -arg target: any?; -arg arg0: string; return null; }
@@ -327,6 +334,7 @@ public lock class Class<T> {
     public permittedSubclasses (Class<any>[]) => [];
     public typeArguments (Class<any>[]) => [];
     public rawType (Class<any>) => this;
+    public isGeneric (bool) => false;
     public declaredFields (RuntimeField[]) => [];
     public declaredMethods (RuntimeMethod[]) => [];
     public declaredConstructors (RuntimeMethod[]) => [];
@@ -358,6 +366,13 @@ public lock class Arg {
     public asString (string) => "";
     public asObject (any?) => null;
     public toString (string) => "null";
+    public name (string) => "";
+    public index (int) => -1;
+    public param (RuntimeParam?) => null;
+    public isLock (bool) => false;
+    public isLink (bool) => false;
+    public hasMark (bool) { -arg markName: string; return false; }
+    public getMark (Mark?) { -arg markName: string; return null; }
 }
 
 /// Describes a single intercepted method invocation on a `Prototype`.
@@ -369,6 +384,14 @@ public lock class MethodCall {
     public arg (Arg?) {
         -arg index: int;
         return null;
+    }
+    public arg (Arg?) {
+        -arg name: string;
+        return null;
+    }
+    public hasArg (bool) {
+        -arg name: string;
+        return false;
     }
     public target (any?) => null;
     public proxy (any?) => null;

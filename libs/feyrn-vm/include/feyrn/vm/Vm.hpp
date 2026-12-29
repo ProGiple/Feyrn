@@ -21,6 +21,46 @@
 
 namespace feyrn::vm {
 
+struct VmSandboxPolicy {
+    bool allowExternCalls = true;
+    bool allowProcessExec = true;
+    bool allowFileWrite = true;
+    bool allowNetwork = true;
+    bool allowRawPtr = true;
+    bool allowPluginLoad = true;
+    uint64_t maxInstructions = 0; // 0 = unlimited
+    size_t maxHeapBytes = 0;      // 0 = unlimited
+    uint32_t timeoutMs = 0;       // 0 = unlimited
+
+    static VmSandboxPolicy strictProps() noexcept {
+        VmSandboxPolicy p;
+        p.allowExternCalls = false;
+        p.allowProcessExec = false;
+        p.allowFileWrite = false;
+        p.allowNetwork = false;
+        p.allowRawPtr = false;
+        p.allowPluginLoad = false;
+        p.maxInstructions = 5'000'000ull;
+        p.maxHeapBytes = 32ull * 1024ull * 1024ull;
+        p.timeoutMs = 3000u;
+        return p;
+    }
+
+    static VmSandboxPolicy strictMarkProcessor() noexcept {
+        VmSandboxPolicy p;
+        p.allowExternCalls = false;
+        p.allowProcessExec = false;
+        p.allowFileWrite = false;
+        p.allowNetwork = false;
+        p.allowRawPtr = false;
+        p.allowPluginLoad = false;
+        p.maxInstructions = 10'000'000ull;
+        p.maxHeapBytes = 64ull * 1024ull * 1024ull;
+        p.timeoutMs = 5000u;
+        return p;
+    }
+};
+
 struct VmConfig {
     bool debugTrace = false;
     bool skipValidation = false;
@@ -30,6 +70,7 @@ struct VmConfig {
     std::vector<std::string> programArgs{};
     size_t initialGcThreshold = 64;
     core::TargetSpec target = core::TargetSpec::host();
+    VmSandboxPolicy sandbox{};
     std::function<void(VmHeap&, const ir::BytecodeModule&, uint64_t* regs)> initRegs{};
 };
 
@@ -145,7 +186,8 @@ private:
                                uint16_t hostId,
                                uint64_t* baseRegs,
                                std::string& outError,
-                               ObjectHeader** outException = nullptr);
+                               ObjectHeader** outException = nullptr,
+                               size_t remainingStackSlots = kStackSlots);
 
     struct ArgBox {
         enum class Kind : uint8_t { Null, Int, Double, Bool, String, Object, ClassHandle };
@@ -153,6 +195,8 @@ private:
         uint64_t raw = 0;
         std::string strVal{};
         uint32_t typeIdx = 0;
+        int32_t argIndex = -1;
+        uint32_t reflectParamIdx = 0xFFFFFFFFu;
     };
 
     struct MethodCallBox {

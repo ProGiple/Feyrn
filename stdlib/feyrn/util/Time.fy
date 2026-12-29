@@ -256,10 +256,19 @@ public class DateTime {
         -arg text: string;
         t: string = text.trim;
         if t.len < 10 => return null;
+        if (t.charCodeAt <- 4) != 45 || (t.charCodeAt <- 7) != 45 => return null;
         y: int = parseDigits <- t, 0, 4;
         mo: int = parseDigits <- t, 5, 2;
         d: int = parseDigits <- t, 8, 2;
-        if y < 0 || mo < 1 || mo > 12 || d < 1 || d > 31 => return null;
+        if y < 0 || mo < 1 || mo > 12 || d < 1 => return null;
+        maxD: int = 31;
+        if mo == 4 || mo == 6 || mo == 9 || mo == 11 => maxD = 30;
+        else-if mo == 2 {
+            isLeap: bool = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+            if isLeap => maxD = 29;
+            else => maxD = 28;
+        }
+        if d > maxD => return null;
         h: int = 0;
         mi: int = 0;
         s: int = 0;
@@ -268,7 +277,7 @@ public class DateTime {
             h = parseDigits <- t, 11, 2;
             mi = parseDigits <- t, 14, 2;
             s = parseDigits <- t, 17, 2;
-            if h < 0 || mi < 0 || s < 0 => return null;
+            if h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 => return null;
         }
         if t.len >= 23 && (t.charCodeAt <- 19) == 46 {
             parsedMs: int = parseDigits <- t, 20, 3;

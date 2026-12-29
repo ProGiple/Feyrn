@@ -41,6 +41,11 @@
 #include <atomic>
 #include <mutex>
 
+#ifdef FEYRN_HAVE_OPENSSL
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#endif
+
 namespace feyrn::vm::http {
 
 namespace sock {
@@ -476,6 +481,7 @@ inline ParseStatus parseHttpResponse(std::string_view buf,
         }
     }
 
+    if (isChunked && hasContentLength) return ParseStatus::Error;
     constexpr size_t kMaxHttpBodyBytes = 16u * 1024u * 1024u;
     const size_t bodyStart = hdrEnd + 4;
     if (isChunked) {
@@ -632,15 +638,23 @@ struct ParsedUrl {
     std::string host;
     std::string port;
     std::string target;
+    bool isTls = false;
 };
 
 inline bool parseHttpUrl(std::string_view url, ParsedUrl& out, std::string& outErr) {
     constexpr std::string_view kHttp = "http://";
-    if (url.size() <= kHttp.size() || !iequals(url.substr(0, kHttp.size()), kHttp)) {
-        outErr = "Unsupported URL scheme (expected http://): " + std::string(url);
+    constexpr std::string_view kHttps = "https://";
+    std::string_view rest;
+    if (url.size() > kHttps.size() && iequals(url.substr(0, kHttps.size()), kHttps)) {
+        out.isTls = true;
+        rest = url.substr(kHttps.size());
+    } else if (url.size() > kHttp.size() && iequals(url.substr(0, kHttp.size()), kHttp)) {
+        out.isTls = false;
+        rest = url.substr(kHttp.size());
+    } else {
+        outErr = "Unsupported URL scheme (expected http:// or https://): " + std::string(url);
         return false;
     }
-    std::string_view rest = url.substr(kHttp.size());
     const size_t slash = rest.find('/');
     const std::string_view authority = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
     out.target = (slash == std::string_view::npos) ? "/" : std::string(rest.substr(slash));
@@ -661,7 +675,7 @@ inline bool parseHttpUrl(std::string_view url, ParsedUrl& out, std::string& outE
         }
     } else {
         out.host = std::string(authority);
-        out.port = "80";
+        out.port = out.isTls ? "443" : "80";
     }
     if (out.host.empty() || out.port.empty()) {
         outErr = "Invalid authority in URL: " + std::string(url);
@@ -678,6 +692,9 @@ public:
 
     HttpClientState(const HttpClientState&) = delete;
     HttpClientState& operator=(const HttpClientState&) = delete;
+
+    void setBlockPrivateNetworks(bool block) noexcept { blockPrivateNetworks_ = block; }
+    bool blockPrivateNetworks() const noexcept { return blockPrivateNetworks_; }
 
     void closeAll() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -701,13 +718,20 @@ public:
             }
             return false;
         };
+        auto hasCtl = [](std::string_view sv) {
+            for (unsigned char ch : sv) {
+                if (ch < 0x20 || ch == 0x7F) return true;
+            }
+            return false;
+        };
         if (method.empty() || hasCtlOrSpace(method) || hasCtlOrSpace(parsed.target) ||
-            hasCtlOrSpace(parsed.host) || parsed.target.find('\r') != std::string_view::npos ||
-            contentType.find('\r') != std::string_view::npos || contentType.find('\n') != std::string_view::npos) {
+            hasCtlOrSpace(parsed.host) || hasCtl(contentType)) {
             outErr = "Invalid characters in HTTP request";
             return false;
         }
 
+        const bool useTls = parsed.isTls;
+        const std::string defaultPort = useTls ? "443" : "80";
         std::string reqBuf;
         reqBuf.reserve(160 + body.size());
         reqBuf.append(method);
@@ -715,11 +739,11 @@ public:
         reqBuf.append(parsed.target);
         reqBuf.append(" HTTP/1.1\r\nHost: ");
         reqBuf.append(parsed.host);
-        if (parsed.port != "80") {
+        if (parsed.port != defaultPort) {
             reqBuf.push_back(':');
             reqBuf.append(parsed.port);
         }
-        reqBuf.append("\r\nConnection: keep-alive\r\n");
+        reqBuf.append(useTls ? "\r\nConnection: close\r\n" : "\r\nConnection: keep-alive\r\n");
         if (!body.empty() || iequals(method, "POST") || iequals(method, "PUT")) {
             reqBuf.append("Content-Type: ");
             reqBuf.append(contentType.empty() ? "text/plain" : contentType);
@@ -729,6 +753,14 @@ public:
         }
         reqBuf.append("\r\n");
         reqBuf.append(body);
+
+        if (useTls) {
+            sock::SocketHandle fd = connectNonBlocking(parsed.host, parsed.port, outErr);
+            if (fd == sock::kInvalid) return false;
+            const bool ok = exchangeOnTlsSocket(fd, parsed.host, reqBuf, outResp, outErr);
+            sock::close(fd);
+            return ok;
+        }
 
         const std::string poolKey = parsed.host + ":" + parsed.port;
 
@@ -788,7 +820,12 @@ private:
         }
 
         sock::SocketHandle sockFd = sock::kInvalid;
+        bool blockedAny = false;
         for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+            if (blockPrivateNetworks_ && isBlockedPrivateAddr(p->ai_addr)) {
+                blockedAny = true;
+                continue;
+            }
             sockFd = sock::createTcp(p->ai_family, p->ai_socktype, p->ai_protocol);
             if (sockFd == sock::kInvalid) continue;
             sock::setTcpNoDelay(sockFd);
@@ -811,10 +848,139 @@ private:
         }
         ::freeaddrinfo(res);
         if (sockFd == sock::kInvalid) {
-            outErr = "Connection failed to " + host + ":" + port;
+            outErr = blockedAny
+                ? ("SSRF blocked: private/loopback network access denied for " + host)
+                : ("Connection failed to " + host + ":" + port);
         }
         return sockFd;
     }
+
+    static bool isBlockedPrivateIpv4(uint32_t hostOrderIp) noexcept {
+        const uint8_t a = static_cast<uint8_t>((hostOrderIp >> 24) & 0xFFu);
+        const uint8_t b = static_cast<uint8_t>((hostOrderIp >> 16) & 0xFFu);
+        if (a == 0 || a == 10 || a == 127) return true;
+        if (a == 100 && b >= 64 && b <= 127) return true; // CGNAT
+        if (a == 169 && b == 254) return true;            // link-local / cloud metadata
+        if (a == 172 && b >= 16 && b <= 31) return true;  // RFC1918
+        if (a == 192 && b == 168) return true;            // RFC1918
+        return false;
+    }
+
+    static bool isBlockedPrivateAddr(const struct sockaddr* sa) noexcept {
+        if (!sa) return true;
+        if (sa->sa_family == AF_INET) {
+            const auto* sin = reinterpret_cast<const struct sockaddr_in*>(sa);
+            return isBlockedPrivateIpv4(ntohl(sin->sin_addr.s_addr));
+        }
+        if (sa->sa_family == AF_INET6) {
+            const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
+            const uint8_t* b = sin6->sin6_addr.s6_addr;
+            if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) return true;
+            if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return true; // fe80::/10 link-local
+            if ((b[0] & 0xfe) == 0xfc) return true;                 // fc00::/7 ULA
+            if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+                uint32_t v4 = 0;
+                std::memcpy(&v4, b + 12, 4);
+                return isBlockedPrivateIpv4(ntohl(v4));
+            }
+        }
+        return false;
+    }
+
+    bool exchangeOnTlsSocket(sock::SocketHandle fd,
+                             const std::string& host,
+                             const std::string& reqBuf,
+                             HttpResponseData& outResp,
+                             std::string& outErr) const {
+#ifdef FEYRN_HAVE_OPENSSL
+        SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+            outErr = "TLS error: SSL_CTX_new failed";
+            return false;
+        }
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        SSL_CTX_set_default_verify_paths(ctx);
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+        SSL* ssl = SSL_new(ctx);
+        if (!ssl) {
+            SSL_CTX_free(ctx);
+            outErr = "TLS error: SSL_new failed";
+            return false;
+        }
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+        SSL_set1_host(ssl, host.c_str());
+        SSL_set_fd(ssl, static_cast<int>(fd));
+
+        auto waitSsl = [&](int sslErr) -> bool {
+            if (sslErr != SSL_ERROR_WANT_READ && sslErr != SSL_ERROR_WANT_WRITE) return false;
+            sock::PollFd pfd{fd, static_cast<short>(sslErr == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT), 0};
+            return sock::poll(&pfd, 1, timeoutMs_) > 0;
+        };
+        while (true) {
+            const int rc = SSL_connect(ssl);
+            if (rc == 1) break;
+            if (!waitSsl(SSL_get_error(ssl, rc))) {
+                outErr = "TLS handshake or certificate verification failed for " + host;
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return false;
+            }
+        }
+        size_t sent = 0;
+        while (sent < reqBuf.size()) {
+            const int n = SSL_write(ssl, reqBuf.data() + sent, static_cast<int>(reqBuf.size() - sent));
+            if (n > 0) { sent += static_cast<size_t>(n); continue; }
+            if (!waitSsl(SSL_get_error(ssl, n))) {
+                outErr = "TLS send failed";
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return false;
+            }
+        }
+        std::string rx;
+        rx.reserve(4096);
+        char chunk[4096];
+        bool eof = false;
+        constexpr size_t kMaxClientRxBytes = 16u * 1024u * 1024u + 65536u;
+        while (true) {
+            const int n = SSL_read(ssl, chunk, sizeof(chunk));
+            if (n > 0) {
+                if (rx.size() + static_cast<size_t>(n) > kMaxClientRxBytes) {
+                    outErr = "HTTP response exceeds maximum allowed size";
+                    SSL_free(ssl);
+                    SSL_CTX_free(ctx);
+                    return false;
+                }
+                rx.append(chunk, static_cast<size_t>(n));
+            } else {
+                const int se = SSL_get_error(ssl, n);
+                if (se == SSL_ERROR_ZERO_RETURN || n == 0) { eof = true; }
+                else if (waitSsl(se)) { continue; }
+                else { eof = true; }
+            }
+            bool keepAlive = false;
+            const ParseStatus st = parseHttpResponse(rx, eof, outResp.statusCode, outResp.headers, outResp.body, keepAlive);
+            if (st == ParseStatus::Complete) {
+                SSL_shutdown(ssl);
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return true;
+            }
+            if (st == ParseStatus::Error || eof) {
+                outErr = "Malformed or incomplete HTTPS response";
+                SSL_free(ssl);
+                SSL_CTX_free(ctx);
+                return false;
+            }
+        }
+#else
+        (void)fd; (void)host; (void)reqBuf; (void)outResp;
+        outErr = "HTTPS requires Feyrn built with OpenSSL";
+        return false;
+#endif
+    }
+
+    bool blockPrivateNetworks_ = false;
 
     bool exchangeOnSocket(sock::SocketHandle fd,
                           const std::string& reqBuf,

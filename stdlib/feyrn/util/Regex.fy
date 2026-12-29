@@ -7,7 +7,7 @@ public class RegexMatch {
     public field value: string = "";
     public field start: int = -1;
     public field end: int = -1;
-    public field groups: string[] = new string[0];
+    public scoped field groups: string[];
 
     constructor {
         -arg isMatched: bool = false;
@@ -19,7 +19,8 @@ public class RegexMatch {
         value = val;
         start = startIdx;
         end = endIdx;
-        groups = grps;
+        groups = new string[grps.len];
+        for i in 0 ..< grps.len => groups[i] = grps[i];
     }
 
     public group (string) {

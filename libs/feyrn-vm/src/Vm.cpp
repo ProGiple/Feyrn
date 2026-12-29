@@ -156,6 +156,40 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
             outErr = "Invalid zeroArgCtorFuncIdx in class '" + cls.name + "'";
             return false;
         }
+        if (cls.destroyFuncIdx != 0xFFFFu && cls.destroyFuncIdx >= mod.functions.size()) {
+            outErr = "Invalid destroyFuncIdx in class '" + cls.name + "'";
+            return false;
+        }
+        for (const uint16_t ci : cls.ctorFuncIndices) {
+            if (ci != 0xFFFFu && ci >= mod.functions.size()) {
+                outErr = "Invalid ctorFuncIdx in class '" + cls.name + "'";
+                return false;
+            }
+        }
+        for (const uint16_t sOff : cls.stringFieldOffsets) {
+            if (static_cast<uint32_t>(sOff) + kStringSlots > cls.totalSlots) {
+                outErr = "stringFieldOffset out of bounds in class '" + cls.name + "'";
+                return false;
+            }
+        }
+        for (const uint16_t rOff : cls.refFieldOffsets) {
+            if (rOff >= cls.totalSlots) {
+                outErr = "refFieldOffset out of bounds in class '" + cls.name + "'";
+                return false;
+            }
+        }
+        for (const auto& uf : cls.unionFieldSlots) {
+            if (static_cast<uint32_t>(uf.tagOffset) + 1u >= cls.totalSlots) {
+                outErr = "unionFieldSlot out of bounds in class '" + cls.name + "'";
+                return false;
+            }
+        }
+        for (const uint16_t bi : cls.baseClassIndices) {
+            if (bi >= mod.classes.size()) {
+                outErr = "baseClassIndex out of bounds in class '" + cls.name + "'";
+                return false;
+            }
+        }
     }
     for (const auto& fn : mod.functions) {
         for (const uint8_t r : fn.refRegSlots) {
@@ -307,18 +341,374 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 case OpCode::PromoteArenaObj:
                     if (!checkReg(a) || !checkReg(b)) return false;
                     break;
-                default:
+                case OpCode::StrFree:
+                    if (!checkReg(static_cast<uint16_t>(a) + kStringSlots - 1u)) return false;
                     break;
+                case OpCode::StrLen:
+                    if (!checkReg(a) || !checkReg(static_cast<uint16_t>(b) + kStringSlots - 1u)) return false;
+                    break;
+                case OpCode::ToStrI64:
+                case OpCode::ToStrF64:
+                case OpCode::ToStrBool:
+                    if (!checkReg(static_cast<uint16_t>(a) + kStringSlots - 1u) || !checkReg(b)) return false;
+                    break;
+                case OpCode::ModF64:
+                case OpCode::PowF64:
+                case OpCode::CmpNeF64:
+                case OpCode::CmpGtF64:
+                case OpCode::CmpGeF64:
+                    if (!checkReg(a) || !checkReg(b) || !checkReg(c)) return false;
+                    break;
+                case OpCode::CloneObj:
+                case OpCode::GetBits:
+                case OpCode::SetBits:
+                case OpCode::PhaseGet:
+                case OpCode::PhaseSet:
+                    if (!checkReg(a) || !checkReg(b)) return false;
+                    break;
+                case OpCode::PhaseCas:
+                    if (!checkReg(a) || !checkReg(b) || !checkReg(c)) return false;
+                    break;
+                case OpCode::IsInstance:
+                    if (!checkReg(a) || !checkReg(b)) return false;
+                    break;
+                case OpCode::IsInstanceWide:
+                    if (!checkReg(a) || !checkReg(b) || !checkReg(c)) return false;
+                    break;
+                case OpCode::CallDyn:
+                    if (!checkReg(a) || !checkReg(b)) return false;
+                    break;
+                case OpCode::TrapRequire:
+                case OpCode::TrapEnsure:
+                    if (!checkReg(a)) return false;
+                    break;
+                case OpCode::TrapExceptional:
+                    if (!checkReg(a)) return false;
+                    break;
+                case OpCode::Nop:
+                case OpCode::ArenaEnter:
+                case OpCode::ArenaExit:
+                case OpCode::GcCollect:
+                case OpCode::Rethrow:
+                    break;
+                default:
+                    outErr = "Unhandled opcode in verifier for function '" + fn.name + "'";
+                    return false;
             }
         }
         for (const auto& eh : fn.exceptionHandlers) {
-            if (eh.tryStart > codeLen || eh.tryEnd > codeLen || eh.handlerIp >= codeLen) {
+            if (eh.tryStart > eh.tryEnd || eh.tryEnd > codeLen || eh.handlerIp >= codeLen) {
                 outErr = "Exception handler IP out of bounds in '" + fn.name + "'";
                 return false;
             }
             if (!eh.isUnwind && eh.errReg >= fn.maxRegs) {
                 outErr = "Exception handler errReg out of bounds in '" + fn.name + "'";
                 return false;
+            }
+        }
+        if (codeLen > 0) {
+            const OpCode lastOp = decodeOp(fn.code.back());
+            const bool isTerm = (lastOp == OpCode::Ret || lastOp == OpCode::Jmp ||
+                                 lastOp == OpCode::Throw || lastOp == OpCode::Rethrow ||
+                                 lastOp == OpCode::TrapRequire || lastOp == OpCode::TrapEnsure ||
+                                 lastOp == OpCode::TrapExceptional);
+            if (!isTerm) {
+                outErr = "Function '" + fn.name + "' may fall off end of bytecode without terminator";
+                return false;
+            }
+
+            // JVM-style static CFG dataflow register-type verifier (0% runtime overhead).
+            enum class RegKind : uint8_t {
+                Uninit = 0,
+                Null,
+                Scalar,
+                ObjRef,
+                ArrayRef,
+                StrSlot0,
+                StrSlot1,
+                StrSlot2,
+                Any,
+                Conflict
+            };
+            auto joinKind = [](RegKind x, RegKind y) noexcept -> RegKind {
+                if (x == y) return x;
+                if (x == RegKind::Uninit) return y;
+                if (y == RegKind::Uninit) return x;
+                if (x == RegKind::Conflict || y == RegKind::Conflict) return RegKind::Conflict;
+                if (x == RegKind::Null && (y == RegKind::ObjRef || y == RegKind::ArrayRef)) return y;
+                if (y == RegKind::Null && (x == RegKind::ObjRef || x == RegKind::ArrayRef)) return x;
+                return RegKind::Any;
+            };
+            auto canBeObjRef = [](RegKind k) noexcept {
+                return k == RegKind::ObjRef || k == RegKind::Null || k == RegKind::Any;
+            };
+            auto canBeArrayRef = [](RegKind k) noexcept {
+                return k == RegKind::ArrayRef || k == RegKind::Null || k == RegKind::Any;
+            };
+            auto canBeStrBase = [](RegKind k) noexcept {
+                return k == RegKind::StrSlot0 || k == RegKind::Null || k == RegKind::Any;
+            };
+            auto setStrSlots = [&](std::vector<RegKind>& st, uint8_t base) {
+                st[base] = RegKind::StrSlot0;
+                st[base + 1] = RegKind::StrSlot1;
+                st[base + 2] = RegKind::StrSlot2;
+            };
+
+            const size_t nRegs = fn.maxRegs;
+            std::vector<std::vector<RegKind>> inState(codeLen);
+            std::vector<uint8_t> visited(codeLen, 0);
+            std::vector<size_t> worklist;
+            worklist.reserve(codeLen);
+
+            auto mergeInto = [&](size_t targetIp, const std::vector<RegKind>& state) {
+                if (targetIp >= codeLen) return;
+                if (!visited[targetIp]) {
+                    visited[targetIp] = 1;
+                    inState[targetIp] = state;
+                    worklist.push_back(targetIp);
+                    return;
+                }
+                bool changed = false;
+                auto& dst = inState[targetIp];
+                for (size_t r = 0; r < nRegs; ++r) {
+                    const RegKind j = joinKind(dst[r], state[r]);
+                    if (j != dst[r]) { dst[r] = j; changed = true; }
+                }
+                if (changed) worklist.push_back(targetIp);
+            };
+
+            std::vector<RegKind> entry(nRegs, RegKind::Uninit);
+            for (size_t r = 0; r < static_cast<size_t>(fn.paramSlots) && r < nRegs; ++r) {
+                entry[r] = RegKind::Any;
+            }
+            mergeInto(0, entry);
+            // Also seed exception handlers conservatively so unreachable-until-throw handlers are verified.
+            for (const auto& eh : fn.exceptionHandlers) {
+                std::vector<RegKind> hState(nRegs, RegKind::Any);
+                if (!eh.isUnwind) hState[eh.errReg] = RegKind::ObjRef;
+                mergeInto(eh.handlerIp, hState);
+            }
+
+            while (!worklist.empty()) {
+                const size_t ip = worklist.back();
+                worklist.pop_back();
+                std::vector<RegKind> st = inState[ip];
+                const uint32_t inst = fn.code[ip];
+                const OpCode op = decodeOp(inst);
+                const uint8_t a = decodeA(inst);
+                const uint8_t b = decodeB(inst);
+                const uint8_t c = decodeC(inst);
+                const int16_t sbx = decodeSBx(inst);
+
+                auto regKindName = [](RegKind k) noexcept -> const char* {
+                    switch (k) {
+                        case RegKind::Uninit: return "Uninit";
+                        case RegKind::Null: return "Null";
+                        case RegKind::Scalar: return "Scalar";
+                        case RegKind::ObjRef: return "ObjRef";
+                        case RegKind::ArrayRef: return "ArrayRef";
+                        case RegKind::StrSlot0: return "StrSlot0";
+                        case RegKind::StrSlot1: return "StrSlot1";
+                        case RegKind::StrSlot2: return "StrSlot2";
+                        case RegKind::Any: return "Any";
+                        case RegKind::Conflict: return "Conflict";
+                    }
+                    return "?";
+                };
+                auto failType = [&](const char* what, RegKind got) -> bool {
+                    outErr = std::string("CFG verifier type error in '") + fn.name +
+                             "' at ip=" + std::to_string(ip) + ": " + what + " (got " + regKindName(got) + ")";
+                    return false;
+                };
+
+                bool fallthrough = true;
+                switch (op) {
+                    case OpCode::LoadI16:
+                    case OpCode::LoadKI64:
+                    case OpCode::LoadKF64:
+                    case OpCode::LoadBool:
+                        st[a] = RegKind::Scalar;
+                        break;
+                    case OpCode::LoadNull:
+                        st[a] = RegKind::Null;
+                        break;
+                    case OpCode::LoadKStr:
+                    case OpCode::ToStrI64:
+                    case OpCode::ToStrF64:
+                    case OpCode::ToStrBool:
+                        setStrSlots(st, a);
+                        break;
+                    case OpCode::Mov:
+                        st[a] = st[b];
+                        break;
+                    case OpCode::MovN:
+                        if (c > 0) {
+                            std::vector<RegKind> tmp(c);
+                            for (uint8_t k = 0; k < c; ++k) tmp[k] = st[b + k];
+                            for (uint8_t k = 0; k < c; ++k) st[a + k] = tmp[k];
+                        }
+                        break;
+                    case OpCode::StrClone:
+                        if (!canBeStrBase(st[b])) return failType("StrClone expects string", st[b]);
+                        setStrSlots(st, a);
+                        break;
+                    case OpCode::StrConcat:
+                        if (!canBeStrBase(st[b])) return failType("StrConcat lhs expects string", st[b]);
+                        if (!canBeStrBase(st[c])) return failType("StrConcat rhs expects string", st[c]);
+                        setStrSlots(st, a);
+                        break;
+                    case OpCode::StrLen:
+                        if (!canBeStrBase(st[b])) return failType("StrLen expects string", st[b]);
+                        st[a] = RegKind::Scalar;
+                        break;
+                    case OpCode::StrEq:
+                        if (!canBeStrBase(st[b])) return failType("StrEq lhs expects string", st[b]);
+                        if (!canBeStrBase(st[c])) return failType("StrEq rhs expects string", st[c]);
+                        st[a] = RegKind::Scalar;
+                        break;
+                    case OpCode::StrFree:
+                        if (!canBeStrBase(st[a])) {
+                            // Allow guarded union cleanup: CmpEqI64(cmp, tag, k) / JmpIfFalse(cmp, skip) / StrFree(tag+1)
+                            // or uninitialized dead-path cleanup generated by scope unwind.
+                            bool guardedUnionStrFree = false;
+                            if (ip >= 2) {
+                                const uint32_t prev1 = fn.code[ip - 1];
+                                const uint32_t prev2 = fn.code[ip - 2];
+                                if (decodeOp(prev1) == OpCode::JmpIfFalse &&
+                                    decodeOp(prev2) == OpCode::CmpEqI64 &&
+                                    decodeA(prev2) == decodeA(prev1) &&
+                                    static_cast<uint16_t>(decodeB(prev2)) + 1u == static_cast<uint16_t>(a)) {
+                                    guardedUnionStrFree = true;
+                                }
+                            }
+                            if (!guardedUnionStrFree && st[a] != RegKind::Uninit) {
+                                return failType("StrFree expects string", st[a]);
+                            }
+                        }
+                        break;
+                    case OpCode::NewObjSafe:
+                    case OpCode::NewObjOwned:
+                    case OpCode::NewObjArena:
+                        st[a] = RegKind::ObjRef;
+                        break;
+                    case OpCode::NewArr:
+                        st[a] = RegKind::ArrayRef;
+                        break;
+                    case OpCode::ArrLen:
+                        if (!canBeArrayRef(st[b])) return failType("ArrLen expects ArrayRef", st[b]);
+                        st[a] = RegKind::Scalar;
+                        break;
+                    case OpCode::ArrGet:
+                        if (!canBeArrayRef(st[b])) return failType("ArrGet expects ArrayRef", st[b]);
+                        st[a] = RegKind::Any;
+                        break;
+                    case OpCode::ArrSet:
+                        if (!canBeArrayRef(st[a])) return failType("ArrSet expects ArrayRef", st[a]);
+                        break;
+                    case OpCode::GetField:
+                        if (!canBeObjRef(st[b])) return failType("GetField expects ObjRef", st[b]);
+                        st[a] = RegKind::Any;
+                        break;
+                    case OpCode::SetField:
+                        if (!canBeObjRef(st[a])) return failType("SetField expects ObjRef", st[a]);
+                        break;
+                    case OpCode::GetFieldStr:
+                        if (!canBeObjRef(st[b])) return failType("GetFieldStr expects ObjRef", st[b]);
+                        setStrSlots(st, a);
+                        break;
+                    case OpCode::SetFieldStr:
+                        if (!canBeObjRef(st[a])) return failType("SetFieldStr expects ObjRef", st[a]);
+                        if (!canBeStrBase(st[b])) return failType("SetFieldStr value expects string", st[b]);
+                        break;
+                    case OpCode::FreeObj:
+                        if (!canBeObjRef(st[a]) && !canBeArrayRef(st[a])) return failType("FreeObj expects ObjRef or ArrayRef", st[a]);
+                        break;
+                    case OpCode::CloneObj:
+                        if (!canBeObjRef(st[b])) return failType("CloneObj expects ObjRef", st[b]);
+                        st[a] = RegKind::ObjRef;
+                        break;
+                    case OpCode::PromoteArenaObj:
+                        if (!canBeObjRef(st[b]) && !canBeArrayRef(st[b])) return failType("PromoteArenaObj expects ref", st[b]);
+                        st[a] = st[b];
+                        break;
+                    case OpCode::AddI64: case OpCode::SubI64: case OpCode::MulI64:
+                    case OpCode::DivI64: case OpCode::ModI64: case OpCode::PowI64:
+                    case OpCode::NegI64: case OpCode::AddF64: case OpCode::SubF64:
+                    case OpCode::MulF64: case OpCode::DivF64: case OpCode::ModF64:
+                    case OpCode::PowF64: case OpCode::NegF64:
+                    case OpCode::BandI64: case OpCode::BorI64: case OpCode::ShlI64: case OpCode::ShrI64:
+                    case OpCode::I64ToF64: case OpCode::F64ToI64:
+                    case OpCode::CmpEqI64: case OpCode::CmpNeI64: case OpCode::CmpLtI64:
+                    case OpCode::CmpLeI64: case OpCode::CmpGtI64: case OpCode::CmpGeI64:
+                    case OpCode::CmpEqF64: case OpCode::CmpNeF64: case OpCode::CmpLtF64:
+                    case OpCode::CmpLeF64: case OpCode::CmpGtF64: case OpCode::CmpGeF64:
+                    case OpCode::NotBool:
+                    case OpCode::AddI64Imm: case OpCode::SubI64Imm:
+                    case OpCode::CmpLtI64Imm: case OpCode::CmpLeI64Imm:
+                    case OpCode::IsInstance: case OpCode::IsInstanceWide:
+                    case OpCode::GetBits: case OpCode::PhaseGet: case OpCode::PhaseCas:
+                        st[a] = RegKind::Scalar;
+                        break;
+                    case OpCode::LoadGlobal:
+                        st[a] = RegKind::Any;
+                        break;
+                    case OpCode::Call:
+                    case OpCode::CallVirtual:
+                    case OpCode::CallDyn:
+                    case OpCode::CallExtern:
+                    case OpCode::HostCall:
+                        if (op == OpCode::CallVirtual && !canBeObjRef(st[a])) {
+                            return failType("CallVirtual receiver expects ObjRef", st[a]);
+                        }
+                        // Callee may write return values starting at `a`.
+                        for (size_t r = a; r < nRegs; ++r) st[r] = RegKind::Any;
+                        break;
+                    case OpCode::PrintStr:
+                        if (!canBeStrBase(st[a])) return failType("PrintStr expects string", st[a]);
+                        break;
+                    case OpCode::Jmp: {
+                        const size_t target = static_cast<size_t>(static_cast<ptrdiff_t>(ip + 1) + sbx);
+                        mergeInto(target, st);
+                        fallthrough = false;
+                        break;
+                    }
+                    case OpCode::JmpIfFalse:
+                    case OpCode::JmpIfTrue: {
+                        const size_t target = static_cast<size_t>(static_cast<ptrdiff_t>(ip + 1) + sbx);
+                        mergeInto(target, st);
+                        // Union narrowing: on fallthrough of `CmpEqI64(cmp, tagReg, constReg); JmpIfFalse(cmp, skip)`,
+                        // the union payload slot `tagReg + 1` may have a different runtime type than previous writes.
+                        if (op == OpCode::JmpIfFalse && ip >= 1) {
+                            const uint32_t prev1 = fn.code[ip - 1];
+                            uint8_t tagReg = 0xFFu;
+                            if (decodeOp(prev1) == OpCode::CmpEqI64 && decodeA(prev1) == a) {
+                                tagReg = decodeB(prev1);
+                            } else if (ip >= 2 && decodeOp(prev1) == OpCode::BorI64 && decodeA(prev1) == a) {
+                                const uint32_t prev2 = fn.code[ip - 2];
+                                if (decodeOp(prev2) == OpCode::CmpEqI64 && decodeA(prev2) == decodeC(prev1)) {
+                                    tagReg = decodeB(prev2);
+                                }
+                            }
+                            if (tagReg != 0xFFu && static_cast<size_t>(tagReg) + 1u < nRegs &&
+                                st[tagReg] == RegKind::Scalar) {
+                                for (size_t off = 1; off <= 3 && static_cast<size_t>(tagReg) + off < nRegs; ++off) {
+                                    st[static_cast<size_t>(tagReg) + off] = RegKind::Any;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    case OpCode::Ret:
+                    case OpCode::Throw:
+                    case OpCode::Rethrow:
+                        fallthrough = false;
+                        break;
+                    default:
+                        break;
+                }
+                if (fallthrough && ip + 1 < codeLen) {
+                    mergeInto(ip + 1, st);
+                }
             }
         }
     }
@@ -814,10 +1204,32 @@ void VirtualMachine::scanGcRoots(const ir::BytecodeModule& module,
                 if (r.handlerOrController) markRoot(r.handlerOrController);
             }
         }
+        for (const auto& [id, cb] : rt_->channels) {
+            if (!cb || cb->elemKind != 2 || cb->elemSlots != 1) continue;
+            std::lock_guard<std::mutex> clk(cb->mtx);
+            for (const auto& item : cb->queue) {
+                if (!item.empty()) {
+                    if (ObjectHeader* obj = asObjPtr(item[0])) markRoot(obj);
+                }
+            }
+        }
+        for (const auto& [id, sh] : rt_->shareds) {
+            if (!sh || sh->elemKind != 2 || sh->elemSlots != 1 || sh->data.empty()) continue;
+            if (ObjectHeader* obj = asObjPtr(sh->data[0])) markRoot(obj);
+        }
+        for (const auto& [id, inc] : rt_->incomings) {
+            if (!inc) continue;
+            std::lock_guard<std::mutex> ilk(inc->mtx);
+            if (inc->thrownEx) markRoot(inc->thrownEx);
+            if (inc->elemKind == 2 && inc->elemSlots == 1 && !inc->resultSlots.empty()) {
+                if (ObjectHeader* obj = asObjPtr(inc->resultSlots[0])) markRoot(obj);
+            }
+        }
     }
     // prototypeHandlers_, argBoxes_, and methodCallBoxes_ are traced weakly via heap_.onMarkExtraCallback_.
     auto scanContext = [&](const ExecContext& ec) {
         if (ec.activeException) markRoot(ec.activeException);
+        if (ec.thrownExceptionObj) markRoot(ec.thrownExceptionObj);
         const size_t fc = std::min(ec.frameCount, ec.frames.size());
         for (size_t fi = 0; fi < fc; ++fi) {
             const auto& f = ec.frames[fi];
@@ -919,6 +1331,7 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     mainCtx_.opCount = 0;
     mainCtx_.thrownExceptionObj = nullptr;
     if (config.initialGcThreshold > 0) heap_.setInitialGcThreshold(config.initialGcThreshold);
+    heap_.setMaxHeapBytes(config.sandbox.maxHeapBytes);
     if (mainCtx_.stack.size() < kStackSlots) mainCtx_.stack.assign(kStackSlots, 0u);
 
     mainCtx_.bootstrapNext = 0;
@@ -1178,7 +1591,24 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
         &&OP_ADD_I64_IMM, &&OP_SUB_I64_IMM, &&OP_CMP_LT_I64_IMM, &&OP_CMP_LE_I64_IMM
     };
 
+    const VmConfig* effCfg = config ? config : activeConfig_;
+    const uint64_t sbMaxInst = effCfg ? effCfg->sandbox.maxInstructions : 0;
+    const uint32_t sbTimeoutMs = effCfg ? effCfg->sandbox.timeoutMs : 0;
+    const bool sbActive = (sbMaxInst > 0 || sbTimeoutMs > 0);
+    const auto sbDeadline = (sbTimeoutMs > 0)
+        ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(sbTimeoutMs))
+        : std::chrono::steady_clock::time_point::max();
+    uint64_t sbOps = 0;
+
 #define DISPATCH() do { \
+        if (sbActive) { \
+            if (sbMaxInst > 0 && ++sbOps > sbMaxInst) { \
+                return fail("SandboxError: instruction limit exceeded"); \
+            } \
+            if (sbTimeoutMs > 0 && ((sbOps & 4095u) == 0u) && std::chrono::steady_clock::now() >= sbDeadline) { \
+                return fail("SandboxError: execution timeout exceeded"); \
+            } \
+        } \
         inst = *ip++; \
         if constexpr (DebugTrace) { \
             ++ctx.opCount; \
@@ -1200,6 +1630,14 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
 #define DISPATCH() continue
 #define CASE_OP(name) case OpCode::name:
     while (true) {
+        if (sbActive) {
+            if (sbMaxInst > 0 && ++sbOps > sbMaxInst) {
+                return fail("SandboxError: instruction limit exceeded");
+            }
+            if (sbTimeoutMs > 0 && ((sbOps & 4095u) == 0u) && std::chrono::steady_clock::now() >= sbDeadline) {
+                return fail("SandboxError: execution timeout exceeded");
+            }
+        }
         inst = *ip++;
         ++ctx.opCount;
         switch (decodeOp(inst)) {
@@ -1330,6 +1768,7 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
         const bool runDtor = (decodeB(inst) != 0);
         ObjectHeader* obj = asObjPtr(regs[r]);
         if (obj) {
+            if (ctx.activeException && obj == ctx.activeException) DISPATCH();
             if (runDtor && heap_.isLiveObjectPtr(obj, &ctx.arena) && (obj->flags & kHdrFlagFreed) == 0) {
                 if ((obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
                     PrototypeEntry pe{};
@@ -1499,8 +1938,12 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
     }
 
     CASE_OP(ARR_GET) {
-        auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(regs[decodeB(inst)]));
-        if (!arr) return fail("NullPointerException on array read");
+        ObjectHeader* arrHdr = asObjPtr(regs[decodeB(inst)]);
+        if (!arrHdr) return fail("NullPointerException on array read");
+        if (!heap_.isLiveObjectPtr(arrHdr, &ctx.arena) || arrHdr->kind != static_cast<uint8_t>(HeapKind::Array)) {
+            return fail("TypeError: invalid array reference on read");
+        }
+        auto* arr = reinterpret_cast<ArrayHeader*>(arrHdr);
         const int64_t idx = asI64(regs[decodeC(inst)]);
         if (idx < 0 || static_cast<uint64_t>(idx) >= arr->length) {
             {
@@ -1523,8 +1966,12 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
     }
 
     CASE_OP(ARR_SET) {
-        auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(regs[decodeA(inst)]));
-        if (!arr) return fail("NullPointerException on array write");
+        ObjectHeader* arrHdr = asObjPtr(regs[decodeA(inst)]);
+        if (!arrHdr) return fail("NullPointerException on array write");
+        if (!heap_.isLiveObjectPtr(arrHdr, &ctx.arena) || arrHdr->kind != static_cast<uint8_t>(HeapKind::Array)) {
+            return fail("TypeError: invalid array reference on write");
+        }
+        auto* arr = reinterpret_cast<ArrayHeader*>(arrHdr);
         const int64_t idx = asI64(regs[decodeB(inst)]);
         if (idx < 0 || static_cast<uint64_t>(idx) >= arr->length) {
             {
@@ -1542,8 +1989,7 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
             oldVal.destroy();
             StringFrame::storeToSlots(elemPtr, cloned);
         } else if (arr->elemSlots == 1) {
-            if ((arr->header.flags & kHdrFlagRefElem) != 0 &&
-                arr->header.color == static_cast<uint8_t>(HeapColor::Safe)) {
+            if ((arr->header.flags & kHdrFlagRefElem) != 0) {
                 heap_.writeBarrier(&arr->header, asObjPtr(regs[decodeC(inst)]), asObjPtr(*elemPtr));
             }
             *elemPtr = regs[decodeC(inst)];
@@ -1736,11 +2182,11 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
         DISPATCH();
 
     CASE_OP(ADD_I64_IMM)
-        regs[decodeA(inst)] = fromI64(asI64(regs[decodeB(inst)]) + static_cast<int8_t>(decodeC(inst)));
+        regs[decodeA(inst)] = regs[decodeB(inst)] + static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(decodeC(inst))));
         DISPATCH();
 
     CASE_OP(SUB_I64_IMM)
-        regs[decodeA(inst)] = fromI64(asI64(regs[decodeB(inst)]) - static_cast<int8_t>(decodeC(inst)));
+        regs[decodeA(inst)] = regs[decodeB(inst)] - static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(decodeC(inst))));
         DISPATCH();
 
     CASE_OP(CMP_LT_I64_IMM)
@@ -1794,7 +2240,12 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
                     }
                 }
                 if (config && config->initRegs) config->initRegs(heap_, module, ctx.stack.data());
-                ctx.frames[0] = CallFrame{.fn = ctx.entryFn, .base = 0, .ip = 0, .arenaBaseDepth = 0};
+                uint16_t eIdx = 0;
+                if (ctx.entryFn >= module.functions.data() &&
+                    ctx.entryFn < module.functions.data() + module.functions.size()) {
+                    eIdx = static_cast<uint16_t>(ctx.entryFn - module.functions.data());
+                }
+                ctx.frames[0] = CallFrame{.fn = ctx.entryFn, .fnIdx = eIdx, .base = 0, .ip = 0, .arenaBaseDepth = 0};
                 frame = &ctx.frames[0];
                 code = frame->fn->code.data();
                 ip = code;
@@ -1864,13 +2315,17 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
         }
         DISPATCH();
 
-    CASE_OP(SET_GLOBAL)
-        if (heap_.isMultithreaded()) {
-            std::atomic_ref<uint64_t>(globals_[decodeBx(inst)]).store(regs[decodeA(inst)], std::memory_order_release);
-        } else {
-            globals_[decodeBx(inst)] = regs[decodeA(inst)];
+    CASE_OP(SET_GLOBAL) {
+        const uint16_t gIdx = decodeBx(inst);
+        const uint64_t newVal = regs[decodeA(inst)];
+        const uint64_t oldVal = heap_.isMultithreaded()
+            ? std::atomic_ref<uint64_t>(globals_[gIdx]).exchange(newVal, std::memory_order_acq_rel)
+            : std::exchange(globals_[gIdx], newVal);
+        if (std::binary_search(module.globalRefSlots.begin(), module.globalRefSlots.end(), gIdx)) {
+            heap_.writeBarrier(nullptr, asObjPtr(newVal), asObjPtr(oldVal));
         }
         DISPATCH();
+    }
 
     CASE_OP(HOST_CALL) {
         const uint16_t hostId = decodeBx(inst);
@@ -1892,7 +2347,9 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
             ObjectHeader* hostEx = nullptr;
             const size_t savedIpOff = static_cast<size_t>(ip - code);
             const size_t prevFnCount = module.functions.size();
-            const bool hostOk = handleRuntimeHostCall(module, ctx, hostId, regs + decodeA(inst), hostErr, &hostEx);
+            const size_t callSlot = frame->base + decodeA(inst);
+            const size_t remSlots = (callSlot < ctx.stack.size()) ? (ctx.stack.size() - callSlot) : 0u;
+            const bool hostOk = handleRuntimeHostCall(module, ctx, hostId, regs + decodeA(inst), hostErr, &hostEx, remSlots);
             if (module.functions.size() != prevFnCount) {
                 for (size_t fi = 0; fi < ctx.frameCount; ++fi) {
                     ctx.frames[fi].fn = &module.functions[ctx.frames[fi].fnIdx];
@@ -2344,7 +2801,7 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
                         static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
         }
         frame->ip = static_cast<size_t>(ip - code);
-        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
+        ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .fnIdx = fnIdx, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
         frame = &ctx.frames[ctx.frameCount - 1];
         code = frame->fn->code.data();
         ip = code;
@@ -2353,6 +2810,9 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
     }
 
     CASE_OP(CALL_EXTERN) {
+        if (activeConfig_ && !activeConfig_->sandbox.allowExternCalls) {
+            return fail("SecurityError: extern native calls are disabled in sandbox mode");
+        }
         const uint16_t extIdx = decodeBx(inst);
         if (extIdx >= module.externFuncs.size()) {
             return fail("Invalid extern function index");
@@ -2578,6 +3038,15 @@ bool VirtualMachine::linkDynamicModule(ir::BytecodeModule& host,
     const size_t intOff = host.constants.ints.size();
     const size_t fltOff = host.constants.floats.size();
     const size_t strOff = host.constants.strings.size();
+    if (intOff + plugin.constants.ints.size() > 0xFFFEu ||
+        fltOff + plugin.constants.floats.size() > 0xFFFEu ||
+        strOff + plugin.constants.strings.size() > 0xFFFEu ||
+        host.phaseSpecs.size() + plugin.phaseSpecs.size() > 0xFFFEu ||
+        host.externFuncs.size() + plugin.externFuncs.size() > 0xFFFEu ||
+        host.classes.size() + plugin.classes.size() > 0xFFFEu) {
+        outError = "Constant/table overflow while linking dynamic .far module";
+        return false;
+    }
     host.constants.ints.insert(host.constants.ints.end(), plugin.constants.ints.begin(), plugin.constants.ints.end());
     host.constants.floats.insert(host.constants.floats.end(), plugin.constants.floats.begin(), plugin.constants.floats.end());
     host.constants.strings.insert(host.constants.strings.end(), plugin.constants.strings.begin(), plugin.constants.strings.end());
@@ -3249,9 +3718,12 @@ bool VirtualMachine::dispatchPrototypeCall(
     std::vector<ObjectHeader*> argObjs;
     argObjs.reserve(rm->paramIndices.size());
     uint32_t cursor = 0;
+    int32_t pOrdinal = 0;
     for (uint32_t pIdx : rm->paramIndices) {
         const std::string& pType = (pIdx < module.reflectParams.size()) ? module.reflectParams[pIdx].typeName : std::string{};
         ArgBox ab{};
+        ab.argIndex = pOrdinal++;
+        ab.reflectParamIdx = pIdx;
         if (pType == "string" || pType == "string?") {
             const StringFrame sf = StringFrame::loadFromSlots(rawArgRegs + cursor);
             ab.kind = ArgBox::Kind::String;
@@ -3449,9 +3921,83 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                                            uint16_t hostId,
                                            uint64_t* baseRegs,
                                            std::string& outError,
-                                           ObjectHeader** outException) {
+                                           ObjectHeader** outException,
+                                           size_t remainingStackSlots) {
     (void)ctx;
     using ir::HostFuncId;
+
+    if (activeConfig_) {
+        const auto& sb = activeConfig_->sandbox;
+        const auto hid = static_cast<HostFuncId>(hostId);
+        if (!sb.allowProcessExec) {
+            switch (hid) {
+                case HostFuncId::ProcessExec:
+                case HostFuncId::ProcessRun:
+                case HostFuncId::ProcessEnvSet:
+                case HostFuncId::ProcessSetCwd:
+                case HostFuncId::ProcessExit:
+                    outError = "SandboxError: process execution is disabled in this context";
+                    return false;
+                default: break;
+            }
+        }
+        if (!sb.allowFileWrite) {
+            switch (hid) {
+                case HostFuncId::FileWrite:
+                case HostFuncId::FileAppend:
+                case HostFuncId::FileRemove:
+                case HostFuncId::FileMkdirs:
+                case HostFuncId::FileOpenWriter:
+                case HostFuncId::FileWriterWrite:
+                case HostFuncId::FileWriterAppend:
+                case HostFuncId::FarSave:
+                case HostFuncId::FarExtract:
+                    outError = "SandboxError: filesystem writes are disabled in this context";
+                    return false;
+                default: break;
+            }
+        }
+        if (!sb.allowNetwork) {
+            switch (hid) {
+                case HostFuncId::HttpClientNew:
+                case HostFuncId::HttpClientRequest:
+                case HostFuncId::HttpServerNew:
+                case HostFuncId::HttpServerStart:
+                case HostFuncId::TcpConnect:
+                case HostFuncId::TcpSend:
+                case HostFuncId::TcpSendBytes:
+                case HostFuncId::TcpRecv:
+                case HostFuncId::TcpRecvBytes:
+                case HostFuncId::DbOpenMysql:
+                case HostFuncId::DbOpenPostgres:
+                case HostFuncId::DbOpenUrl:
+                    outError = "SandboxError: network/database access is disabled in this context";
+                    return false;
+                default: break;
+            }
+        }
+        if (!sb.allowRawPtr) {
+            switch (hid) {
+                case HostFuncId::RawPtrAlloc:
+                case HostFuncId::RawPtrFree:
+                case HostFuncId::RawPtrRead:
+                case HostFuncId::RawPtrWrite:
+                case HostFuncId::RawPtrOffset:
+                case HostFuncId::RawPtrAddress:
+                    outError = "SandboxError: raw pointer access is disabled in this context";
+                    return false;
+                default: break;
+            }
+        }
+        if (!sb.allowPluginLoad) {
+            switch (hid) {
+                case HostFuncId::PluginLoadFar:
+                    outError = "SandboxError: dynamic plugin loading is disabled in this context";
+                    return false;
+                default: break;
+            }
+        }
+    }
 
     const uint64_t selfH = baseRegs[0];
     const uint64_t* argRegs = baseRegs + 1;
@@ -3470,6 +4016,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
     };
 
     auto storeStr = [&](std::string_view sv) {
+        if (remainingStackSlots < ir::kStringSlots) {
+            outError = "RegisterStackOverflowError";
+            return;
+        }
         StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sv));
     };
     auto storeBool = [&](bool b) { baseRegs[0] = b ? 1u : 0u; };
@@ -4070,7 +4620,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             ArgBox b{};
             if (raw == 0u) {
                 b.kind = ArgBox::Kind::Null;
-            } else if (ObjectHeader* inner = asObjPtr(raw); inner && inner->kind == static_cast<uint8_t>(HeapKind::Object) && inner->classIdx < module.classes.size()) {
+            } else if (ObjectHeader* inner = asObjPtr(raw);
+                       heap_.isLiveObjectPtr(inner) &&
+                       inner->kind == static_cast<uint8_t>(HeapKind::Object) &&
+                       inner->classIdx < module.classes.size()) {
                 {
                     std::lock_guard<std::recursive_mutex> plk(protoMutex_);
                     if (auto ait = argBoxes_.find(inner); ait != argBoxes_.end()) {
@@ -4183,6 +4736,98 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(s));
             return true;
         }
+        case HostFuncId::ArgName: {
+            std::string s;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end() &&
+                    it->second.reflectParamIdx < module.reflectParams.size()) {
+                    s = module.reflectParams[it->second.reflectParamIdx].name;
+                }
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(s));
+            return true;
+        }
+        case HostFuncId::ArgIndex: {
+            int64_t idx = -1;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) idx = it->second.argIndex;
+            }
+            baseRegs[0] = static_cast<uint64_t>(idx);
+            return true;
+        }
+        case HostFuncId::ArgParam: {
+            uint64_t h = 0u;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end() &&
+                    it->second.reflectParamIdx < module.reflectParams.size()) {
+                    h = kTagParam | static_cast<uint64_t>(it->second.reflectParamIdx + 1u);
+                }
+            }
+            baseRegs[0] = h;
+            return true;
+        }
+        case HostFuncId::RuntimeArgIsLock: {
+            bool v = false;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end() &&
+                    it->second.reflectParamIdx < module.reflectParams.size()) {
+                    v = module.reflectParams[it->second.reflectParamIdx].isLock;
+                }
+            }
+            baseRegs[0] = v ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::RuntimeArgIsLink: {
+            bool v = false;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end() &&
+                    it->second.reflectParamIdx < module.reflectParams.size()) {
+                    v = module.reflectParams[it->second.reflectParamIdx].isLink;
+                }
+            }
+            baseRegs[0] = v ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ArgHasMark: {
+            const StringFrame sf = StringFrame::loadFromSlots(argRegs);
+            const std::string key = toKebab(sf.view());
+            bool found = false;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end() &&
+                    it->second.reflectParamIdx < module.reflectParams.size()) {
+                    for (const auto& m : module.reflectParams[it->second.reflectParamIdx].marks) {
+                        if (m.kebabName == key) { found = true; break; }
+                    }
+                }
+            }
+            baseRegs[0] = found ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ArgGetMark: {
+            const StringFrame sf = StringFrame::loadFromSlots(argRegs);
+            const std::string key = toKebab(sf.view());
+            uint64_t objH = 0u;
+            ir::ReflectMarkEntry foundMark{};
+            bool hasMark = false;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end() &&
+                    it->second.reflectParamIdx < module.reflectParams.size()) {
+                    for (const auto& m : module.reflectParams[it->second.reflectParamIdx].marks) {
+                        if (m.kebabName == key) { foundMark = m; hasMark = true; break; }
+                    }
+                }
+            }
+            if (hasMark) objH = materializeMark(foundMark);
+            baseRegs[0] = objH;
+            return true;
+        }
         case HostFuncId::MethodCallMethod: {
             uint64_t h = 0u;
             if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
@@ -4200,7 +4845,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 std::lock_guard<std::recursive_mutex> plk(protoMutex_);
                 if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) argsCopy = it->second.argObjs;
             }
-            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(argsCopy.size()), 1, false, HeapColor::Safe, false);
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(argsCopy.size()), 1, false, HeapColor::Safe, true);
             if (!arr) { outError = "OutOfMemoryError in MethodCall.args"; return false; }
             uint64_t* data = heap_.arrayData(arr);
             for (size_t i = 0; i < argsCopy.size(); ++i) data[i] = fromObjPtr(argsCopy[i]);
@@ -4226,6 +4871,48 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 }
             }
             baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::MethodCallArgByName: {
+            const StringFrame sf = StringFrame::loadFromSlots(argRegs);
+            const std::string_view wanted = sf.view();
+            ObjectHeader* res = nullptr;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) {
+                    for (ObjectHeader* ao : it->second.argObjs) {
+                        auto ait = argBoxes_.find(ao);
+                        if (ait != argBoxes_.end() &&
+                            ait->second.reflectParamIdx < module.reflectParams.size() &&
+                            module.reflectParams[ait->second.reflectParamIdx].name == wanted) {
+                            res = ao;
+                            break;
+                        }
+                    }
+                }
+            }
+            baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::MethodCallHasArg: {
+            const StringFrame sf = StringFrame::loadFromSlots(argRegs);
+            const std::string_view wanted = sf.view();
+            bool found = false;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) {
+                    for (ObjectHeader* ao : it->second.argObjs) {
+                        auto ait = argBoxes_.find(ao);
+                        if (ait != argBoxes_.end() &&
+                            ait->second.reflectParamIdx < module.reflectParams.size() &&
+                            module.reflectParams[ait->second.reflectParamIdx].name == wanted) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            baseRegs[0] = found ? 1u : 0u;
             return true;
         }
         case HostFuncId::MethodCallTarget: {
@@ -4366,7 +5053,20 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 const size_t ad = heap_.arenaDepth(&nCtx->arena);
                 nCtx->frames[0] = CallFrame{.fn = &module.functions[hmeta.zeroArgCtorFuncIdx], .fnIdx = hmeta.zeroArgCtorFuncIdx, .base = 0, .ip = 0, .arenaBaseDepth = ad};
                 nCtx->frameCount = 1;
-                (void)runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+                {
+                    struct Guard {
+                        std::mutex& m; std::vector<const ExecContext*>& v; const ExecContext* c;
+                        Guard(std::mutex& mx, std::vector<const ExecContext*>& vec, const ExecContext* p) : m(mx), v(vec), c(p) {
+                            std::lock_guard<std::mutex> lk(m); v.push_back(c);
+                        }
+                        ~Guard() {
+                            std::lock_guard<std::mutex> lk(m);
+                            auto it = std::find(v.begin(), v.end(), c);
+                            if (it != v.end()) v.erase(it);
+                        }
+                    } g(activeCtxMutex_, activeCtxs_, nCtx.get());
+                    (void)runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+                }
                 heap_.exitArena(module, &nCtx->arena);
             }
             const uint16_t invokeFnIdx = resolvePrototypeInvokeFn(module, handlerObj);
@@ -4541,6 +5241,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
         }
         case HostFuncId::ClassRawType: {
             if (rt && rt->innerTypeIdx != 0) baseRegs[0] = rt->innerTypeIdx;
+            return true;
+        }
+        case HostFuncId::ClassIsGeneric: {
+            storeBool(rt && rt->isGeneric);
             return true;
         }
         case HostFuncId::ClassDeclaredFields: {
@@ -4876,7 +5580,21 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 const size_t ad = heap_.arenaDepth(&nCtx->arena);
                 nCtx->frames[0] = CallFrame{.fn = &module.functions[ctorFnIdx], .fnIdx = ctorFnIdx, .base = 0, .ip = 0, .arenaBaseDepth = ad};
                 nCtx->frameCount = 1;
-                const bool ok = runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+                bool ok = false;
+                {
+                    struct Guard {
+                        std::mutex& m; std::vector<const ExecContext*>& v; const ExecContext* c;
+                        Guard(std::mutex& mx, std::vector<const ExecContext*>& vec, const ExecContext* p) : m(mx), v(vec), c(p) {
+                            std::lock_guard<std::mutex> lk(m); v.push_back(c);
+                        }
+                        ~Guard() {
+                            std::lock_guard<std::mutex> lk(m);
+                            auto it = std::find(v.begin(), v.end(), c);
+                            if (it != v.end()) v.erase(it);
+                        }
+                    } g(activeCtxMutex_, activeCtxs_, nCtx.get());
+                    ok = runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+                }
                 for (uint32_t sOff : strSlots) StringFrame::loadFromSlots(nCtx->stack.data() + sOff).destroy();
                 heap_.exitArena(module, &nCtx->arena);
                 if (!ok) {
@@ -4919,7 +5637,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 else baseRegs[0] = 0u;
                 return true;
             }
-            if (const auto* hdr = asObjPtr(targetH)) {
+            if (const auto* hdr = asObjPtr(targetH);
+                hdr && heap_.isLiveObjectPtr(hdr) && hdr->kind == static_cast<uint8_t>(HeapKind::Object) &&
+                hdr->classIdx < module.classes.size() &&
+                rf->slotOffset < module.classes[hdr->classIdx].totalSlots) {
                 const uint64_t* slots = reinterpret_cast<const uint64_t*>(hdr + 1);
                 baseRegs[0] = slots[rf->slotOffset];
             } else {
@@ -4930,21 +5651,41 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
         case HostFuncId::FieldSetValue: {
             const uint64_t targetH = argRegs[0];
             const uint64_t val = argRegs[1];
-            if (!rf || (!rf->isClassManage && targetH == 0u)) {
+            if (!rf || rf->isLock || (!rf->isClassManage && targetH == 0u)) {
                 storeBool(false);
                 return true;
             }
             if (rf->isClassManage) {
                 if (rf->slotOffset < globals_.size()) {
+                    const uint64_t oldVal = globals_[rf->slotOffset];
                     globals_[rf->slotOffset] = val;
+                    if (std::binary_search(module.globalRefSlots.begin(), module.globalRefSlots.end(), rf->slotOffset)) {
+                        heap_.writeBarrier(nullptr, asObjPtr(val), asObjPtr(oldVal));
+                    }
                     storeBool(true);
                 } else {
                     storeBool(false);
                 }
                 return true;
             }
-            if (auto* hdr = asObjPtr(targetH)) {
+            if (auto* hdr = asObjPtr(targetH);
+                hdr && heap_.isLiveObjectPtr(hdr) && hdr->kind == static_cast<uint8_t>(HeapKind::Object) &&
+                hdr->classIdx < module.classes.size() &&
+                rf->slotOffset < module.classes[hdr->classIdx].totalSlots) {
+                const auto* ownerRt = (rf->ownerTypeIdx > 0 && rf->ownerTypeIdx <= module.reflectTypes.size())
+                    ? &module.reflectTypes[rf->ownerTypeIdx - 1] : nullptr;
+                if (ownerRt && ownerRt->classIdx != 0xFFFFu && hdr->classIdx != ownerRt->classIdx) {
+                    const auto& bases = module.classes[hdr->classIdx].baseClassIndices;
+                    if (std::find(bases.begin(), bases.end(), ownerRt->classIdx) == bases.end()) {
+                        storeBool(false);
+                        return true;
+                    }
+                }
                 uint64_t* slots = reinterpret_cast<uint64_t*>(hdr + 1);
+                const auto& refOffs = module.classes[hdr->classIdx].refFieldOffsets;
+                if (std::find(refOffs.begin(), refOffs.end(), rf->slotOffset) != refOffs.end()) {
+                    heap_.writeBarrier(hdr, asObjPtr(val), asObjPtr(slots[rf->slotOffset]));
+                }
                 slots[rf->slotOffset] = val;
                 storeBool(true);
             } else {
@@ -4959,7 +5700,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 return true;
             }
             if (rf->isClassManage) {
-                if (rf->slotOffset + 2 < globals_.size()) {
+                if (static_cast<size_t>(rf->slotOffset) + 2 < globals_.size()) {
                     const StringFrame sf = StringFrame::loadFromSlots(&globals_[rf->slotOffset]);
                     StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sf.view()));
                 } else {
@@ -4967,7 +5708,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 }
                 return true;
             }
-            if (const auto* hdr = asObjPtr(targetH)) {
+            if (const auto* hdr = asObjPtr(targetH);
+                hdr && heap_.isLiveObjectPtr(hdr) && hdr->kind == static_cast<uint8_t>(HeapKind::Object) &&
+                hdr->classIdx < module.classes.size() &&
+                static_cast<size_t>(rf->slotOffset) + ir::kStringSlots <= module.classes[hdr->classIdx].totalSlots) {
                 const uint64_t* slots = reinterpret_cast<const uint64_t*>(hdr + 1);
                 const StringFrame sf = StringFrame::loadFromSlots(slots + rf->slotOffset);
                 StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(sf.view()));
@@ -4980,12 +5724,12 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             const uint64_t targetH = argRegs[0];
             const StringFrame sf = StringFrame::loadFromSlots(argRegs + 1);
             const std::string valCopy(sf.view());
-            if (!rf || (!rf->isClassManage && targetH == 0u)) {
+            if (!rf || rf->isLock || (!rf->isClassManage && targetH == 0u)) {
                 storeBool(false);
                 return true;
             }
             if (rf->isClassManage) {
-                if (rf->slotOffset + 2 < globals_.size()) {
+                if (static_cast<size_t>(rf->slotOffset) + 2 < globals_.size()) {
                     StringFrame::loadFromSlots(&globals_[rf->slotOffset]).destroy();
                     StringFrame::storeToSlots(&globals_[rf->slotOffset], StringFrame::makeFromView(valCopy));
                     storeBool(true);
@@ -4994,7 +5738,19 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 }
                 return true;
             }
-            if (auto* hdr = asObjPtr(targetH)) {
+            if (auto* hdr = asObjPtr(targetH);
+                hdr && heap_.isLiveObjectPtr(hdr) && hdr->kind == static_cast<uint8_t>(HeapKind::Object) &&
+                hdr->classIdx < module.classes.size() &&
+                static_cast<size_t>(rf->slotOffset) + ir::kStringSlots <= module.classes[hdr->classIdx].totalSlots) {
+                const auto* ownerRt = (rf->ownerTypeIdx > 0 && rf->ownerTypeIdx <= module.reflectTypes.size())
+                    ? &module.reflectTypes[rf->ownerTypeIdx - 1] : nullptr;
+                if (ownerRt && ownerRt->classIdx != 0xFFFFu && hdr->classIdx != ownerRt->classIdx) {
+                    const auto& bases = module.classes[hdr->classIdx].baseClassIndices;
+                    if (std::find(bases.begin(), bases.end(), ownerRt->classIdx) == bases.end()) {
+                        storeBool(false);
+                        return true;
+                    }
+                }
                 uint64_t* slots = reinterpret_cast<uint64_t*>(hdr + 1);
                 StringFrame::loadFromSlots(slots + rf->slotOffset).destroy();
                 StringFrame::storeToSlots(slots + rf->slotOffset, StringFrame::makeFromView(valCopy));
@@ -5173,6 +5929,65 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             baseRegs[0] = ok ? 1u : 0u;
             return true;
         }
+        case HostFuncId::CryptoArgon2idHash: {
+            const StringFrame pw = StringFrame::loadFromSlots(baseRegs);
+            std::string res;
+            try {
+                res = crypto::argon2idHash(pw.view());
+            } catch (const std::exception& e) {
+                StringFrame::loadFromSlots(baseRegs).destroy();
+                outError = e.what();
+                return false;
+            }
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            storeStr(res);
+            return true;
+        }
+        case HostFuncId::CryptoArgon2idVerify: {
+            const StringFrame pw = StringFrame::loadFromSlots(baseRegs);
+            const StringFrame h = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const bool ok = crypto::argon2idVerify(pw.view(), h.view());
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::CryptoAes256GcmEncrypt: {
+            const StringFrame keyF = StringFrame::loadFromSlots(baseRegs);
+            const StringFrame ptF = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const StringFrame aadF = StringFrame::loadFromSlots(baseRegs + 2 * ir::kStringSlots);
+            std::string res;
+            try {
+                res = crypto::aes256GcmEncryptHex(keyF.view(), ptF.view(), aadF.view());
+            } catch (const std::exception& e) {
+                StringFrame::loadFromSlots(baseRegs).destroy();
+                StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+                StringFrame::loadFromSlots(baseRegs + 2 * ir::kStringSlots).destroy();
+                outError = e.what();
+                return false;
+            }
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+            StringFrame::loadFromSlots(baseRegs + 2 * ir::kStringSlots).destroy();
+            storeStr(res);
+            return true;
+        }
+        case HostFuncId::CryptoAes256GcmDecrypt: {
+            const StringFrame keyF = StringFrame::loadFromSlots(baseRegs);
+            const StringFrame ctF = StringFrame::loadFromSlots(baseRegs + ir::kStringSlots);
+            const StringFrame aadF = StringFrame::loadFromSlots(baseRegs + 2 * ir::kStringSlots);
+            std::string pt;
+            const bool ok = crypto::aes256GcmDecryptHex(keyF.view(), ctF.view(), aadF.view(), pt);
+            StringFrame::loadFromSlots(baseRegs).destroy();
+            StringFrame::loadFromSlots(baseRegs + ir::kStringSlots).destroy();
+            StringFrame::loadFromSlots(baseRegs + 2 * ir::kStringSlots).destroy();
+            if (!ok) {
+                outError = "CryptoException: AES-256-GCM authentication failed";
+                return false;
+            }
+            storeStr(pt);
+            return true;
+        }
         case HostFuncId::CryptoRandomHex: {
             const size_t n = static_cast<size_t>(std::max<int64_t>(0, asI64(baseRegs[0])));
             const std::string res = crypto::randomHex(n);
@@ -5196,14 +6011,19 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             return true;
         }
         case HostFuncId::PlatformEnv: {
+            if (remainingStackSlots <= ir::kStringSlots) {
+                outError = "RegisterStackOverflowError in Platform.env";
+                return false;
+            }
             const StringFrame sf = StringFrame::loadFromSlots(baseRegs);
             const std::string nameCopy(sf.view());
             StringFrame::loadFromSlots(baseRegs).destroy();
-            const std::string val = core::platform::envVar(nameCopy.c_str());
-            if (val.empty()) {
-                for (uint8_t si = 0; si < ir::kStringSlots; ++si) baseRegs[si] = 0;
+            const char* raw = std::getenv(nameCopy.c_str());
+            if (!raw) {
+                for (uint8_t si = 0; si <= ir::kStringSlots; ++si) baseRegs[si] = 0;
             } else {
-                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(val));
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(raw));
+                baseRegs[ir::kStringSlots] = 1u;
             }
             return true;
         }
@@ -5369,6 +6189,19 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
         case HostFuncId::MethodIsLazy:        storeBool(rm && rm->isLazy); return true;
         case HostFuncId::MethodIsConstructor: storeBool(rm && rm->isConstructor); return true;
         case HostFuncId::MethodIsDestructor:  storeBool(rm && rm->isDestructor); return true;
+        case HostFuncId::MethodIsGeneric:     storeBool(rm && rm->isGeneric); return true;
+        case HostFuncId::MethodTypeArguments: {
+            std::vector<uint64_t> targs;
+            if (rm) {
+                for (uint32_t ti : rm->typeArgIndices) targs.push_back(ti);
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(targs.size()), 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Method.typeArguments"; return false; }
+            uint64_t* d = heap_.arrayData(arr);
+            for (size_t i = 0; i < targs.size(); ++i) d[i] = targs[i];
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
 
         case HostFuncId::ParamTypeObj:
             baseRegs[0] = rp ? static_cast<uint64_t>(rp->typeIdx) : 0u;
@@ -5949,19 +6782,26 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
         }
         case HostFuncId::ChannelTryReceive: {
             const uint64_t id = baseRegs[0];
+            const bool tagged = (baseRegs[1] != 0);
             std::shared_ptr<ConcurrencyRuntime::ChannelBox> cb;
             {
                 std::lock_guard<std::mutex> lk(rt_->regMutex);
                 if (auto it = rt_->channels.find(id); it != rt_->channels.end()) cb = it->second;
             }
             if (!cb) { outError = "NullPointerException in Channel.tryReceive"; return false; }
+            const size_t needSlots = static_cast<size_t>(cb->elemSlots) + (tagged ? 1u : 0u);
+            if (remainingStackSlots < needSlots) {
+                outError = "RegisterStackOverflowError in Channel.tryReceive";
+                return false;
+            }
             std::lock_guard<std::mutex> clk(cb->mtx);
             if (!cb->queue.empty()) {
                 auto item = std::move(cb->queue.front());
                 cb->queue.pop_front();
                 std::memcpy(baseRegs, item.data(), static_cast<size_t>(cb->elemSlots) * sizeof(uint64_t));
+                if (tagged) baseRegs[cb->elemSlots] = 1u;
             } else {
-                std::memset(baseRegs, 0, static_cast<size_t>(cb->elemSlots) * sizeof(uint64_t));
+                std::memset(baseRegs, 0, static_cast<size_t>(cb->elemSlots + (tagged ? 1 : 0)) * sizeof(uint64_t));
             }
             return true;
         }
@@ -8520,6 +9360,9 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 char* pragmaErr = nullptr;
                 api.exec(rawDb, "PRAGMA journal_mode=WAL;", nullptr, nullptr, &pragmaErr);
                 if (pragmaErr) api.freeFn(pragmaErr);
+                char* fkErr = nullptr;
+                api.exec(rawDb, "PRAGMA foreign_keys=ON;", nullptr, nullptr, &fkErr);
+                if (fkErr) api.freeFn(fkErr);
                 if (timeoutMs > 0) {
                     const std::string busySql = "PRAGMA busy_timeout=" + std::to_string(timeoutMs) + ";";
                     char* busyErr = nullptr;
@@ -10413,22 +11256,71 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             return true;
         }
         case HostFuncId::ValueHashCode: {
+            static const auto kSipKey = []() {
+                uint64_t k0 = 0x0706050403020100ULL;
+                uint64_t k1 = 0x0f0e0d0c0b0a0908ULL;
+                if (const char* envSeed = std::getenv("FEYRN_HASH_SEED"); envSeed && *envSeed) {
+                    uint64_t s = 0xcbf29ce484222325ULL;
+                    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(envSeed); *p; ++p) {
+                        s = (s ^ *p) * 0x100000001b3ULL;
+                    }
+                    k0 ^= s;
+                    k1 ^= (s * 0x9e3779b97f4a7c15ULL);
+                } else {
+                    std::random_device rd;
+                    k0 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+                    k1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+                }
+                return std::pair<uint64_t, uint64_t>{k0, k1};
+            }();
+            auto rotl64 = [](uint64_t x, int b) noexcept -> uint64_t {
+                return (x << b) | (x >> (64 - b));
+            };
+            auto sipRound = [&](uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) noexcept {
+                v0 += v1; v1 = rotl64(v1, 13); v1 ^= v0; v0 = rotl64(v0, 32);
+                v2 += v3; v3 = rotl64(v3, 16); v3 ^= v2;
+                v0 += v3; v3 = rotl64(v3, 21); v3 ^= v0;
+                v2 += v1; v1 = rotl64(v1, 17); v1 ^= v2; v2 = rotl64(v2, 32);
+            };
+            auto sipHash13 = [&](const uint8_t* data, size_t len) noexcept -> uint64_t {
+                uint64_t v0 = 0x736f6d6570736575ULL ^ kSipKey.first;
+                uint64_t v1 = 0x646f72616e646f6dULL ^ kSipKey.second;
+                uint64_t v2 = 0x6c7967656e657261ULL ^ kSipKey.first;
+                uint64_t v3 = 0x7465646279746573ULL ^ kSipKey.second;
+                const size_t fullBlocks = len / 8;
+                for (size_t i = 0; i < fullBlocks; ++i) {
+                    uint64_t m = 0;
+                    std::memcpy(&m, data + i * 8, 8);
+                    v3 ^= m;
+                    sipRound(v0, v1, v2, v3);
+                    v0 ^= m;
+                }
+                uint64_t b = static_cast<uint64_t>(len) << 56;
+                const size_t rem = len & 7u;
+                for (size_t i = 0; i < rem; ++i) {
+                    b |= static_cast<uint64_t>(data[fullBlocks * 8 + i]) << (i * 8);
+                }
+                v3 ^= b;
+                sipRound(v0, v1, v2, v3);
+                v0 ^= b;
+                v2 ^= 0xffULL;
+                sipRound(v0, v1, v2, v3);
+                sipRound(v0, v1, v2, v3);
+                sipRound(v0, v1, v2, v3);
+                return v0 ^ v1 ^ v2 ^ v3;
+            };
+
             const bool isStr = (baseRegs[0] != 0);
             if (isStr) {
                 StringFrame sf = StringFrame::loadFromSlots(baseRegs + 1);
-                uint64_t h = 14695981039346656037ULL;
-                for (unsigned char c : sf.view()) {
-                    h ^= c;
-                    h *= 1099511628211ULL;
-                }
+                const std::string_view sv = sf.view();
+                const uint64_t h = sipHash13(reinterpret_cast<const uint8_t*>(sv.data()), sv.size());
                 sf.destroy();
                 baseRegs[0] = fromI64(static_cast<int64_t>(h));
             } else {
-                uint64_t x = baseRegs[1];
-                x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-                x = x ^ (x >> 31);
-                baseRegs[0] = fromI64(static_cast<int64_t>(x));
+                const uint64_t x = baseRegs[1];
+                const uint64_t h = sipHash13(reinterpret_cast<const uint8_t*>(&x), sizeof(x));
+                baseRegs[0] = fromI64(static_cast<int64_t>(h));
             }
             return true;
         }
@@ -10638,10 +11530,29 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 return makeStrArr({"-1", "", "Archive path arguments cannot start with '-'"});
             }
 #ifndef _WIN32
+            auto hasUnsafeEntry = [](const std::string& listing) -> bool {
+                std::istringstream iss(listing);
+                std::string entry;
+                while (std::getline(iss, entry)) {
+                    while (!entry.empty() && (entry.back() == '\r' || entry.back() == '\n')) entry.pop_back();
+                    if (entry.empty()) continue;
+                    if (entry.front() == '/' || entry.front() == '\\') return true;
+                    if (entry.size() >= 2 && std::isalpha(static_cast<unsigned char>(entry[0])) && entry[1] == ':') return true;
+                    std::filesystem::path ep(entry);
+                    for (const auto& part : ep) {
+                        if (part == "..") return true;
+                    }
+                }
+                return false;
+            };
             std::vector<std::string> argv;
             if (op == "zip_create") {
                 argv = {"zip", "-r", "-q", archPath, tgtPath};
             } else if (op == "zip_extract") {
+                const auto listRes = runArgv({"unzip", "-Z1", archPath});
+                if (listRes.size() < 2 || listRes[0] != "0" || hasUnsafeEntry(listRes[1])) {
+                    return makeStrArr({"-1", "", "Refusing to extract archive with unsafe path entry"});
+                }
                 std::error_code ec;
                 std::filesystem::create_directories(tgtPath, ec);
                 argv = {"unzip", "-o", "-q", archPath, "-d", tgtPath};
@@ -10650,14 +11561,18 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             } else if (op == "tar_create") {
                 const bool gz = archPath.ends_with(".gz") || archPath.ends_with(".tgz");
                 const std::string flag = gz ? "-czf" : "-cf";
-                if (!extra.empty()) argv = {"tar", flag, archPath, "-C", extra, tgtPath};
-                else argv = {"tar", flag, archPath, tgtPath};
+                if (!extra.empty()) argv = {"tar", "--force-local", flag, archPath, "-C", extra, tgtPath};
+                else argv = {"tar", "--force-local", flag, archPath, tgtPath};
             } else if (op == "tar_extract") {
+                const auto listRes = runArgv({"tar", "--force-local", "-tf", archPath});
+                if (listRes.size() < 2 || listRes[0] != "0" || hasUnsafeEntry(listRes[1])) {
+                    return makeStrArr({"-1", "", "Refusing to extract archive with unsafe path entry"});
+                }
                 std::error_code ec;
                 std::filesystem::create_directories(tgtPath, ec);
-                argv = {"tar", "-xf", archPath, "-C", tgtPath};
+                argv = {"tar", "--force-local", "--no-same-owner", "--no-same-permissions", "-xf", archPath, "-C", tgtPath};
             } else if (op == "tar_list") {
-                argv = {"tar", "-tf", archPath};
+                argv = {"tar", "--force-local", "-tf", archPath};
             } else {
                 return makeStrArr({"-1", "", "Unknown archive operation: " + op});
             }
@@ -11187,15 +12102,23 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             return true;
         }
         case HostFuncId::ArrayCopy: {
-            auto* src = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[0]));
+            ObjectHeader* srcHdr = asObjPtr(baseRegs[0]);
             const int64_t srcPos = asI64(baseRegs[1]);
-            auto* dst = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[2]));
+            ObjectHeader* dstHdr = asObjPtr(baseRegs[2]);
             const int64_t dstPos = asI64(baseRegs[3]);
             const int64_t len = asI64(baseRegs[4]);
-            if (!src || !dst) {
+            if (!srcHdr || !dstHdr) {
                 outError = "NullPointerException in Arrays.copy";
                 return false;
             }
+            if (!heap_.isLiveObjectPtr(srcHdr) || !heap_.isLiveObjectPtr(dstHdr) ||
+                srcHdr->kind != static_cast<uint8_t>(HeapKind::Array) ||
+                dstHdr->kind != static_cast<uint8_t>(HeapKind::Array)) {
+                outError = "TypeError: invalid array reference in Arrays.copy";
+                return false;
+            }
+            auto* src = reinterpret_cast<ArrayHeader*>(srcHdr);
+            auto* dst = reinterpret_cast<ArrayHeader*>(dstHdr);
             if (srcPos < 0 || dstPos < 0 || len < 0 ||
                 static_cast<uint64_t>(srcPos) + static_cast<uint64_t>(len) > src->length ||
                 static_cast<uint64_t>(dstPos) + static_cast<uint64_t>(len) > dst->length) {
@@ -11203,8 +12126,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 return false;
             }
             if (len == 0) return true;
-            if (src->elemSlots != dst->elemSlots) {
-                outError = "IllegalStateException: incompatible array element sizes in Arrays.copy";
+            const uint8_t kindMask = static_cast<uint8_t>(kHdrFlagRefElem | kHdrFlagStringElem);
+            if (src->elemSlots != dst->elemSlots ||
+                (src->header.flags & kindMask) != (dst->header.flags & kindMask)) {
+                outError = "IllegalStateException: incompatible array element types in Arrays.copy";
                 return false;
             }
             uint64_t* srcData = heap_.arrayData(src) + static_cast<uint64_t>(srcPos) * src->elemSlots;
@@ -11229,7 +12154,6 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 }
             } else {
                 if ((dst->header.flags & kHdrFlagRefElem) != 0 &&
-                    dst->header.color == static_cast<uint8_t>(HeapColor::Safe) &&
                     dst->elemSlots == 1) {
                     for (int64_t i = 0; i < len; ++i) {
                         heap_.writeBarrier(&dst->header,

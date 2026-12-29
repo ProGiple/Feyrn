@@ -4408,8 +4408,15 @@ void TypeChecker::checkMethod(ClassSymbol&  , MethodSig& sig) {
                         return true;
                     }
                     return false;
+                } else if constexpr (std::is_same_v<T, frontend::VarDeclStmt> ||
+                                     std::is_same_v<T, frontend::DeferStmt> ||
+                                     std::is_same_v<T, frontend::DeleteStmt> ||
+                                     std::is_same_v<T, frontend::LoopControlStmt> ||
+                                     std::is_same_v<T, frontend::EnsureStmt> ||
+                                     std::is_same_v<T, frontend::ConstructStmt>) {
+                    return false;
                 } else {
-                    return true; // Conservative for while/for/try/arena/provide/when
+                    return true; // Conservative for while/for/try/arena/provide
                 }
             }, st->node);
         };
@@ -5044,8 +5051,16 @@ void TypeChecker::checkThatStmt(const frontend::ThatStmt& stmt, core::Span span)
         reportError("'that' value of type '" + ctx_.types.get(valType).name +
                     "' does not match expected 'when' type '" + ctx_.types.get(expected).name + "'", span);
     }
-    if (!whenInferredStack_.empty() && whenInferredStack_.back() == kErrorType) {
-        whenInferredStack_.back() = ctx_.types.materialize(valType);
+    if (!whenInferredStack_.empty()) {
+        const TypeID mat = ctx_.types.materialize(valType);
+        if (whenInferredStack_.back() == kErrorType) {
+            whenInferredStack_.back() = mat;
+        } else if (whenInferredStack_.back() != mat &&
+                   (expected == kAnyType ||
+                    (ctx_.types.get(expected).kind == TypeKind::Nullable &&
+                     ctx_.types.get(expected).inner == kAnyType))) {
+            whenInferredStack_.back() = expected;
+        }
     }
 }
 
@@ -5346,8 +5361,14 @@ TypeID TypeChecker::checkWhenCommon(const frontend::Expr& subject,
                     reportError("'when' branch returns '" + ctx_.types.get(valType).name +
                                 "', expected '" + ctx_.types.get(expectedType).name + "'", br.exprBody->span);
                 }
+                const TypeID mat = ctx_.types.materialize(valType);
                 if (whenInferredStack_.back() == kErrorType) {
-                    whenInferredStack_.back() = ctx_.types.materialize(valType);
+                    whenInferredStack_.back() = mat;
+                } else if (whenInferredStack_.back() != mat &&
+                           (expectedType == kAnyType ||
+                            (ctx_.types.get(expectedType).kind == TypeKind::Nullable &&
+                             ctx_.types.get(expectedType).inner == kAnyType))) {
+                    whenInferredStack_.back() = expectedType;
                 }
             }
         } else if (br.body) {
@@ -5442,8 +5463,11 @@ TypeID TypeChecker::checkWhenCommon(const frontend::Expr& subject,
         const TypeID inferred = whenInferredStack_.back();
         whenResultStack_.pop_back();
         whenInferredStack_.pop_back();
-        if (expectedType != kErrorType && expectedType != kAnyType) return expectedType;
-        return (inferred != kErrorType) ? inferred : kNoneType;
+        const bool isAnyOrAnyNull = (expectedType == kAnyType ||
+                                     (ctx_.types.get(expectedType).kind == TypeKind::Nullable &&
+                                      ctx_.types.get(expectedType).inner == kAnyType));
+        if (expectedType != kErrorType && !isAnyOrAnyNull) return expectedType;
+        return (inferred != kErrorType) ? inferred : (isAnyOrAnyNull ? expectedType : kNoneType);
     }
     return kNoneType;
 }
@@ -6263,8 +6287,46 @@ TypeID TypeChecker::checkTernaryExpr(const frontend::TernaryExpr& expr, core::Sp
     if (condType != kErrorType && condType != kBoolType) {
         reportError("Ternary condition must be 'bool'", expr.condition->span);
     }
-    const TypeID t1 = checkExpr(*expr.thenExpr, expectedType);
-    const TypeID t2 = checkExpr(*expr.elseExpr, expectedType);
+
+    std::string_view narrowName{};
+    bool narrowInElse = false;
+    TypeID narrowType = kErrorType;
+    if (const auto* bin = std::get_if<frontend::BinaryExpr>(&expr.condition->node);
+        bin && (bin->op == frontend::TokenKind::EqEq || bin->op == frontend::TokenKind::BangEq)) {
+        const frontend::IdentExpr* id = nullptr;
+        bool hasNull = false;
+        if (const auto* lid = std::get_if<frontend::IdentExpr>(&bin->left->node);
+            lid && std::holds_alternative<frontend::LiteralExpr>(bin->right->node) &&
+            std::get<frontend::LiteralExpr>(bin->right->node).kind == frontend::TokenKind::KwNull) {
+            id = lid; hasNull = true;
+        } else if (const auto* rid = std::get_if<frontend::IdentExpr>(&bin->right->node);
+                   rid && std::holds_alternative<frontend::LiteralExpr>(bin->left->node) &&
+                   std::get<frontend::LiteralExpr>(bin->left->node).kind == frontend::TokenKind::KwNull) {
+            id = rid; hasNull = true;
+        }
+        if (hasNull && id) {
+            if (const LocalSymbol* lv = resolveLocal(id->name)) {
+                const TypeInfo& li = ctx_.types.get(lv->type);
+                if (li.kind == TypeKind::Nullable) {
+                    narrowName = id->name;
+                    narrowInElse = (bin->op == frontend::TokenKind::EqEq);
+                    narrowType = li.inner;
+                }
+            }
+        }
+    }
+
+    auto checkBranch = [&](const frontend::Expr& br, bool applyNarrow) -> TypeID {
+        if (!applyNarrow) return checkExpr(br, expectedType);
+        narrowedScopes_.emplace_back();
+        narrowedScopes_.back()[narrowName] = narrowType;
+        const TypeID bt = checkExpr(br, expectedType);
+        narrowedScopes_.pop_back();
+        return bt;
+    };
+
+    const TypeID t1 = checkBranch(*expr.thenExpr, !narrowName.empty() && !narrowInElse);
+    const TypeID t2 = checkBranch(*expr.elseExpr, !narrowName.empty() && narrowInElse);
     if (t1 == kErrorType || t2 == kErrorType) return kErrorType;
 
     if (const TypeID common = ctx_.types.commonNumericType(t1, t2); common != kErrorType) return common;
@@ -7987,15 +8049,19 @@ void TypeChecker::checkFieldInits(TypeID targetType,
                         std::string(*a.name) + "'", a.span);
             continue;
         }
+        const TypeID ownerTid = (f->ownerTypeId != kErrorType) ? f->ownerTypeId : baseType;
+        const ClassSymbol* ownerCls = findClassByType(ownerTid);
+        checkMemberVisibility(ownerTid,
+                              (ownerCls && ownerCls->decl) ? ownerCls->decl->name : std::string_view(ctx_.types.get(ownerTid).name),
+                              f->accessModifier, *a.name, a.span);
         if (f->isClassManage) {
             reportError("Cannot initialize static ('class-manage') field '" + std::string(*a.name) +
                         "' in initializer block", a.span);
             continue;
         }
-        if (f->isLock && hasExplicitCtor) {
+        if (f->isLock && (hasExplicitCtor || (f->decl && f->decl->initializer))) {
             reportError("Cannot modify 'lock' field '" + std::string(*a.name) +
-                        "' in initializer block because '" + ctx_.types.get(baseType).name +
-                        "' declares an explicit constructor; pass values via 'new' constructor arguments", a.span);
+                        "' in initializer block", a.span);
             continue;
         }
         if (valType != kErrorType && !isAssignableWithHierarchy(f->type, valType)) {
@@ -9689,7 +9755,167 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
     const ClassSymbol* ownerCls = findClassByType(method->ownerTypeId);
     const bool isLambdaContractCall = method->isEmbody && ownerCls && ownerCls->decl && ownerCls->decl->isLambdaContract;
     const bool isCoreValueMethod = (method->name == "equals" || method->name == "hashCode" || method->name == "toString");
-    if (ctx_.props.noGcLint && currentMethod_ && currentMethod_->isNoGc && !method->isNoGc && !isLambdaContractCall && !isCoreValueMethod) {
+    auto isEffectivelyNoGc = [&](const MethodSig* root) -> bool {
+        struct NoGcChecker {
+            TypeChecker& tc;
+            std::unordered_set<const MethodSig*> visited{};
+
+            bool checkMethod(const MethodSig* m) {
+                if (!m) return false;
+                if (m->isNoGc) return true;
+                const ClassSymbol* mo = tc.findClassByType(m->ownerTypeId);
+                if (mo && mo->isNoGc) return true;
+                if (m->name == "equals" || m->name == "hashCode" || m->name == "toString") return true;
+                if (m->isEmbody && mo && mo->decl && mo->decl->isLambdaContract) return true;
+                if (!m->decl || !m->decl->body) return false;
+                if (!visited.insert(m).second) return true;
+                return stmtIsNoGc(m->decl->body.get());
+            }
+
+            bool exprIsNoGc(const frontend::Expr* e) {
+                if (!e) return true;
+                if (auto cit = tc.ctx_.resolvedCalls.find(e); cit != tc.ctx_.resolvedCalls.end() && cit->second) {
+                    if (!checkMethod(cit->second)) return false;
+                }
+                return std::visit(Overloaded{
+                    [&](const frontend::NewExpr&) { return false; },
+                    [&](const frontend::LambdaExpr&) { return false; },
+                    [&](const frontend::ArrayLiteralExpr&) { return false; },
+                    [&](const frontend::CopyExpr&) { return false; },
+                    [&](const frontend::GroupingExpr& g) { return exprIsNoGc(g.inner.get()); },
+                    [&](const frontend::UnaryExpr& u) { return exprIsNoGc(u.operand.get()); },
+                    [&](const frontend::BinaryExpr& b) { return exprIsNoGc(b.left.get()) && exprIsNoGc(b.right.get()); },
+                    [&](const frontend::CallExpr& c) {
+                        if (!exprIsNoGc(c.callee.get())) return false;
+                        for (const auto& a : c.args) {
+                            if (!exprIsNoGc(a.value.get())) return false;
+                        }
+                        return true;
+                    },
+                    [&](const frontend::MemberExpr& mem) { return exprIsNoGc(mem.object.get()); },
+                    [&](const frontend::IndexExpr& ix) { return exprIsNoGc(ix.object.get()) && exprIsNoGc(ix.index.get()); },
+                    [&](const frontend::CastExpr& c) { return exprIsNoGc(c.expr.get()); },
+                    [&](const frontend::TupleExpr& tup) {
+                        for (const auto& el : tup.elements) {
+                            if (!exprIsNoGc(el.get())) return false;
+                        }
+                        return true;
+                    },
+                    [&](const frontend::CascadeExpr& cas) {
+                        if (!exprIsNoGc(cas.target.get())) return false;
+                        if (!exprIsNoGc(cas.assignRhs.get())) return false;
+                        for (const auto& a : cas.args) {
+                            if (!exprIsNoGc(a.value.get())) return false;
+                        }
+                        return true;
+                    },
+                    [&](const frontend::WhenExpr& we) {
+                        if (!exprIsNoGc(we.subject.get())) return false;
+                        for (const auto& br : we.branches) {
+                            if (br.guard && !exprIsNoGc(br.guard.get())) return false;
+                            if (br.exprBody && !exprIsNoGc(br.exprBody.get())) return false;
+                            if (br.body && !stmtIsNoGc(br.body.get())) return false;
+                        }
+                        return true;
+                    },
+                    [&](const frontend::TernaryExpr& t) {
+                        return exprIsNoGc(t.condition.get()) && exprIsNoGc(t.thenExpr.get()) && exprIsNoGc(t.elseExpr.get());
+                    },
+                    [&](const auto&) { return true; }
+                }, e->node);
+            }
+
+            bool stmtIsNoGc(const frontend::Stmt* s) {
+                if (!s) return true;
+                return std::visit(Overloaded{
+                    [&](const frontend::BlockStmt& b) {
+                        for (const auto& st : b.statements) {
+                            if (!stmtIsNoGc(st.get())) return false;
+                        }
+                        return true;
+                    },
+                    [&](const frontend::VarDeclStmt& v) {
+                        const bool isNonGcColor = v.memoryColor &&
+                            (*v.memoryColor == frontend::TokenKind::KwScoped ||
+                             *v.memoryColor == frontend::TokenKind::KwManual ||
+                             *v.memoryColor == frontend::TokenKind::KwArena);
+                        if (isNonGcColor && v.initializer &&
+                            std::holds_alternative<frontend::NewExpr>(v.initializer->node)) {
+                            const auto& ne = std::get<frontend::NewExpr>(v.initializer->node);
+                            if (ne.arraySize && !exprIsNoGc(ne.arraySize.get())) return false;
+                            for (const auto& fi : ne.fieldInits) {
+                                if (!exprIsNoGc(fi.value.get())) return false;
+                            }
+                            return true;
+                        }
+                        return exprIsNoGc(v.initializer.get());
+                    },
+                    [&](const frontend::ExprStmt& e) { return exprIsNoGc(e.expr.get()); },
+                    [&](const frontend::ReturnStmt& r) {
+                        for (const auto& rv : r.values) {
+                            if (!exprIsNoGc(rv.get())) return false;
+                        }
+                        return true;
+                    },
+                    [&](const frontend::IfStmt& i) {
+                        for (const auto& br : i.branches) {
+                            if (!exprIsNoGc(br.condition.get()) || !stmtIsNoGc(br.body.get())) return false;
+                        }
+                        return (!i.elseBranch || stmtIsNoGc(i.elseBranch.get())) &&
+                               (!i.afterBranch || stmtIsNoGc(i.afterBranch.get()));
+                    },
+                    [&](const frontend::WhileStmt& w) {
+                        return exprIsNoGc(w.condition.get()) && stmtIsNoGc(w.body.get()) &&
+                               (!w.elseBranch || stmtIsNoGc(w.elseBranch.get())) &&
+                               (!w.afterBranch || stmtIsNoGc(w.afterBranch.get()));
+                    },
+                    [&](const frontend::DoWhileStmt& d) {
+                        return exprIsNoGc(d.condition.get()) && stmtIsNoGc(d.body.get()) &&
+                               (!d.afterBranch || stmtIsNoGc(d.afterBranch.get()));
+                    },
+                    [&](const frontend::ForInStmt& f) {
+                        return exprIsNoGc(f.startOrIterable.get()) &&
+                               exprIsNoGc(f.rangeEnd.get()) &&
+                               exprIsNoGc(f.step.get()) &&
+                               stmtIsNoGc(f.body.get()) &&
+                               (!f.elseBranch || stmtIsNoGc(f.elseBranch.get())) &&
+                               (!f.afterBranch || stmtIsNoGc(f.afterBranch.get()));
+                    },
+                    [&](const frontend::ForCStmt& f) {
+                        return (!f.init || stmtIsNoGc(f.init.get())) &&
+                               (!f.condition || exprIsNoGc(f.condition.get())) &&
+                               (!f.step || exprIsNoGc(f.step.get())) &&
+                               stmtIsNoGc(f.body.get()) &&
+                               (!f.elseBranch || stmtIsNoGc(f.elseBranch.get())) &&
+                               (!f.afterBranch || stmtIsNoGc(f.afterBranch.get()));
+                    },
+                    [&](const frontend::WhenStmt& ws) {
+                        if (!exprIsNoGc(ws.subject.get())) return false;
+                        for (const auto& br : ws.branches) {
+                            if (br.guard && !exprIsNoGc(br.guard.get())) return false;
+                            if (br.exprBody && !exprIsNoGc(br.exprBody.get())) return false;
+                            if (br.body && !stmtIsNoGc(br.body.get())) return false;
+                        }
+                        return true;
+                    },
+                    [&](const frontend::ThatStmt& t) { return exprIsNoGc(t.value.get()); },
+                    [&](const frontend::TryStmt& t) {
+                        if (!stmtIsNoGc(t.body.get())) return false;
+                        for (const auto& c : t.catches) {
+                            if (!stmtIsNoGc(c.body.get())) return false;
+                        }
+                        return (!t.elseBranch || stmtIsNoGc(t.elseBranch.get())) &&
+                               (!t.afterBranch || stmtIsNoGc(t.afterBranch.get()));
+                    },
+                    [&](const auto&) { return true; }
+                }, s->node);
+            }
+        };
+        NoGcChecker checker{*this};
+        return checker.checkMethod(root);
+    };
+    if (ctx_.props.noGcLint && currentMethod_ && currentMethod_->isNoGc &&
+        !method->isNoGc && !isLambdaContractCall && !isCoreValueMethod && !isEffectivelyNoGc(method)) {
         reportWarning("Calling GC method '" + std::string(method->name) +
                       "' from '*no-gc' context", span);
     }
@@ -10162,16 +10388,18 @@ bool TypeChecker::isAssignableWithHierarchy(TypeID target, TypeID source) const 
         return false;
     }
 
-    if (t.kind == TypeKind::Nullable || t.kind == TypeKind::Exceptional) {
-        return source == kNullType || isAssignableWithHierarchy(t.inner, source);
+    if (t.kind == TypeKind::Nullable) {
+        if (source == kNullType) return true;
+        if (s.kind == TypeKind::Nullable) return isAssignableWithHierarchy(t.inner, s.inner);
+        return isAssignableWithHierarchy(t.inner, source);
+    }
+    if (t.kind == TypeKind::Exceptional) {
+        return isAssignableWithHierarchy(t.inner, source);
     }
     if (t.kind == TypeKind::NonNull) {
         return s.kind == TypeKind::NonNull && isAssignableWithHierarchy(t.inner, s.inner);
     }
     if (s.kind == TypeKind::NonNull) {
-        return isAssignableWithHierarchy(target, s.inner);
-    }
-    if (s.kind == TypeKind::Nullable) {
         return isAssignableWithHierarchy(target, s.inner);
     }
 
@@ -10203,7 +10431,6 @@ bool TypeChecker::isAssignableWithHierarchy(TypeID target, TypeID source) const 
             if (ta.kind == TypeKind::NonNull) {
                 return sa.kind == TypeKind::NonNull && selfArg(selfArg, ta.inner, sa.inner);
             }
-            if (sa.kind == TypeKind::Nullable) return selfArg(selfArg, tArg, sa.inner);
             if (sa.kind == TypeKind::NonNull)  return selfArg(selfArg, tArg, sa.inner);
             return selfGen(selfGen, tArg, sArg);
         };

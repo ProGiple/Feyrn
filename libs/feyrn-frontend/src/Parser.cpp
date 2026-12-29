@@ -2548,7 +2548,14 @@ ExprPtr Parser::parseInfix(ExprPtr left, Precedence prec) {
                     gArgs.push_back(parseTypeRef(true));
                     if (errors_.size() != savedDiags) { ok = false; break; }
                 } while (match(TokenKind::Comma));
-                if (ok && match(TokenKind::Greater) && errors_.size() == savedDiags) {
+                bool closed = false;
+                if (pendingGreater_) {
+                    pendingGreater_ = false;
+                    closed = true;
+                } else if (match(TokenKind::Greater)) {
+                    closed = true;
+                }
+                if (ok && closed && errors_.size() == savedDiags) {
                     const TokenKind after = peek().kind;
                     if (after == TokenKind::LeftArrow || after == TokenKind::Semicolon ||
                         after == TokenKind::Dot || after == TokenKind::Comma ||

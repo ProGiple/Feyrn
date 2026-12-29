@@ -1,4 +1,5 @@
 namespace feyrn.util;
+import feyrn.core.*;
 
 // === Ordered Collection Contracts ===
 
@@ -956,6 +957,10 @@ public scoped class TreeList<T> {
 
     public get (T) {
         -arg index: int;
+        if index < 0 || index >= (nodeSize <- root) {
+            ex = new IndexOutOfBoundsException <- "TreeList index out of bounds: $[index]";
+            ex.throw;
+        }
         cur: int = root;
         rem: int = index;
         while cur >= 0 do {
@@ -969,6 +974,8 @@ public scoped class TreeList<T> {
                 cur = right[cur];
             }
         }
+        ex2 = new IndexOutOfBoundsException <- "TreeList index out of bounds: $[index]";
+        ex2.throw;
         return keys[0];
     }
 

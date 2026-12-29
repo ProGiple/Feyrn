@@ -66,7 +66,7 @@ public class Crypto {
     public class-manage lock pbkdf2Sha256 (string) {
         -arg password: string;
         -arg salt: string;
-        -arg iterations: int = 10000;
+        -arg iterations: int = 600000;
         -arg dkLen: int = 32;
         return "";
     }
@@ -74,7 +74,7 @@ public class Crypto {
     *native
     public class-manage lock bcryptHash (string) {
         -arg password: string;
-        -arg cost: int = 10;
+        -arg cost: int = 12;
         return "";
     }
 
@@ -83,6 +83,35 @@ public class Crypto {
         -arg password: string;
         -arg hash: string;
         return false;
+    }
+
+    *native
+    public class-manage lock argon2idHash (string) {
+        -arg password: string;
+        return "";
+    }
+
+    *native
+    public class-manage lock argon2idVerify (bool) {
+        -arg password: string;
+        -arg hash: string;
+        return false;
+    }
+
+    *native
+    public class-manage lock aes256GcmEncrypt (string) {
+        -arg keyHex: string;
+        -arg plaintext: string;
+        -arg aad: string = "";
+        return "";
+    }
+
+    *native
+    public class-manage lock aes256GcmDecrypt (string) {
+        -arg keyHex: string;
+        -arg ciphertextHex: string;
+        -arg aad: string = "";
+        return "";
     }
 
     *native

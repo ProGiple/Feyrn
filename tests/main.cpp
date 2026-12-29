@@ -5766,8 +5766,8 @@ class OnlyArgsApp {
 class InterpErrApp {
     main {
         n: int = 2;
-        x: int = n + 1;
-        Console.log <- "val=$[n ** -1]";
+        e: int = -1;
+        Console.log <- "val=$[n ** e]";
     }
 }
 )fy";
@@ -5788,7 +5788,8 @@ class InterpErrApp {
                      !vr.ok &&
                      vr.error.find("(line 6)") != std::string::npos &&
                      vr.error.find("Negative exponent in integer power") != std::string::npos &&
-                     !hint.empty());
+                     !hint.empty(),
+                     vr.error);
     }
 
     t.expectVmOutput("219. VM: ArrayList<int> heavy grow loop (scoped field ownership transfer, 0 leaks)", R"fy(
@@ -6257,7 +6258,7 @@ class GenericStrictApp {
 }
 )fy", true);
 
-    t.expectVmOutput("233. VM: 3-tier nullability (T? <- T/T!, T <- T?/T!), null-check narrowing to T!, and List<string?> variance", R"fy(
+    t.expectVmOutput("233. VM: 3-tier nullability (T? <- T/T!, strict T <- T? rejected), null-check narrowing to T!, and List<string?> variance", R"fy(
 import feyrn.util.*;
 *no-gc
 class NullPolymorphismApp {
@@ -6283,7 +6284,7 @@ class NullPolymorphismApp {
 
         r1: string = takeNullable <- sPlain;
         r2: string = takeNullable <- sStrict;
-        r3: string = takePlain <- sNull;
+        r3: string = takePlain <- (sNull ?? "nil");
         r4: string = takePlain <- sStrict;
         r5: string = earlyNarrow <- sNull;
 
@@ -13213,6 +13214,562 @@ class App {
     }
 }
 )fy", true);
+
+    // ── Wave 0 Security & Correctness Regression Suite ──────────────────────
+    t.expectVmOutput("Wave 0: nested try catches innermost handler first", R"fy(
+class App {
+    main {
+        outerErr: Exception? = null;
+        try outerErr {
+            innerErr: Exception? = null;
+            try innerErr {
+                ex = new Exception <- "boom";
+                ex.throw;
+            }
+            if innerErr != null {
+                Console.log <- "INNER";
+            }
+        }
+        if outerErr != null {
+            Console.log <- "OUTER";
+        }
+    }
+}
+)fy", "App::main", {"INNER"});
+
+    t.expectVmOutput("Wave 0: aliased short-circuit b = a && b", R"fy(
+class App {
+    main {
+        a: bool = false;
+        b: bool = true;
+        b = a && b;
+        Console.log <- b;
+    }
+}
+)fy", "App::main", {"false"});
+
+    t.expectVmOutput("Wave 0: tagged nullable preserves 0, false, empty string in ??", R"fy(
+class App {
+    main {
+        zi: int? = 0;
+        bf: bool? = false;
+        es: string? = "";
+        Console.log <- (zi ?? 99);
+        Console.log <- (bf ?? true);
+        Console.log <- "[" + (es ?? "fallback") + "]";
+        ni: int? = null;
+        Console.log <- (ni ?? 42);
+    }
+}
+)fy", "App::main", {"0", "false", "[]", "42"});
+
+    t.expectVmOutput("Wave 0: Union string/int field write & read without address leak", R"fy(
+class Holder {
+    public field uni: int || string = 7;
+}
+class App {
+    main {
+        h = new Holder;
+        h.uni = "world";
+        when h.uni {
+            as string s => Console.log <- s;
+            as int i => Console.log <- i;
+        }
+    }
+}
+)fy", "App::main", {"world"});
+
+    t.expectVmOutput("Wave 0: IR-15 ancestor destructor chaining runs child then base", R"fy(
+*no-gc
+class Base {
+    destructor {
+        Console.log <- "BASE_DTOR";
+    }
+}
+*no-gc
+class Child {
+    parent this public Base;
+    destructor {
+        Console.log <- "CHILD_DTOR";
+    }
+}
+*no-gc
+class App {
+    main {
+        scoped c = new Child;
+        Console.log <- "BODY";
+    }
+}
+)fy", "App::main", {"BODY", "CHILD_DTOR", "BASE_DTOR"});
+
+    {
+        // Wave 0: CFG verifier rejects type-confused bytecode (Scalar -> GET_FIELD / ARR_GET / STR_FREE)
+        auto makeBadMod = [](OpCode badOp, uint8_t a, uint8_t b, uint8_t c) {
+            BytecodeModule m;
+            FunctionChunk fn;
+            fn.name = "Bad::main";
+            fn.paramSlots = 0;
+            fn.returnSlots = 0;
+            fn.maxRegs = 8;
+            fn.code.push_back(encodeABx(OpCode::LoadI16, 0, 123));
+            fn.code.push_back(encodeABC(badOp, a, b, c));
+            fn.code.push_back(encodeABC(OpCode::Ret, 0, 0, 0));
+            m.funcIndex.emplace(fn.name, 0);
+            m.functions.push_back(std::move(fn));
+            return m;
+        };
+        std::string err1, err2, err3, err4;
+        t.expectBool("Wave 0: CFG verifier rejects Scalar -> GetField",
+                     !VirtualMachine::validateModule(makeBadMod(OpCode::GetField, 1, 0, 0), err1), err1);
+        t.expectBool("Wave 0: CFG verifier rejects Scalar -> ArrGet",
+                     !VirtualMachine::validateModule(makeBadMod(OpCode::ArrGet, 1, 0, 0), err2), err2);
+        t.expectBool("Wave 0: CFG verifier rejects Scalar -> StrFree",
+                     !VirtualMachine::validateModule(makeBadMod(OpCode::StrFree, 0, 0, 0), err3), err3);
+        {
+            BytecodeModule m;
+            FunctionChunk fn;
+            fn.name = "NoTerm::main";
+            fn.maxRegs = 4;
+            fn.code.push_back(encodeABx(OpCode::LoadI16, 0, 1));
+            m.funcIndex.emplace(fn.name, 0);
+            m.functions.push_back(std::move(fn));
+            t.expectBool("Wave 0: verifier rejects fall-off-end function",
+                         !VirtualMachine::validateModule(m, err4), err4);
+        }
+    }
+
+    {
+        // Wave 0: FbcSerializer rejects trailing garbage and malformed header
+        BytecodeModule m;
+        FunctionChunk fn;
+        fn.name = "Ok::main";
+        fn.maxRegs = 2;
+        fn.code.push_back(encodeABC(OpCode::Ret, 0, 0, 0));
+        m.funcIndex.emplace(fn.name, 0);
+        m.functions.push_back(std::move(fn));
+        auto bytes = FbcSerializer::serialize(m);
+        std::string okErr, badErr;
+        t.expectBool("Wave 0: FbcSerializer round-trip accepts valid .fbc",
+                     FbcSerializer::deserialize(bytes, &okErr).has_value(), okErr);
+        bytes.push_back(0xDE);
+        bytes.push_back(0xAD);
+        t.expectBool("Wave 0: FbcSerializer rejects trailing garbage bytes",
+                     !FbcSerializer::deserialize(bytes, &badErr).has_value(), badErr);
+    }
+
+    {
+        // Wave 0: VmSandboxPolicy enforces maxInstructions limit
+        const std::string spinSrc = R"fy(
+class Spin {
+    main {
+        i: int = 0;
+        *allow-infinite
+        while i >= 0 do {
+            i = i + 1;
+        }
+    }
+}
+)fy";
+        auto lr = Lexer(spinSrc).tokenize();
+        Parser p(lr.tokens, spinSrc);
+        auto prog = p.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        auto sema = tc.analyze(progs);
+        Compiler comp;
+        auto cr = comp.compile(progs, sema);
+        VirtualMachine vm;
+        VmConfig cfg;
+        cfg.sandbox.maxInstructions = 50000;
+        auto vr = vm.execute(cr.module, "Spin::main", cfg);
+        t.expectBool("Wave 0: VmSandboxPolicy maxInstructions stops infinite loop",
+                     !vr.ok && vr.error.find("instruction limit exceeded") != std::string::npos,
+                     "ok=" + std::to_string(vr.ok) + " err=" + vr.error);
+    }
+
+    {
+        // Wave 0: VmSandboxPolicy blocks File write in strictProps mode
+        const std::string fsSrc = R"fy(
+import feyrn.io.*;
+class BadWrite {
+    main {
+        f = new File <- "/tmp/feyrn_sb_should_not_exist.txt";
+        f.write <- "nope";
+    }
+}
+)fy";
+        auto lr = Lexer(fsSrc).tokenize();
+        Parser p(lr.tokens, fsSrc);
+        auto prog = p.parseProgram();
+        std::vector<const Program*> progs = coreProgs;
+        progs.push_back(&prog);
+        TypeChecker tc;
+        attachNativeMarkProcessors(tc);
+        auto sema = tc.analyze(progs);
+        Compiler comp;
+        auto cr = comp.compile(progs, sema);
+        VirtualMachine vm;
+        VmConfig cfg;
+        cfg.sandbox = VmSandboxPolicy::strictProps();
+        auto vr = vm.execute(cr.module, "BadWrite::main", cfg);
+        t.expectBool("Wave 0: strictProps sandbox blocks File.write",
+                     !vr.ok && vr.error.find("SandboxError") != std::string::npos, vr.error);
+    }
+
+    t.expectVmError("Wave 0: Arrays.arraycopy rejects mismatched element kinds", R"fy(
+import feyrn.util.*;
+class App {
+    main {
+        ints: int[] = [1, 2, 3];
+        strs: string[] = ["a", "b", "c"];
+        Arrays.arraycopy <- ints, 0, strs, 0, 2;
+    }
+}
+)fy", "App::main", "incompatible array element types");
+
+    // ── Wave 1 Security & Type System Regression Suite ──────────────────────
+    t.expectSema("Wave 1: T? -> T rejected strictly", R"fy(
+class App {
+    main {
+        x: int? = null;
+        y: int = x;
+        Console.log <- y;
+    }
+}
+)fy", true);
+
+    t.expectSema("Wave 1: null -> int~ rejected strictly", R"fy(
+class App {
+    bad (int~) {
+        return null;
+    }
+}
+)fy", true);
+
+    t.expectSema("Wave 1: new Secret { pin = 9999 } rejects private field", R"fy(
+class Secret {
+    private field pin: int = 1234;
+}
+class App {
+    main {
+        s = new Secret { pin = 9999; };
+        Console.log <- s;
+    }
+}
+)fy", true);
+
+    t.expectSema("Wave 1: missing return after local var decl rejected", R"fy(
+class App {
+    missing (int) {
+        x = 1;
+        Console.log <- x;
+    }
+}
+)fy", true);
+
+    t.expectVmOutput("Wave 1: HashMap with non-*no-gc Key class & int hashCode", R"fy(
+import feyrn.util.*;
+class Key {
+    public field id: int;
+    constructor { -arg id: int; this.id = id; }
+    public equals (bool) {
+        -arg other: any;
+        if other as Key k => return id == k.id;
+        return false;
+    }
+    public hashCode (int) => id;
+}
+class App {
+    main {
+        scoped m = new HashMap<Key, string>;
+        m.put <- (new Key <- 7), "seven";
+        Console.log <- (m.get <- (new Key <- 7));
+    }
+}
+)fy", "App::main", {"seven"});
+
+    // ── Wave 2 Crypto, HTTP/TLS & SSRF Regression Suite ─────────────────────
+    t.expectVmOutput("Wave 2: Crypto Argon2id hash/verify", R"fy(
+import feyrn.crypto.*;
+class App {
+    main {
+        h = Crypto.argon2idHash <- "s3cr3t-pass";
+        Console.log <- (Crypto.argon2idVerify <- "s3cr3t-pass", h);
+        Console.log <- (Crypto.argon2idVerify <- "wrong-pass", h);
+    }
+}
+)fy", "App::main", {"true", "false"});
+
+    t.expectVmOutput("Wave 2: Crypto AES-256-GCM encrypt/decrypt round-trip", R"fy(
+import feyrn.crypto.*;
+class App {
+    main {
+        key = Crypto.randomHex <- 32;
+        ct = Crypto.aes256GcmEncrypt <- key, "top secret payload", "aad-1";
+        pt = Crypto.aes256GcmDecrypt <- key, ct, "aad-1";
+        Console.log <- pt;
+    }
+}
+)fy", "App::main", {"top secret payload"});
+
+    t.expectVmError("Wave 2: Crypto AES-256-GCM rejects wrong AAD", R"fy(
+import feyrn.crypto.*;
+class App {
+    main {
+        key = Crypto.randomHex <- 32;
+        ct = Crypto.aes256GcmEncrypt <- key, "top secret payload", "aad-1";
+        Console.log <- (Crypto.aes256GcmDecrypt <- key, ct, "tampered");
+    }
+}
+)fy", "App::main", "authentication failed");
+
+    t.expectVmOutput("Wave 2: Crypto bcrypt default cost is 12", R"fy(
+import feyrn.crypto.*;
+class App {
+    main {
+        h = Crypto.bcryptHash <- "hunter2";
+        Console.log <- (h.startsWith <- "$2b$12$");
+        Console.log <- (Crypto.bcryptVerify <- "hunter2", h);
+    }
+}
+)fy", "App::main", {"true", "true"});
+
+    // ── Wave 3 Stdlib Security & Correctness Regression Suite ───────────────
+    t.expectVmOutput("Wave 3: HashMap 2000 updates at 767 entries without thrashing", R"fy(
+import feyrn.util.*;
+class App {
+    main {
+        scoped m = new HashMap<int, int>;
+        for i in 0 ..< 767 {
+            m.put <- i, i;
+        }
+        for j in 0 ..< 2000 {
+            m.put <- 10, j;
+        }
+        Console.log <- m.size;
+        Console.log <- (m.get <- 10);
+    }
+}
+)fy", "App::main", {"767", "1999"});
+
+    t.expectVmError("Wave 3: TreeList.get(-1) throws IndexOutOfBoundsException", R"fy(
+import feyrn.util.*;
+class App {
+    main {
+        scoped tl = new TreeList<int>;
+        tl.add <- 42;
+        Console.log <- (tl.get <- -1);
+    }
+}
+)fy", "App::main", "IndexOutOfBoundsException");
+
+    t.expectVmOutput("Wave 3: StringUtil.reverse preserves UTF-8 codepoints", R"fy(
+import feyrn.core.*;
+class App {
+    main {
+        Console.log <- (StringUtil.reverse <- "привет");
+    }
+}
+)fy", "App::main", {"тевирп"});
+
+    t.expectVmOutput("Wave 3: Bits.mask(31) returns 2147483647", R"fy(
+import feyrn.util.*;
+class App {
+    main {
+        Console.log <- (Bits.mask <- 31);
+        Console.log <- (Bits.mask <- 0);
+        Console.log <- (Bits.mask <- 32);
+    }
+}
+)fy", "App::main", {"2147483647", "0", "-1"});
+
+    t.expectVmOutput("Wave 3: Math.min/max propagate NaN symmetrically", R"fy(
+import feyrn.util.*;
+class App {
+    main {
+        nan: double = 0.0 / 0.0;
+        r1: double = Math.min <- nan, 1.0;
+        r2: double = Math.min <- 1.0, nan;
+        Console.log <- (r1 != r1);
+        Console.log <- (r2 != r2);
+    }
+}
+)fy", "App::main", {"true", "true"});
+
+    t.expectVmOutput("Wave 3: Json.getString decodes \\uXXXX escape", R"fy(
+import feyrn.util.*;
+class App {
+    main {
+        raw: string = "{\"ch\":\"\\u0041\"}";
+        Console.log <- (Json.getString <- raw, "ch");
+    }
+}
+)fy", "App::main", {"A"});
+
+    t.expectVmOutput("Wave 3: DateTime.parseIso rejects invalid date 2026-13-45", R"fy(
+import feyrn.util.*;
+*no-gc
+class App {
+    main {
+        scoped bad = DateTime.parseIso <- "2026-13-45T00:00:00Z";
+        scoped feb30 = DateTime.parseIso <- "2026-02-30T00:00:00Z";
+        scoped ok = DateTime.parseIso <- "2026-02-28T12:30:00Z";
+        Console.log <- (bad == null);
+        Console.log <- (feb30 == null);
+        Console.log <- (ok != null);
+    }
+}
+)fy", "App::main", {"true", "true", "true"});
+
+    t.expectVmOutput("Prototype: return when inside PrototypeHandler does not SIGSEGV", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Prototype;
+import feyrn.core.MethodCall;
+
+contract Ownerable {
+    embody pick (bool) {
+        argument header: string;
+    }
+
+    embody unpick (bool) {
+        argument header: string;
+    }
+}
+
+class App {
+    main {
+        prototype = Prototype.of<Ownerable> <- [call] => {
+            return when call.method.name {
+                "pick" {
+                    Console.log <- "picked!";
+                    that true;
+                }
+                "unpick" {
+                    Console.log <- "$[call.arg <- 0] unpicked!";
+                    that true;
+                }
+                other {
+                    that false;
+                }
+            };
+        };
+
+        Console.log <- (prototype.pick <- "header1");
+        Console.log <- (prototype.unpick <- "header1");
+    }
+}
+)fy", "App::main", {"picked!", "true", "header1 unpicked!", "true"});
+
+    t.expectVmOutput("Prototype: rich Arg and MethodCall metadata", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Prototype;
+import feyrn.core.MethodCall;
+
+contract NamedOps {
+    embody send (bool) {
+        lock argument header: string;
+        argument count: int;
+    }
+}
+
+class App {
+    main {
+        p = Prototype.of<NamedOps> <- [call] => {
+            Console.log <- (call.hasArg <- "header");
+            Console.log <- (call.hasArg <- "missing");
+            a0 = call.arg <- "header";
+            a1 = call.arg <- 1;
+            if a0 != null {
+                Console.log <- "$[a0.name]:$[a0.index]:$[a0.isLock]:$[a0.isLink]:$[a0.asString]";
+            }
+            if a1 != null {
+                Console.log <- "$[a1.name]:$[a1.index]:$[a1.asInt]";
+            }
+            return true;
+        };
+        p.send <- "abc", 7;
+    }
+}
+)fy", "App::main", {"true", "false", "header:0:true:false:abc", "count:1:7"});
+
+    t.expectVmOutput("Generics: parser splits >> and reflection exposes nested typeArguments", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Prototype;
+import feyrn.core.Class;
+import feyrn.util.ArrayList;
+
+contract GenC<T> {
+    embody echo (T) {
+        -arg x: T;
+    }
+}
+
+class TestComponent<U> {
+    field item: U? = null;
+}
+
+class TestClass<V> {
+    field comp: V? = null;
+}
+
+class App {
+    main {
+        p = Prototype.of<GenC<string>> <- [call] => {
+            a0 = call.arg <- 0;
+            if a0 != null => return a0.asString;
+            return "";
+        };
+        Console.log <- (p.echo <- "ok-gen");
+
+        c1 = classOf(TestClass<TestComponent<ArrayList<int>>>);
+        Console.log <- c1.isGeneric;
+        ta1 = c1.typeArguments;
+        Console.log <- ta1.len;
+        if ta1.len > 0 {
+            c2 = ta1[0];
+            Console.log <- c2.isGeneric;
+            ta2 = c2.typeArguments;
+            if ta2.len > 0 {
+                c3 = ta2[0];
+                Console.log <- c3.isGeneric;
+                ta3 = c3.typeArguments;
+                if ta3.len > 0 {
+                    Console.log <- ta3[0].name;
+                }
+            }
+        }
+    }
+}
+)fy", "App::main", {"ok-gen", "true", "1", "true", "true", "int"});
+
+    t.expectVmOutput("Objects: hashCode, hash, equals, requireNonNull", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Objects;
+import feyrn.core.Exception;
+import feyrn.core.NullPointerException;
+
+class App {
+    main {
+        Console.log <- (Objects.hashCode <- null);
+        Console.log <- ((Objects.hashCode <- "hello") != 0L);
+        Console.log <- (Objects.equals <- null, null);
+        Console.log <- (Objects.equals <- null, "a");
+        Console.log <- (Objects.equals <- "a", "a");
+        Console.log <- ((Objects.hash <- ["a", 1, null]) != 0L);
+        val: string? = "ok";
+        Console.log <- (Objects.requireNonNull<string> <- val);
+        err: Exception? = null;
+        try err {
+            Objects.requireNonNull<string> <- null;
+        }
+        else-if err as NullPointerException {
+            Console.log <- "caught-npe";
+        }
+    }
+}
+)fy", "App::main", {"0", "true", "true", "false", "true", "true", "ok", "caught-npe"});
 
     return t.summary();
 }

@@ -331,30 +331,38 @@ bool CrossToolchain::buildTargetRuntime(const core::TargetSpec& target,
         return false;
     }
 
-    static std::atomic<uint64_t> tmpCounter{0};
-#if defined(_WIN32)
-    const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
-#else
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
-    const uint64_t seq = tmpCounter.fetch_add(1, std::memory_order_relaxed);
-    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() /
-        ("feyrn_rt_build_" + target.shortName() + "_" + std::to_string(pid) + "_" + std::to_string(seq));
-    std::filesystem::create_directories(tmpDir, ec);
+    const std::filesystem::path tmpDir = core::platform::createPrivateTempDir("feyrn_rt_build_");
+    if (tmpDir.empty()) {
+        outError = "Failed to create private temporary directory for runtime build.";
+        return false;
+    }
+    struct TmpDirGuard {
+        std::filesystem::path dir;
+        ~TmpDirGuard() {
+            if (!dir.empty()) {
+                std::error_code remEc;
+                std::filesystem::remove_all(dir, remEc);
+            }
+        }
+    } tmpGuard{tmpDir};
 
-    const std::string incFlags =
-        " -I" + quoteArg((srcRoot / "libs/feyrn-core/include").string()) +
-        " -I" + quoteArg((srcRoot / "libs/feyrn-ir/include").string()) +
-        " -I" + quoteArg((srcRoot / "libs/feyrn-vm/include").string()) +
-        " -I" + quoteArg((srcRoot / "libs/feyrn-rt/include").string());
+    std::vector<std::string> baseFlags = { "-std=c++20", "-O2" };
+    {
+        std::istringstream iss(tc.extraCompileFlags);
+        std::string tok;
+        while (iss >> tok) baseFlags.push_back(std::move(tok));
+    }
+    baseFlags.push_back("-I" + (srcRoot / "libs/feyrn-core/include").string());
+    baseFlags.push_back("-I" + (srcRoot / "libs/feyrn-ir/include").string());
+    baseFlags.push_back("-I" + (srcRoot / "libs/feyrn-vm/include").string());
+    baseFlags.push_back("-I" + (srcRoot / "libs/feyrn-rt/include").string());
 
-    std::string hostDefines;
     if (target == core::TargetSpec::host()) {
 #ifdef FEYRN_HAVE_OPENSSL
-        hostDefines += " -DFEYRN_HAVE_OPENSSL=1";
+        baseFlags.push_back("-DFEYRN_HAVE_OPENSSL=1");
 #endif
 #ifdef FEYRN_HAVE_LIBSODIUM
-        hostDefines += " -DFEYRN_HAVE_LIBSODIUM=1";
+        baseFlags.push_back("-DFEYRN_HAVE_LIBSODIUM=1");
 #endif
     }
 
@@ -365,40 +373,41 @@ bool CrossToolchain::buildTargetRuntime(const core::TargetSpec& target,
     const std::filesystem::path vmLib = outDir / "libfeyrn-vm.a";
     const std::filesystem::path rtLib = outDir / "libfeyrn-rt.a";
 
-    auto runStep = [&](const std::string& label, const std::string& cmd) -> bool {
+    auto runStep = [&](const std::string& label, const std::vector<std::string>& args) -> bool {
         if (logOut) (*logOut) << "  [" << target.shortName() << "] " << label << "...\n";
-        const int rc = std::system(cmd.c_str());
+        const int rc = core::platform::runProcessNoShell(args);
         if (rc != 0) {
-            outError = label + " failed for target '" + target.shortName() + "' (cmd: " + cmd + ")";
+            outError = label + " failed for target '" + target.shortName() + "' (exit code " + std::to_string(rc) + ")";
             return false;
         }
         return true;
     };
 
-    const std::string cFlags = "-std=c++20 -O2 " + tc.extraCompileFlags + incFlags + hostDefines;
-
-    if (!runStep("Compiling Vm.cpp", quoteArg(tc.cxx) + " " + cFlags + " -c " + quoteArg(vmSrc.string()) + " -o " + quoteArg(vmObj.string()) + " 2>&1")) {
-        std::filesystem::remove_all(tmpDir, ec);
-        return false;
+    {
+        std::vector<std::string> args = { tc.cxx };
+        args.insert(args.end(), baseFlags.begin(), baseFlags.end());
+        args.push_back("-c");
+        args.push_back(vmSrc.string());
+        args.push_back("-o");
+        args.push_back(vmObj.string());
+        if (!runStep("Compiling Vm.cpp", args)) return false;
     }
-    if (!runStep("Compiling FeyrnRt.cpp", quoteArg(tc.cxx) + " " + cFlags + " -c " + quoteArg(rtSrc.string()) + " -o " + quoteArg(rtObj.string()) + " 2>&1")) {
-        std::filesystem::remove_all(tmpDir, ec);
-        return false;
+    {
+        std::vector<std::string> args = { tc.cxx };
+        args.insert(args.end(), baseFlags.begin(), baseFlags.end());
+        args.push_back("-c");
+        args.push_back(rtSrc.string());
+        args.push_back("-o");
+        args.push_back(rtObj.string());
+        if (!runStep("Compiling FeyrnRt.cpp", args)) return false;
     }
 
     std::filesystem::remove(vmLib, ec);
     std::filesystem::remove(rtLib, ec);
 
-    if (!runStep("Archiving libfeyrn-vm.a", quoteArg(tc.ar) + " rcs " + quoteArg(vmLib.string()) + " " + quoteArg(vmObj.string()) + " 2>&1")) {
-        std::filesystem::remove_all(tmpDir, ec);
-        return false;
-    }
-    if (!runStep("Archiving libfeyrn-rt.a", quoteArg(tc.ar) + " rcs " + quoteArg(rtLib.string()) + " " + quoteArg(rtObj.string()) + " 2>&1")) {
-        std::filesystem::remove_all(tmpDir, ec);
-        return false;
-    }
+    if (!runStep("Archiving libfeyrn-vm.a", { tc.ar, "rcs", vmLib.string(), vmObj.string() })) return false;
+    if (!runStep("Archiving libfeyrn-rt.a", { tc.ar, "rcs", rtLib.string(), rtObj.string() })) return false;
 
-    std::filesystem::remove_all(tmpDir, ec);
     return true;
 }
 

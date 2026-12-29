@@ -115,7 +115,7 @@ std::string targetLinkerFlags(const core::TargetSpec& target) {
         case core::TargetOS::Linux: {
             std::string flags = "-lstdc++ -lpthread -ldl";
 #ifdef FEYRN_HAVE_OPENSSL
-            flags += " -lcrypto";
+            flags += " -lssl -lcrypto";
 #endif
 #ifdef FEYRN_HAVE_LIBSODIUM
             flags += " -lsodium";
@@ -606,17 +606,36 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
         linkFlags = targetLinkerFlags(opts.target);
     }
 
-    static std::atomic<uint64_t> tmpSeq{0};
-#if defined(_WIN32)
-    const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
-#else
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
-    const std::string uniqueTag = std::to_string(pid) + "_" + std::to_string(tmpSeq.fetch_add(1, std::memory_order_relaxed));
-    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+    auto splitWsArgs = [](const std::string& s) {
+        std::vector<std::string> out;
+        std::istringstream iss(s);
+        std::string tok;
+        while (iss >> tok) out.push_back(std::move(tok));
+        return out;
+    };
+
+    const std::filesystem::path tmpDir = core::platform::createPrivateTempDir("feyrn_aot_");
+    if (tmpDir.empty()) {
+        res.error = "Failed to create private temporary directory for AOT build";
+        return res;
+    }
+    struct TmpDirGuard {
+        std::filesystem::path dir;
+        ~TmpDirGuard() {
+            if (!dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        }
+    } tmpGuard{tmpDir};
+
+    const std::string extraLibStr = std::filesystem::exists(vmLib) ? vmLib.string() : std::string{};
+    const auto linkFlagArgs = splitWsArgs(linkFlags);
+    const auto tcExtraArgs = tc.available ? splitWsArgs(tc.extraCompileFlags) : std::vector<std::string>{};
+
     if (res.usedLlvmNative) {
         const std::filesystem::path llPath = opts.llvmIrOutPath.empty()
-            ? (tmpDir / (outputExe.stem().string() + "_" + uniqueTag + "_aot.ll"))
+            ? (tmpDir / (outputExe.stem().string() + "_aot.ll"))
             : opts.llvmIrOutPath;
         {
             std::ofstream out(llPath);
@@ -626,43 +645,46 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
             }
             out << res.llvmIr;
         }
-        std::string cmd;
         if (isCross && tc.available && !tc.isClang) {
-            const std::filesystem::path objPath = tmpDir / (outputExe.stem().string() + "_" + uniqueTag + "_aot.o");
-            const std::string llCompile = shellQuote(opts.compilerPath) + " -O2 -Wno-override-module --target=" + opts.target.llvmTriple() +
-                                          " -c " + shellQuote(llPath.string()) + " -o " + shellQuote(objPath.string()) + " 2>&1";
-            const int cRc = std::system(llCompile.c_str());
+            const std::filesystem::path objPath = tmpDir / (outputExe.stem().string() + "_aot.o");
+            std::vector<std::string> llArgs = {
+                opts.compilerPath, "-O2", "-Wno-override-module",
+                "--target=" + opts.target.llvmTriple(),
+                "-c", llPath.string(), "-o", objPath.string()
+            };
+            const int cRc = core::platform::runProcessNoShell(llArgs);
             if (cRc != 0) {
-                if (opts.llvmIrOutPath.empty()) { std::error_code ec; std::filesystem::remove(llPath, ec); }
-                res.error = "AOT LLVM IR compile failed (cmd: " + llCompile + ")";
+                res.error = "AOT LLVM IR compile failed (exit code " + std::to_string(cRc) + ")";
                 return res;
             }
-            cmd = shellQuote(tc.cxx) + " " + tc.extraCompileFlags + " " + shellQuote(objPath.string()) + " " +
-                  shellQuote(rtLib.string()) + extraLibs + " " + linkFlags + " -o " + shellQuote(outputExe.string()) + " 2>&1";
-            const int rc = std::system(cmd.c_str());
-            { std::error_code ec; std::filesystem::remove(objPath, ec); }
-            if (opts.llvmIrOutPath.empty()) { std::error_code ec; std::filesystem::remove(llPath, ec); }
+            std::vector<std::string> ldArgs = { tc.cxx };
+            ldArgs.insert(ldArgs.end(), tcExtraArgs.begin(), tcExtraArgs.end());
+            ldArgs.push_back(objPath.string());
+            ldArgs.push_back(rtLib.string());
+            if (!extraLibStr.empty()) ldArgs.push_back(extraLibStr);
+            ldArgs.insert(ldArgs.end(), linkFlagArgs.begin(), linkFlagArgs.end());
+            ldArgs.push_back("-o");
+            ldArgs.push_back(outputExe.string());
+            const int rc = core::platform::runProcessNoShell(ldArgs);
             if (rc != 0) {
-                res.error = "AOT link failed (cmd: " + cmd + ")";
+                res.error = "AOT link failed (exit code " + std::to_string(rc) + ")";
                 return res;
             }
             res.ok = true;
             return res;
         }
-        std::string clangTargetFlags;
-        if (isCross) clangTargetFlags += " --target=" + opts.target.llvmTriple();
-        if (!opts.sysroot.empty()) clangTargetFlags += " --sysroot=" + shellQuote(opts.sysroot.string());
-        cmd = shellQuote(opts.compilerPath) + " -O2 -Wno-override-module" + clangTargetFlags + " " +
-              shellQuote(llPath.string()) + " " +
-              shellQuote(rtLib.string()) + extraLibs + " " + linkFlags + " -o " +
-              shellQuote(outputExe.string()) + " 2>&1";
-        const int rc = std::system(cmd.c_str());
-        if (opts.llvmIrOutPath.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(llPath, ec);
-        }
+        std::vector<std::string> clangArgs = { opts.compilerPath, "-O2", "-Wno-override-module" };
+        if (isCross) clangArgs.push_back("--target=" + opts.target.llvmTriple());
+        if (!opts.sysroot.empty()) clangArgs.push_back("--sysroot=" + opts.sysroot.string());
+        clangArgs.push_back(llPath.string());
+        clangArgs.push_back(rtLib.string());
+        if (!extraLibStr.empty()) clangArgs.push_back(extraLibStr);
+        clangArgs.insert(clangArgs.end(), linkFlagArgs.begin(), linkFlagArgs.end());
+        clangArgs.push_back("-o");
+        clangArgs.push_back(outputExe.string());
+        const int rc = core::platform::runProcessNoShell(clangArgs);
         if (rc != 0) {
-            res.error = "AOT link failed (cmd: " + cmd + ")";
+            res.error = "AOT link failed (exit code " + std::to_string(rc) + ")";
             return res;
         }
         res.ok = true;
@@ -680,7 +702,7 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
     };
 
     const std::vector<uint8_t> fbcBytes = ir::FbcSerializer::serialize(mod);
-    const std::filesystem::path cppPath = tmpDir / (outputExe.stem().string() + "_" + uniqueTag + "_aot_driver.cpp");
+    const std::filesystem::path cppPath = tmpDir / (outputExe.stem().string() + "_aot_driver.cpp");
     {
         std::ofstream out(cppPath);
         if (!out) {
@@ -703,22 +725,21 @@ AotBuildResult LlvmAotEmitter::buildExecutable(const ir::BytecodeModule& mod,
     }
 
     if (isCross && !tc.available) {
-        std::error_code ec;
-        std::filesystem::remove(cppPath, ec);
         res.error = "No cross-toolchain for '" + opts.target.shortName() + "'. " + tc.installHint;
         return res;
     }
-    const std::string driverCompiler = tc.available ? shellQuote(tc.cxx) : (isCross ? shellQuote(opts.compilerPath) : std::string("g++"));
-    const std::string compileFlags = tc.available ? (" " + tc.extraCompileFlags) : std::string{};
-    const std::string cmd = driverCompiler + " -std=c++20 -O2" + compileFlags + " " +
-                            shellQuote(cppPath.string()) + " " +
-                            shellQuote(rtLib.string()) + extraLibs + " " + linkFlags + " -o " +
-                            shellQuote(outputExe.string()) + " 2>&1";
-    const int rc = std::system(cmd.c_str());
-    std::error_code ec;
-    std::filesystem::remove(cppPath, ec);
+    const std::string driverCompiler = tc.available ? tc.cxx : (isCross ? opts.compilerPath : std::string("g++"));
+    std::vector<std::string> drvArgs = { driverCompiler, "-std=c++20", "-O2" };
+    drvArgs.insert(drvArgs.end(), tcExtraArgs.begin(), tcExtraArgs.end());
+    drvArgs.push_back(cppPath.string());
+    drvArgs.push_back(rtLib.string());
+    if (!extraLibStr.empty()) drvArgs.push_back(extraLibStr);
+    drvArgs.insert(drvArgs.end(), linkFlagArgs.begin(), linkFlagArgs.end());
+    drvArgs.push_back("-o");
+    drvArgs.push_back(outputExe.string());
+    const int rc = core::platform::runProcessNoShell(drvArgs);
     if (rc != 0) {
-        res.error = "AOT standalone build failed (cmd: " + cmd + ")";
+        res.error = "AOT standalone build failed (exit code " + std::to_string(rc) + ")";
         return res;
     }
     res.ok = true;

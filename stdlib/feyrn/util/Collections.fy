@@ -692,7 +692,7 @@ public scoped class HashSet<T> {
         -arg value: T;
 
         -arg cap: int;
-        h: long = value.hashCode;
+        h: long = value.hashCode as long;
         posH: long = h & 2147483647L;
         return (posH % (cap as long)) as int;
     }
@@ -729,6 +729,13 @@ public scoped class HashSet<T> {
     public add (bool) {
         -arg value: T;
 
+        cap0: int = keys.len;
+        idx0: int = bucketIndex <- value, cap0;
+        for probe0 in 0 ..< cap0 {
+            if states[idx0] == 0 => break;
+            if states[idx0] == 1 && (keys[idx0].equals <- value) => return false;
+            idx0 = (idx0 + 1) % cap0;
+        }
         if ((used as long) + 1L) * 4L >= (keys.len as long) * 3L => rehash;
         cap: int = keys.len;
         idx: int = bucketIndex <- value, cap;
@@ -905,7 +912,7 @@ public scoped class HashMap<K, V> {
         -arg key: K;
 
         -arg cap: int;
-        h: long = key.hashCode;
+        h: long = key.hashCode as long;
         posH: long = h & 2147483647L;
         return (posH % (cap as long)) as int;
     }
@@ -947,6 +954,16 @@ public scoped class HashMap<K, V> {
         -arg key: K;
 
         -arg value: V;
+        cap0: int = keys.len;
+        idx0: int = bucketIndex <- key, cap0;
+        for probe0 in 0 ..< cap0 {
+            if states[idx0] == 0 => break;
+            if states[idx0] == 1 && (keys[idx0].equals <- key) {
+                vals[idx0] = value;
+                return;
+            }
+            idx0 = (idx0 + 1) % cap0;
+        }
         if ((used as long) + 1L) * 4L >= (keys.len as long) * 3L => rehash;
         cap: int = keys.len;
         idx: int = bucketIndex <- key, cap;

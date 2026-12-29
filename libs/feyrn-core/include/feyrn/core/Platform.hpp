@@ -13,10 +13,13 @@
 #  include <windows.h>
 #else
 #  include <dlfcn.h>
+#  include <errno.h>
 #  include <sys/mman.h>
+#  include <sys/wait.h>
 #  include <unistd.h>
 #  if defined(__APPLE__)
 #    include <TargetConditionals.h>
+#    include <libkern/OSCacheControl.h>
 #    include <mach-o/dyld.h>
 #    include <pthread.h>
 #  endif
@@ -192,7 +195,7 @@ inline void* allocExecMem(size_t size) noexcept {
 #elif defined(__APPLE__) && (TARGET_OS_IPHONE || TARGET_OS_SIMULATOR)
     // iOS W^X forbids dynamic JIT RWX mapping outside signed entitlements
     return nullptr;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && defined(__aarch64__)
     void* p = ::mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT, -1, 0);
     return (p == MAP_FAILED) ? nullptr : p;
@@ -214,7 +217,7 @@ inline void freeExecMem(void* ptr, size_t size) noexcept {
 }
 
 inline void beginWriteExecMem() noexcept {
-#if defined(__APPLE__) && !(TARGET_OS_IPHONE || TARGET_OS_SIMULATOR)
+#if defined(__APPLE__) && !(TARGET_OS_IPHONE || TARGET_OS_SIMULATOR) && defined(__aarch64__)
     ::pthread_jit_write_protect_np(0);
 #endif
 }
@@ -226,13 +229,16 @@ inline bool endWriteExecMem(void* ptr = nullptr, size_t size = 0) noexcept {
         return ::VirtualProtect(ptr, size, PAGE_EXECUTE_READ, &oldProt) != 0;
     }
     return true;
-#elif defined(__APPLE__) && !(TARGET_OS_IPHONE || TARGET_OS_SIMULATOR)
-    (void)ptr; (void)size;
+#elif defined(__APPLE__) && !(TARGET_OS_IPHONE || TARGET_OS_SIMULATOR) && defined(__aarch64__)
     ::pthread_jit_write_protect_np(1);
+    if (ptr && size > 0) ::sys_icache_invalidate(ptr, size);
     return true;
 #else
     if (ptr && size > 0) {
-        return ::mprotect(ptr, size, PROT_READ | PROT_EXEC) == 0;
+        if (::mprotect(ptr, size, PROT_READ | PROT_EXEC) != 0) return false;
+#  if !defined(__x86_64__) && !defined(__i386__)
+        __builtin___clear_cache(static_cast<char*>(ptr), static_cast<char*>(ptr) + size);
+#  endif
     }
     return true;
 #endif
@@ -323,6 +329,78 @@ inline std::string quoteShellArg(const std::string& s) {
     }
     q += "'";
     return q;
+#endif
+}
+
+inline std::filesystem::path createPrivateTempDir(std::string_view prefix = "feyrn_") {
+    std::error_code ec;
+    const auto base = std::filesystem::temp_directory_path(ec);
+    if (ec) return {};
+#if defined(_WIN32)
+    static uint64_t seq = 0;
+    const uint64_t pid = static_cast<uint64_t>(::GetCurrentProcessId());
+    const uint64_t ticks = static_cast<uint64_t>(::GetTickCount64());
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const auto cand = base / (std::string(prefix) + std::to_string(pid) + "_" + std::to_string(ticks) + "_" + std::to_string(++seq));
+        if (std::filesystem::create_directory(cand, ec) && !ec) return cand;
+        ec.clear();
+    }
+    return {};
+#else
+    std::string tmpl = (base / (std::string(prefix) + "XXXXXX")).string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    if (::mkdtemp(buf.data()) == nullptr) return {};
+    return std::filesystem::path(buf.data());
+#endif
+}
+
+inline int runProcessNoShell(const std::vector<std::string>& args,
+                             const std::filesystem::path* workDir = nullptr,
+                             bool quiet = false) {
+    if (args.empty()) return -1;
+#if defined(_WIN32)
+    std::string cmdLine;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdLine.push_back(' ');
+        cmdLine += quoteShellArg(args[i]);
+    }
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const char* cwdPtr = (workDir && !workDir->empty()) ? workDir->string().c_str() : nullptr;
+    if (!::CreateProcessA(nullptr, cmdLine.data(), nullptr, nullptr, FALSE,
+                          quiet ? CREATE_NO_WINDOW : 0, nullptr, cwdPtr, &si, &pi)) {
+        return -1;
+    }
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 1;
+    ::GetExitCodeProcess(pi.hProcess, &exitCode);
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(pi.hThread);
+    return static_cast<int>(exitCode);
+#else
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    const std::string cwdStr = (workDir && !workDir->empty()) ? workDir->string() : std::string{};
+    const pid_t pid = ::fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (!cwdStr.empty() && ::chdir(cwdStr.c_str()) != 0) _exit(127);
+        if (quiet) {
+            (void)::freopen("/dev/null", "w", stdout);
+            (void)::freopen("/dev/null", "w", stderr);
+        }
+        ::execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
 }
 
