@@ -279,9 +279,16 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
                         em.storeSlot(a, RAX);
                         break;
                     case ir::OpCode::MovN:
-                        for (uint8_t k = 0; k < c; ++k) {
-                            em.loadSlot(RAX, static_cast<uint32_t>(b) + k);
-                            em.storeSlot(static_cast<uint32_t>(a) + k, RAX);
+                        if (a > b && a < static_cast<uint32_t>(b) + c) {
+                            for (int k = static_cast<int>(c) - 1; k >= 0; --k) {
+                                em.loadSlot(RAX, static_cast<uint32_t>(b) + static_cast<uint32_t>(k));
+                                em.storeSlot(static_cast<uint32_t>(a) + static_cast<uint32_t>(k), RAX);
+                            }
+                        } else {
+                            for (uint8_t k = 0; k < c; ++k) {
+                                em.loadSlot(RAX, static_cast<uint32_t>(b) + k);
+                                em.storeSlot(static_cast<uint32_t>(a) + k, RAX);
+                            }
                         }
                         break;
                     case ir::OpCode::AddI64Imm:
@@ -463,6 +470,9 @@ JitResult JitEngine::execute(const ir::BytecodeModule& mod,
                         break;
                     case ir::OpCode::PrintBool:
                         em.loadSlot(RDI, a);
+                        em.emit8(0x48); em.emit8(0x85); em.emit8(0xFF); // test rdi, rdi
+                        em.emit8(0x40); em.emit8(0x0F); em.emit8(0x95); em.emit8(0xC7); // setne dil
+                        em.emit8(0x40); em.emit8(0x0F); em.emit8(0xB6); em.emit8(0xFF); // movzx edi, dil
                         em.movImm64(RAX, reinterpret_cast<uint64_t>(&fy_rt_print_bool));
                         em.emit8(0xFF); em.emit8(0xD0);
                         break;

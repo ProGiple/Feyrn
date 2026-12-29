@@ -283,6 +283,25 @@ struct SemaContext {
     std::unordered_map<const frontend::Expr*, bool> varargCallSites;
     std::unordered_map<std::string, ExternFuncSig> externFuncs;
     std::unordered_map<const frontend::Expr*, const ExternFuncSig*> resolvedExternCalls;
+    struct PrototypeCallInfo {
+        enum class Kind : uint8_t {
+            Wrap,
+            WrapDeep,
+            Of,
+            OfDeep,
+            OfClass,
+            IsPrototype,
+            Unwrap,
+            UnwrapAll
+        };
+        Kind kind = Kind::Wrap;
+        TypeID targetType = kErrorType;
+    };
+    std::unordered_map<const frontend::Expr*, PrototypeCallInfo> prototypeCalls;
+    std::unordered_map<const MethodSig*, std::vector<std::string_view>> reifiedGenericParams;
+    std::unordered_map<const MethodSig*, std::unordered_set<std::string_view>> reifiedNewParams;
+    std::unordered_map<const MethodSig*, std::unordered_map<std::string_view, std::vector<size_t>>> reifiedNewParamArities;
+    std::unordered_map<const frontend::Expr*, std::vector<TypeID>> callReifiedTypeArgs;
     bool userUsesReflection = false;
     bool userUsesPlatform = false;
     std::deque<std::string> ownedStrings;

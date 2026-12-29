@@ -242,7 +242,7 @@ public mark-processor AllArgsConstructorProcessor {
 public mark-processor DebugProcessor {
     runtimeExecute {
         -arg m: Debug;
-        -arg cls: Class;
+        -arg cls: Class<any>;
 
         Console.log <- "[DEBUG] type $[cls.fqn] (fields=$[cls.fields.len], methods=$[cls.methods.len])";
     }

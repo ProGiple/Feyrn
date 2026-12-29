@@ -324,9 +324,16 @@ std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod,
                     break;
                 }
                 case ir::OpCode::MovN:
-                    for (uint8_t k = 0; k < c; ++k) {
-                        const std::string v = emitLoad(static_cast<uint32_t>(b) + k);
-                        emitStore(static_cast<uint32_t>(a) + k, v);
+                    if (a > b && a < static_cast<uint32_t>(b) + c) {
+                        for (int k = static_cast<int>(c) - 1; k >= 0; --k) {
+                            const std::string v = emitLoad(static_cast<uint32_t>(b) + static_cast<uint32_t>(k));
+                            emitStore(static_cast<uint32_t>(a) + static_cast<uint32_t>(k), v);
+                        }
+                    } else {
+                        for (uint8_t k = 0; k < c; ++k) {
+                            const std::string v = emitLoad(static_cast<uint32_t>(b) + k);
+                            emitStore(static_cast<uint32_t>(a) + k, v);
+                        }
                     }
                     break;
                 case ir::OpCode::AddI64: emitBin("add"); break;
@@ -517,8 +524,10 @@ std::string LlvmAotEmitter::emitLlvmIr(const ir::BytecodeModule& mod,
                 }
                 case ir::OpCode::PrintBool: {
                     const std::string v = emitLoad(a);
+                    const std::string cmp = nextTmp();
                     const std::string tr = nextTmp();
-                    os << "  " << tr << " = trunc i64 " << v << " to i32\n";
+                    os << "  " << cmp << " = icmp ne i64 " << v << ", 0\n";
+                    os << "  " << tr << " = zext i1 " << cmp << " to i32\n";
                     os << "  call void @fy_rt_print_bool(i32 " << tr << ")\n";
                     break;
                 }

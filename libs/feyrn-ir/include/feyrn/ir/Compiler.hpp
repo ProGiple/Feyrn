@@ -231,6 +231,7 @@ private:
     std::optional<bool> tryEvalConstBool(const frontend::Expr& expr) const noexcept;
     size_t estimateStaticArenaBytes(const frontend::Stmt& stmt) const noexcept;
     void emitToString(uint8_t dstStr, uint8_t srcReg, sema::TypeID srcType, uint32_t line);
+    void emitArgBox(uint8_t dstArg, uint8_t srcReg, sema::TypeID srcType, uint32_t line);
 
     const ClassLayout* findLayout(sema::TypeID type) const noexcept;
     const FieldLayout* findFieldLayout(sema::TypeID objType, std::string_view fieldName) const noexcept;
@@ -312,6 +313,8 @@ private:
     std::unordered_map<std::string_view, LambdaCaptureSlot> activeLambdaCaptures_{};
     std::optional<uint8_t> outerThisCaptureSlot_{};
     const sema::ClassSymbol* outerThisCaptureClass_ = nullptr;
+    bool inProtoHandlerBody_ = false;
+    std::unordered_map<std::string_view, uint8_t> reifiedParamRegs_{};
 };
 
 }

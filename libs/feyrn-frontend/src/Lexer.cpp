@@ -429,7 +429,7 @@ LexResult Lexer::tokenize() {
             res.tokens.push_back(Token{
                 .kind = TokenKind::Eof,
                 .lexeme = {},
-                .span = core::Span{.offset = pos_, .length = 0, .line = line_, .column = col_}
+                .span = core::Span{.offset = pos_, .length = 0, .line = line_, .column = col_, .fileId = fileId_}
             });
             break;
         }

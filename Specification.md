@@ -763,25 +763,84 @@ class FfiBuffer {
 
 ---
 
-## Глава 11. Прототипы (`Prototype<T>`)
+## Глава 11. Прототипы (`Prototype<T>`) и типизированная рефлексия (`Class<T>`)
 
 ### Описание
-`Prototype<T>` — расширяемые прокси-объекты с перехватом вызовов методов (`onCallMethod`), создаваемые через `Prototype.of <- target, classOf(Handler)`.
+Прототипы в Feyrn — это типизированные динамические прокси-объекты, работающие для **любых типов**: обычных классов (включая `lock class` и классы с `private constructor`), `abstract class` и `contract` (запрещены только встроенные примитивы вроде `int`, `string`, `bool`).
+
+Прототип хранит специальный флаг `kHdrFlagPrototype` в заголовке `ObjectHeader` (32 байта, нулевые накладные расходы на обычных объектах), проксирует поля (`GET_FIELD`/`SET_FIELD`/`GET_FIELD_STR`/`SET_FIELD_STR`), поддерживает `copy`, перенос из `arena`, корректный вызов деструкторов и `scoped`-полей **обёртки и целевого объекта**, проброс исключений в `try`/`T~`, и слабую сборку мусора GC без утечек и ABA.
+
+#### Типизированные типы (`feyrn.core`)
+- **`Class<T>`** (`*no-gc lock class`, 1-слотовый хэндл `uint64_t`) — `classOf(Box)` возвращает `Class<Box>`.
+  - Типизированные фабрики: `newInstance (T?)`, `allocateInstance (T?)`, `newInstanceWith (T?) { -arg args: Arg[]; }`, `newPrototype (T?) { -arg handler: PrototypeHandler; }`.
+  - Конструкторы и деструкторы: `getConstructor`, `hasDefaultConstructor`, `destructorMethod`, `hasDestructor`.
+  - Иерархия и интроспекция: `isAssignableFrom`, `isInstance`, `enumConstants`, `permittedSubclasses`, `typeArguments`, `rawType`, `declaredFields`, `declaredMethods`, `declaredConstructors`, `isPrototype`.
+  - Ковариантность: `Class<S>` присваивается в `Class<D>`, если `D == any` или `D` присваивается из `S`.
+- **`Arg`** (`*no-gc lock class`) — универсальный контейнер значения (`string`, `int`, `double`, `bool`, `Class<any>`, `Object`, `null`): `Arg.of <- value`, `Arg.nullArg`, `.type`, `.isNull`, `.asInt`, `.asDouble`, `.asBool`, `.asString`, `.asObject`, `.toString`.
+- **`MethodCall`** (`*no-gc lock class`) — контекст перехваченного вызова (`RuntimeMethod` остаётся чистыми метаданными без состояния): `.method`, `.args: Arg[]`, `.argCount`, `.arg <- i`, `.target`, `.proxy`, `.invoke`, `.invokeWith <- newArgs`.
+- **`PrototypeHandler`** (`*no-gc lambda-contract`) — `embody invoke (any?) { -arg call: MethodCall; }`.
+- **`ReflectArray`** (`*no-gc lock class`) — `newArray<T> (T[]) { -arg elemType: Class<T>; -arg length: int; }`, `length`, `get`, `set`.
+- **`RuntimeField`**: добавлены `getArg`, `setArg`, `isEnumConstant`.
+- **`Prototype<T>`** (`*no-gc class`):
+  - `Prototype.wrap <- target, handler` — обёртка над готовым объектом (`handler: PrototypeHandler || Prototype<U>`, возвращает `T`).
+  - `Prototype.wrapDeep <- target, handler` — то же с перехватом внутренних `this.publicMethod()` (приватные методы пропускаются).
+  - `Prototype.of<T> <- handler` / `Prototype.ofDeep<T> <- handler` — allocate-only для обычных классов / пустой прокси для `contract` и `abstract class`.
+  - `Prototype.of <- target, classOf(MyProto)` — классовый перехватчик с `extend this public Prototype<T>;` и `onCallMethod`.
+  - `Prototype.isPrototype <- obj` (`bool`), `Prototype.unwrap <- obj` (снимает 1 слой), `Prototype.unwrapAll <- obj` (снимает все слои до оригинала), `Prototype.handler <- obj` (или `obj as MyProto`).
 
 ### Пример кода
 ```feyrn
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Service {
+    public greet (string) {
+        -arg name: string;
+        return "Hello, $[name]!";
+    }
+}
+
 class LoggingPrototype {
-    extend this public Prototype<int>;
+    extend this public Prototype<Service>;
 
-    onCallMethod (any) {
-        -arg method: Method;
-        Console.log <- "calling method";
-        return method.call;
+    public override onCallMethod (any?) {
+        -arg call: MethodCall;
+        Console.log <- "calling $[call.method.name]";
+        return call.invoke;
     }
 
-    class-manage wrap (Prototype<int>) {
-        return Prototype.of <- 10, classOf(LoggingPrototype);
+    public class-manage wrap (Service) {
+        -arg svc: Service;
+        return Prototype.of <- svc, classOf(LoggingPrototype);
     }
+}
+
+*no-gc
+class App {
+    main {
+        scoped svc = Prototype.wrap <- new Service, [call] => {
+            Console.log <- "method $[call.method.name]!";
+            return call.invoke;
+        };
+        Console.log <- svc.greet <- "Feyrn";
+    }
+}
+```
+
+### Автоматические `reified`-параметры и ограничения дженериков
+- Если дженерик-метод использует `new T`, `classOf(T)` или `Prototype.of<T>`, компилятор автоматически (через AST pre-scan, независимо от порядка объявления) передаёт скрытый 1-слотовый хэндл `Class<T>` — включая транзитивный проброс `testUse2<I> -> testUse1<I>` по позиции параметра.
+- Для 0-аргументного `new T` массив `Arg[]` не аллоцируется; флаг `allocOwned` сохраняет цвет `scoped`/`*no-gc`.
+- Неявный вывод для `new Alias`: `testUse1<T> (Alias<T>) { return new Alias; }`.
+- Проверки в точке вызова: существование и видимость конструктора (`private constructor` снаружи запрещён), запрет добавления/изменения generic-параметров в `override`.
+- Ограничения с явным модификатором доступа (`extend T public U;`, `parent T public Base;`, `contract T public Comparable<T>;`):
+  - Подстановка `T`/`U` для взаимных и F-bounded ограничений.
+  - Строгая проверка вида: `parent T` требует `class`, `contract T` требует `contract` или `template`.
+  - Несколько ограничений на один `T` образуют intersection-тип внутри тела generic-метода.
+  - Транзитивная проверка ограничений при пробросе `I -> T`.
+
+```feyrn
+testBuilder<T> (T) {
+    return new T;
 }
 ```
 

@@ -1,6 +1,6 @@
 # Maintainer: progiple <progiple@users.noreply.github.com>
 pkgname=feyrn
-pkgver=1.7.1
+pkgver=1.8.0
 pkgrel=1
 pkgdesc="Modern statically typed programming language with flow calls, tri-color memory, packed frames, and VM/JIT/AOT backends"
 arch=('x86_64')

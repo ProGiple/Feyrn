@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(feyrn VERSION 1.7.1 LANGUAGES CXX)
+project(feyrn VERSION 1.8.0 LANGUAGES CXX)
 
 find_package(Threads REQUIRED)
 

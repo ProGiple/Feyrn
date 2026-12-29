@@ -1386,6 +1386,221 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
         return activeStdlibNs.contains(sym.namespaceName);
     };
 
+    // Pre-scan all generic method ASTs (and propagate transitively by positional index)
+    // so forward calls like `main` calling `testUse<Box>` declared below always receive reified Class tokens.
+    {
+        auto addReified = [&](const MethodSig* m, std::string_view gpName) -> bool {
+            auto& rlist = ctx_.reifiedGenericParams[m];
+            if (std::find(rlist.begin(), rlist.end(), gpName) == rlist.end()) {
+                rlist.push_back(gpName);
+                return true;
+            }
+            return false;
+        };
+        auto addReifiedNew = [&](const MethodSig* m, std::string_view gpName, size_t arity) -> bool {
+            bool changed = addReified(m, gpName);
+            if (ctx_.reifiedNewParams[m].insert(gpName).second) changed = true;
+            auto& arities = ctx_.reifiedNewParamArities[m][gpName];
+            if (std::find(arities.begin(), arities.end(), arity) == arities.end()) {
+                arities.push_back(arity);
+                changed = true;
+            }
+            return changed;
+        };
+        auto isMethodGP = [](const MethodSig* m, std::string_view name) -> bool {
+            if (!m || !m->decl) return false;
+            for (const auto& gp : m->decl->genericParams) if (gp.name == name) return true;
+            return false;
+        };
+        std::vector<const MethodSig*> genericMethods;
+        std::unordered_map<std::string_view, std::vector<const MethodSig*>> genericByName;
+        for (auto& [fqn, sym] : ctx_.classes) {
+            if (!shouldCheckClass(sym)) continue;
+            for (const auto& m : sym.methods) {
+                if (!m.isGenericInstance && m.decl && !m.decl->genericParams.empty()) {
+                    genericMethods.push_back(&m);
+                    genericByName[m.name].push_back(&m);
+                }
+            }
+        }
+        auto scanExprDirect = [&](auto&& selfE, const MethodSig* m, const frontend::Expr* e, size_t newArityHint) -> void {
+            if (!e) return;
+            if (const auto* nw = std::get_if<frontend::NewExpr>(&e->node)) {
+                if (nw->type.typeArgs.empty() && isMethodGP(m, nw->type.name)) {
+                    addReifiedNew(m, nw->type.name, newArityHint);
+                }
+                selfE(selfE, m, nw->arraySize.get(), 0);
+                for (const auto& a : nw->fieldInits) selfE(selfE, m, a.value.get(), 0);
+            } else if (const auto* bo = std::get_if<frontend::BuiltinOpExpr>(&e->node)) {
+                if (bo->opName == "classOf" && !bo->target.empty() && isMethodGP(m, bo->target)) {
+                    addReified(m, bo->target);
+                }
+                selfE(selfE, m, bo->argExpr.get(), 0);
+            } else if (const auto* ce = std::get_if<frontend::CallExpr>(&e->node)) {
+                if (const auto* nwCallee = ce->callee ? std::get_if<frontend::NewExpr>(&ce->callee->node) : nullptr) {
+                    selfE(selfE, m, ce->callee.get(), ce->args.size());
+                } else {
+                    if (const auto* mem = ce->callee ? std::get_if<frontend::MemberExpr>(&ce->callee->node) : nullptr) {
+                        if (const auto* oid = mem->object ? std::get_if<frontend::IdentExpr>(&mem->object->node) : nullptr) {
+                            if (oid->name == "Prototype" && (mem->member == "of" || mem->member == "ofDeep") &&
+                                !ce->genericArgs.empty() && isMethodGP(m, ce->genericArgs[0].name)) {
+                                addReified(m, ce->genericArgs[0].name);
+                            }
+                        }
+                    }
+                    selfE(selfE, m, ce->callee.get(), 0);
+                }
+                for (const auto& a : ce->args) selfE(selfE, m, a.value.get(), 0);
+            } else if (const auto* be = std::get_if<frontend::BinaryExpr>(&e->node)) {
+                selfE(selfE, m, be->left.get(), 0);
+                selfE(selfE, m, be->right.get(), 0);
+            } else if (const auto* ue = std::get_if<frontend::UnaryExpr>(&e->node)) {
+                selfE(selfE, m, ue->operand.get(), 0);
+            } else if (const auto* me = std::get_if<frontend::MemberExpr>(&e->node)) {
+                selfE(selfE, m, me->object.get(), 0);
+            } else if (const auto* ie = std::get_if<frontend::IndexExpr>(&e->node)) {
+                selfE(selfE, m, ie->object.get(), 0);
+                selfE(selfE, m, ie->index.get(), 0);
+            } else if (const auto* ge = std::get_if<frontend::GroupingExpr>(&e->node)) {
+                selfE(selfE, m, ge->inner.get(), newArityHint);
+            } else if (const auto* cast = std::get_if<frontend::CastExpr>(&e->node)) {
+                selfE(selfE, m, cast->expr.get(), 0);
+            } else if (const auto* cas = std::get_if<frontend::CascadeExpr>(&e->node)) {
+                selfE(selfE, m, cas->target.get(), 0);
+                selfE(selfE, m, cas->assignRhs.get(), 0);
+                for (const auto& a : cas->args) selfE(selfE, m, a.value.get(), 0);
+            } else if (const auto* arr = std::get_if<frontend::ArrayLiteralExpr>(&e->node)) {
+                for (const auto& el : arr->elements) selfE(selfE, m, el.get(), 0);
+            } else if (const auto* tup = std::get_if<frontend::TupleExpr>(&e->node)) {
+                for (const auto& el : tup->elements) selfE(selfE, m, el.get(), 0);
+            } else if (const auto* we = std::get_if<frontend::WhenExpr>(&e->node)) {
+                selfE(selfE, m, we->subject.get(), 0);
+                for (const auto& br : we->branches) {
+                    selfE(selfE, m, br.guard.get(), 0);
+                }
+            }
+        };
+        auto scanStmtDirect = [&](auto&& selfS, const MethodSig* m, const frontend::Stmt* st) -> void {
+            if (!st) return;
+            if (const auto* b = std::get_if<frontend::BlockStmt>(&st->node)) {
+                for (const auto& s : b->statements) selfS(selfS, m, s.get());
+            } else if (const auto* vd = std::get_if<frontend::VarDeclStmt>(&st->node)) {
+                scanExprDirect(scanExprDirect, m, vd->initializer.get(), 0);
+            } else if (const auto* es = std::get_if<frontend::ExprStmt>(&st->node)) {
+                scanExprDirect(scanExprDirect, m, es->expr.get(), 0);
+            } else if (const auto* rs = std::get_if<frontend::ReturnStmt>(&st->node)) {
+                for (const auto& v : rs->values) scanExprDirect(scanExprDirect, m, v.get(), 0);
+            } else if (const auto* ifs = std::get_if<frontend::IfStmt>(&st->node)) {
+                for (const auto& br : ifs->branches) {
+                    scanExprDirect(scanExprDirect, m, br.condition.get(), 0);
+                    selfS(selfS, m, br.body.get());
+                }
+                selfS(selfS, m, ifs->elseBranch.get());
+            } else if (const auto* ws = std::get_if<frontend::WhileStmt>(&st->node)) {
+                scanExprDirect(scanExprDirect, m, ws->condition.get(), 0);
+                selfS(selfS, m, ws->body.get());
+                selfS(selfS, m, ws->elseBranch.get());
+                selfS(selfS, m, ws->afterBranch.get());
+            } else if (const auto* fis = std::get_if<frontend::ForInStmt>(&st->node)) {
+                scanExprDirect(scanExprDirect, m, fis->startOrIterable.get(), 0);
+                selfS(selfS, m, fis->body.get());
+            } else if (const auto* ts = std::get_if<frontend::TryStmt>(&st->node)) {
+                selfS(selfS, m, ts->body.get());
+                for (const auto& c : ts->catches) selfS(selfS, m, c.body.get());
+                selfS(selfS, m, ts->elseBranch.get());
+                selfS(selfS, m, ts->afterBranch.get());
+            } else if (const auto* df = std::get_if<frontend::DeferStmt>(&st->node)) {
+                selfS(selfS, m, df->body.get());
+            }
+        };
+        for (const MethodSig* m : genericMethods) {
+            scanStmtDirect(scanStmtDirect, m, m->decl->body.get());
+        }
+        // Transitive positional propagation: if A<I> calls B<I> and B's k-th param T is reified, A's I is reified.
+        auto propagateCall = [&](auto&& selfE, const MethodSig* caller, const frontend::Expr* e, bool& changed) -> void {
+            if (!e) return;
+            if (const auto* ce = std::get_if<frontend::CallExpr>(&e->node)) {
+                if (!ce->genericArgs.empty() && ce->callee) {
+                    std::string_view calleeName{};
+                    if (const auto* id = std::get_if<frontend::IdentExpr>(&ce->callee->node)) calleeName = id->name;
+                    else if (const auto* mem = std::get_if<frontend::MemberExpr>(&ce->callee->node)) calleeName = mem->member;
+                    if (!calleeName.empty()) {
+                        if (auto bit = genericByName.find(calleeName); bit != genericByName.end()) {
+                            for (const MethodSig* callee : bit->second) {
+                                if (!callee->decl || callee->decl->genericParams.size() != ce->genericArgs.size()) continue;
+                                auto rit = ctx_.reifiedGenericParams.find(callee);
+                                if (rit == ctx_.reifiedGenericParams.end()) continue;
+                                for (const std::string_view rName : rit->second) {
+                                    for (size_t k = 0; k < callee->decl->genericParams.size(); ++k) {
+                                        if (callee->decl->genericParams[k].name != rName) continue;
+                                        const std::string_view argName = ce->genericArgs[k].name;
+                                        if (!ce->genericArgs[k].typeArgs.empty() || !isMethodGP(caller, argName)) break;
+                                        if (auto rnit = ctx_.reifiedNewParams.find(callee);
+                                            rnit != ctx_.reifiedNewParams.end() && rnit->second.contains(rName)) {
+                                            auto arIt = ctx_.reifiedNewParamArities.find(callee);
+                                            if (arIt != ctx_.reifiedNewParamArities.end()) {
+                                                if (auto a2 = arIt->second.find(rName); a2 != arIt->second.end()) {
+                                                    for (size_t ar : a2->second) if (addReifiedNew(caller, argName, ar)) changed = true;
+                                                }
+                                            } else if (addReifiedNew(caller, argName, 0)) {
+                                                changed = true;
+                                            }
+                                        } else if (addReified(caller, argName)) {
+                                            changed = true;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                selfE(selfE, caller, ce->callee.get(), changed);
+                for (const auto& a : ce->args) selfE(selfE, caller, a.value.get(), changed);
+            } else if (const auto* be = std::get_if<frontend::BinaryExpr>(&e->node)) {
+                selfE(selfE, caller, be->left.get(), changed);
+                selfE(selfE, caller, be->right.get(), changed);
+            } else if (const auto* ge = std::get_if<frontend::GroupingExpr>(&e->node)) {
+                selfE(selfE, caller, ge->inner.get(), changed);
+            } else if (const auto* ue = std::get_if<frontend::UnaryExpr>(&e->node)) {
+                selfE(selfE, caller, ue->operand.get(), changed);
+            } else if (const auto* me = std::get_if<frontend::MemberExpr>(&e->node)) {
+                selfE(selfE, caller, me->object.get(), changed);
+            }
+        };
+        auto propagateStmt = [&](auto&& selfS, const MethodSig* caller, const frontend::Stmt* st, bool& changed) -> void {
+            if (!st) return;
+            if (const auto* b = std::get_if<frontend::BlockStmt>(&st->node)) {
+                for (const auto& s : b->statements) selfS(selfS, caller, s.get(), changed);
+            } else if (const auto* vd = std::get_if<frontend::VarDeclStmt>(&st->node)) {
+                propagateCall(propagateCall, caller, vd->initializer.get(), changed);
+            } else if (const auto* es = std::get_if<frontend::ExprStmt>(&st->node)) {
+                propagateCall(propagateCall, caller, es->expr.get(), changed);
+            } else if (const auto* rs = std::get_if<frontend::ReturnStmt>(&st->node)) {
+                for (const auto& v : rs->values) propagateCall(propagateCall, caller, v.get(), changed);
+            } else if (const auto* ifs = std::get_if<frontend::IfStmt>(&st->node)) {
+                for (const auto& br : ifs->branches) {
+                    propagateCall(propagateCall, caller, br.condition.get(), changed);
+                    selfS(selfS, caller, br.body.get(), changed);
+                }
+                selfS(selfS, caller, ifs->elseBranch.get(), changed);
+            } else if (const auto* ws = std::get_if<frontend::WhileStmt>(&st->node)) {
+                propagateCall(propagateCall, caller, ws->condition.get(), changed);
+                selfS(selfS, caller, ws->body.get(), changed);
+            } else if (const auto* ts = std::get_if<frontend::TryStmt>(&st->node)) {
+                selfS(selfS, caller, ts->body.get(), changed);
+                for (const auto& c : ts->catches) selfS(selfS, caller, c.body.get(), changed);
+            }
+        };
+        for (int iter = 0; iter < 4; ++iter) {
+            bool changed = false;
+            for (const MethodSig* m : genericMethods) {
+                propagateStmt(propagateStmt, m, m->decl->body.get(), changed);
+            }
+            if (!changed) break;
+        }
+    }
+
     auto inferClassMethods = [&](ClassSymbol& sym) {
         currentClass_ = &sym;
         currentProgram_ = sym.program;
@@ -2249,12 +2464,14 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
 
         // Validate explicit `override` methods exist in at least one base class/contract
         std::unordered_set<std::string_view> allBaseMethodNames{"toString", "equals", "hashCode"};
+        std::unordered_map<std::string_view, std::vector<const MethodSig*>> allBaseMethods;
         std::unordered_set<TypeID> baseVis;
         auto collectBaseMethodNames = [&](auto&& self, const ClassSymbol* cur) -> void {
             if (!cur || !baseVis.insert(cur->typeId).second) return;
             for (const auto& m : cur->methods) {
                 if (m.decl && (m.decl->isConstructor || m.decl->isDestructor)) continue;
                 allBaseMethodNames.insert(m.name);
+                allBaseMethods[m.name].push_back(&m);
             }
             for (const TypeID bId : cur->bases) {
                 self(self, findClassByType(bId));
@@ -2270,6 +2487,22 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
                                 (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
                                 "' is marked 'override', but no parent class or contract declares it",
                                 declSpan);
+                } else if (auto bmit = allBaseMethods.find(m.name); bmit != allBaseMethods.end()) {
+                    const size_t myGenCount = m.decl->genericParams.size();
+                    bool foundMatchingGenArity = false;
+                    for (const MethodSig* bm : bmit->second) {
+                        const size_t bGenCount = (bm->decl ? bm->decl->genericParams.size() : 0);
+                        if (bGenCount == myGenCount) {
+                            foundMatchingGenArity = true;
+                            break;
+                        }
+                    }
+                    if (!foundMatchingGenArity) {
+                        reportError("Override method '" + std::string(m.name) + "' in '" +
+                                    (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
+                                    "' cannot add or change generic parameters",
+                                    declSpan);
+                    }
                 }
             }
         }
@@ -2624,7 +2857,7 @@ void TypeChecker::collectDeclarations(const std::vector<const frontend::Program*
         const std::string_view n = sym.decl ? sym.decl->name : std::string_view{};
         return n == "Access" || n == "MemoryColor" || n == "DeferKind" || n == "Mark" ||
                n == "ReflectTarget" || n == "ParamMeta" || n == "FieldMeta" || n == "MethodMeta" || n == "TypeMeta" ||
-               n == "RuntimeParam" || n == "RuntimeField" || n == "RuntimeMethod" || n == "Class" || n == "Types" ||
+               n == "RuntimeParam" || n == "RuntimeField" || n == "RuntimeMethod" || n == "Class" || n.starts_with("Class<") || n == "Types" ||
                n == "LockableCompileTarget" || n == "ClassManageableCompileTarget" ||
                n == "NoGcCompileTarget" || n == "CheckRequireCompileTarget" || n == "AsyncThreadCompileTarget" ||
                n == "CodeBlock" || n == "CodePredicate" || n == "CodeExpr" ||
@@ -2814,7 +3047,7 @@ bool TypeChecker::isAllowedMarkFieldType(TypeID type) const noexcept {
     const TypeInfo& info = ctx_.types.get(type);
     if (info.kind == TypeKind::Array) return isAllowedMarkFieldType(info.inner);
     if (info.kind == TypeKind::Enum)  return true;
-    if (info.kind == TypeKind::Class && info.name == "Class") return true;
+    if (info.kind == TypeKind::Class && (info.name == "Class" || info.name.starts_with("Class<"))) return true;
     if (info.kind == TypeKind::Mark || info.kind == TypeKind::Class ||
         info.kind == TypeKind::Contract || info.kind == TypeKind::MarkProcessor) {
         return false;
@@ -3321,17 +3554,78 @@ TypeID TypeChecker::instantiateGenericClass(const ClassSymbol* baseSym,
                     std::to_string(argTids.size()), span);
         return kErrorType;
     }
-    if (!baseSym->genericParamBounds.empty()) {
-        for (size_t gi = 0; gi < baseSym->decl->genericParams.size() && gi < argTids.size(); ++gi) {
-            const auto bit = baseSym->genericParamBounds.find(baseSym->decl->genericParams[gi].name);
-            if (bit == baseSym->genericParamBounds.end()) continue;
-            for (const auto& boundRef : bit->second) {
-                const TypeID boundTid = resolveTypeRef(boundRef);
-                if (boundTid != kErrorType && !isAssignableWithHierarchy(boundTid, argTids[gi])) {
-                    reportError("Type argument '" + ctx_.types.get(argTids[gi]).name +
-                                "' does not satisfy constraint '" + ctx_.types.get(boundTid).name +
-                                "' for generic parameter '" + std::string(baseSym->decl->genericParams[gi].name) + "'",
-                                span);
+    if (baseSym->decl && !baseSym->decl->inheritances.empty() && !baseSym->decl->genericParams.empty()) {
+        auto substBoundRef = [&](auto&& self, const frontend::TypeRef& tr) -> frontend::TypeRef {
+            frontend::TypeRef out = tr;
+            for (size_t k = 0; k < baseSym->decl->genericParams.size() && k < argTids.size(); ++k) {
+                if (tr.name == baseSym->decl->genericParams[k].name && tr.typeArgs.empty()) {
+                    out = buildTypeRefFromTypeID(argTids[k], span);
+                    if (tr.isNullable) out.isNullable = true;
+                    if (tr.isNonNull) out.isNonNull = true;
+                    if (tr.isArray) out.isArray = true;
+                    return out;
+                }
+            }
+            out.typeArgs.clear();
+            for (const auto& ta : tr.typeArgs) out.typeArgs.push_back(self(self, ta));
+            return out;
+        };
+        for (const auto& inh : baseSym->decl->inheritances) {
+            if (inh.target == "this") continue;
+            for (size_t gi = 0; gi < baseSym->decl->genericParams.size() && gi < argTids.size(); ++gi) {
+                if (baseSym->decl->genericParams[gi].name != inh.target) continue;
+                const TypeID argTid = argTids[gi];
+                for (const auto& baseRef : inh.bases) {
+                    const frontend::TypeRef subRef = substBoundRef(substBoundRef, baseRef);
+                    const TypeID boundTid = resolveTypeRef(subRef);
+                    if (boundTid == kErrorType) continue;
+                    const ClassSymbol* boundCls = findClassByType(boundTid);
+                    const TypeInfo& boundInfo = ctx_.types.get(boundTid);
+                    if (inh.kind == frontend::TokenKind::KwParent) {
+                        if (!boundCls || boundCls->isContract || boundCls->isEnum || boundCls->isFrame ||
+                            boundInfo.kind == TypeKind::Primitive || boundInfo.kind == TypeKind::BitInt || boundTid == kStringType) {
+                            reportError("Constraint 'parent " + std::string(inh.target) + "' requires a class, got '" +
+                                        boundInfo.name + "'", inh.span);
+                            continue;
+                        }
+                    } else if (inh.kind == frontend::TokenKind::KwContract) {
+                        if (!boundCls || (!boundCls->isContract && !boundCls->isTemplate)) {
+                            reportError("Constraint 'contract " + std::string(inh.target) + "' requires a contract, got '" +
+                                        boundInfo.name + "'", inh.span);
+                            continue;
+                        }
+                    }
+                    if (ctx_.types.get(argTid).kind == TypeKind::GenericParam) {
+                        const std::string_view gpName = ctx_.types.get(argTid).name;
+                        bool satisfied = false;
+                        auto checkGpBounds = [&](const std::vector<frontend::InheritanceDecl>& cons) {
+                            for (const auto& ci : cons) {
+                                if (ci.target != gpName) continue;
+                                for (const auto& cb : ci.bases) {
+                                    const TypeID cTid = resolveTypeRef(cb);
+                                    if (cTid != kErrorType && (cTid == boundTid || isAssignableWithHierarchy(boundTid, cTid))) {
+                                        satisfied = true;
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        if (currentMethod_ && currentMethod_->decl) checkGpBounds(currentMethod_->decl->genericConstraints);
+                        if (!satisfied && currentClass_ && currentClass_->decl) checkGpBounds(currentClass_->decl->inheritances);
+                        if (!satisfied) {
+                            reportError("Generic parameter '" + std::string(gpName) + "' does not satisfy constraint '" +
+                                        boundInfo.name + "' for '" + std::string(inh.target) + "'", span);
+                        }
+                    } else {
+                        const bool ok = (boundCls && boundCls->isTemplate)
+                            ? satisfiesTemplate(argTid, *boundCls)
+                            : isAssignableWithHierarchy(boundTid, argTid);
+                        if (!ok) {
+                            reportError("Type argument '" + ctx_.types.get(argTid).name +
+                                        "' does not satisfy constraint '" + boundInfo.name +
+                                        "' for generic parameter '" + std::string(inh.target) + "'", span);
+                        }
+                    }
                 }
             }
         }
@@ -3542,16 +3836,17 @@ TypeID TypeChecker::resolveTypeRef(const frontend::TypeRef& ref) {
                         if (usesCurrentGenericParam(usesCurrentGenericParam, ta)) { hasUnboundParam = true; break; }
                     }
                     if (hasUnboundParam) {
-                        return baseSym->typeId;
+                        base = baseSym->typeId;
+                    } else {
+                        std::vector<TypeID> argTids;
+                        argTids.reserve(ref.typeArgs.size());
+                        for (const auto& ta : ref.typeArgs) {
+                            const TypeID at = resolveTypeRef(ta);
+                            if (at == kErrorType) return kErrorType;
+                            argTids.push_back(at);
+                        }
+                        base = instantiateGenericClass(baseSym, argTids, ref.typeArgs, ref.span);
                     }
-                    std::vector<TypeID> argTids;
-                    argTids.reserve(ref.typeArgs.size());
-                    for (const auto& ta : ref.typeArgs) {
-                        const TypeID at = resolveTypeRef(ta);
-                        if (at == kErrorType) return kErrorType;
-                        argTids.push_back(at);
-                    }
-                    base = instantiateGenericClass(baseSym, argTids, ref.typeArgs, ref.span);
                 } else if (baseSym && baseSym->decl && !baseSym->decl->genericParams.empty()) {
                     reportError("Generic type '" + std::string(baseSym->decl->name) + "' expects " +
                                 std::to_string(baseSym->decl->genericParams.size()) + " type argument(s), got " +
@@ -3817,12 +4112,27 @@ void TypeChecker::checkClass(ClassSymbol& cls) {
 
         frontend::AstCloner::TypeSubstMap subst;
         for (const auto& gp : sig.decl->genericParams) {
-            frontend::TypeRef subRef = buildTypeRefFromTypeID(kAnyType, gp.span);
+            std::vector<frontend::TypeRef> allBounds;
             for (const auto& inh : sig.decl->genericConstraints) {
-                if (inh.target == gp.name && !inh.bases.empty()) {
-                    subRef = inh.bases.front();
-                    break;
+                if (inh.target == gp.name) {
+                    for (const auto& br : inh.bases) {
+                        bool isOtherGp = false;
+                        for (const auto& ogp : sig.decl->genericParams) {
+                            if (br.name == ogp.name && br.typeArgs.empty()) { isOtherGp = true; break; }
+                        }
+                        if (!isOtherGp) allBounds.push_back(br);
+                    }
                 }
+            }
+            frontend::TypeRef subRef;
+            if (allBounds.empty()) {
+                subRef = buildTypeRefFromTypeID(kAnyType, gp.span);
+            } else if (allBounds.size() == 1) {
+                subRef = allBounds.front();
+            } else {
+                subRef.isIntersection = true;
+                subRef.typeArgs = std::move(allBounds);
+                subRef.span = gp.span;
             }
             subst.emplace(gp.name, subRef);
         }
@@ -3945,7 +4255,7 @@ void TypeChecker::validateRuntimeExecute(const ClassSymbol& proc, const MethodSi
     const TypeInfo& p1 = ctx_.types.get(sig.params[1].type);
     const std::string_view n = p1.name;
     const bool validTarget =
-        n == "Class" || n == "TypeMeta" ||
+        n == "Class" || n.starts_with("Class<") || n == "TypeMeta" ||
         n == "RuntimeField" || n == "FieldMeta" ||
         n == "RuntimeMethod" || n == "MethodMeta" ||
         n == "RuntimeParam" || n == "ParamMeta" ||
@@ -4214,7 +4524,14 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
     }
 
     if (decl.isNonNullName && varType != kErrorType) {
-        varType = ctx_.types.getOrCreateNonNull(varType);
+        if (initType == kNullType || ctx_.types.get(initType).kind == TypeKind::Nullable ||
+            ctx_.types.get(varType).kind == TypeKind::Nullable) {
+            reportError("Non-null variable '" + std::string(decl.name) +
+                        "!' cannot be initialized with nullable or 'null' value of type '" +
+                        ctx_.types.get(initType != kErrorType ? initType : varType).name + "'", span);
+        } else {
+            varType = ctx_.types.getOrCreateNonNull(varType);
+        }
     }
     if (decl.isLazy && !decl.isClassManage && varType != kErrorType && varType != kNoneType &&
         ctx_.types.get(varType).kind != TypeKind::Lazy) {
@@ -6288,6 +6605,124 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                 }
             }
         }
+        if (const auto* objId = std::get_if<frontend::IdentExpr>(&mem->object->node); objId && objId->name == "Prototype") {
+            const std::string_view sm = mem->member;
+            if (sm == "wrap" || sm == "wrapDeep" || sm == "of" || sm == "ofDeep" ||
+                sm == "isPrototype" || sm == "unwrap" || sm == "unwrapAll") {
+                ctx_.userUsesReflection = true;
+                auto isPrimitiveProtoTarget = [&](TypeID tid) -> bool {
+                    const TypeID un = ctx_.types.unwrapExact(tid);
+                    const TypeInfo& ti = ctx_.types.get(un);
+                    return ti.kind == TypeKind::Primitive || ti.kind == TypeKind::BitInt ||
+                           un == kStringType || un == kNoneType || un == kNullType ||
+                           un == kBoolType;
+                };
+                auto recordReifiedIfGeneric = [&](TypeID tid) {
+                    const TypeInfo& ti = ctx_.types.get(ctx_.types.unwrapExact(tid));
+                    if (ti.kind == TypeKind::GenericParam && currentMethod_) {
+                        auto& rlist = ctx_.reifiedGenericParams[currentMethod_];
+                        if (std::find(rlist.begin(), rlist.end(), ti.name) == rlist.end()) {
+                            rlist.push_back(ti.name);
+                        }
+                    }
+                };
+                TypeID protoHandlerHint = kErrorType;
+                if (auto phTid = ctx_.types.lookupByFqn("feyrn.core.PrototypeHandler")) {
+                    protoHandlerHint = *phTid;
+                }
+
+                if (sm == "isPrototype") {
+                    if (expr.args.size() != 1) {
+                        reportError("'Prototype.isPrototype' expects 1 argument", span);
+                        return kBoolType;
+                    }
+                    (void)checkExpr(*expr.args[0].value);
+                    ctx_.prototypeCalls[expr.callee.get()] = {SemaContext::PrototypeCallInfo::Kind::IsPrototype, kBoolType};
+                    return kBoolType;
+                }
+                if (sm == "unwrap" || sm == "unwrapAll") {
+                    if (expr.args.size() != 1) {
+                        reportError("'Prototype." + std::string(sm) + "' expects 1 argument", span);
+                        return kErrorType;
+                    }
+                    const TypeID t = checkExpr(*expr.args[0].value);
+                    ctx_.prototypeCalls[expr.callee.get()] = {
+                        sm == "unwrap" ? SemaContext::PrototypeCallInfo::Kind::Unwrap : SemaContext::PrototypeCallInfo::Kind::UnwrapAll,
+                        t
+                    };
+                    return t;
+                }
+                if (sm == "wrap" || sm == "wrapDeep") {
+                    if (expr.args.size() != 2) {
+                        reportError("'Prototype." + std::string(sm) + "' expects 2 arguments (target, handler)", span);
+                        return kErrorType;
+                    }
+                    const TypeID targetT = checkExpr(*expr.args[0].value);
+                    if (targetT == kErrorType) return kErrorType;
+                    if (isPrimitiveProtoTarget(targetT)) {
+                        reportError("Cannot create Prototype for primitive type '" + ctx_.types.get(targetT).name + "'", span);
+                        return kErrorType;
+                    }
+                    recordReifiedIfGeneric(targetT);
+                    (void)checkExpr(*expr.args[1].value, protoHandlerHint);
+                    ctx_.prototypeCalls[expr.callee.get()] = {
+                        sm == "wrap" ? SemaContext::PrototypeCallInfo::Kind::Wrap : SemaContext::PrototypeCallInfo::Kind::WrapDeep,
+                        targetT
+                    };
+                    return targetT;
+                }
+                // sm == "of" || sm == "ofDeep"
+                if (sm == "of" && expr.args.size() == 2 && expr.genericArgs.empty()) {
+                    // Spec form: Prototype.of <- target, classOf(MyProto)
+                    const TypeID targetT = checkExpr(*expr.args[0].value);
+                    if (targetT == kErrorType) return kErrorType;
+                    if (isPrimitiveProtoTarget(targetT)) {
+                        reportError("Cannot create Prototype for primitive type '" + ctx_.types.get(targetT).name + "'", span);
+                        return kErrorType;
+                    }
+                    (void)checkExpr(*expr.args[1].value);
+                    ctx_.prototypeCalls[expr.callee.get()] = {SemaContext::PrototypeCallInfo::Kind::OfClass, targetT};
+                    return targetT;
+                }
+                if (expr.args.size() != 1) {
+                    reportError("'Prototype." + std::string(sm) + "' expects 1 argument (handler) or 2 arguments (target, classOf(Handler))", span);
+                    return kErrorType;
+                }
+                TypeID targetT = kErrorType;
+                if (!expr.genericArgs.empty()) {
+                    targetT = resolveTypeRef(expr.genericArgs[0]);
+                } else if (expectedType != kErrorType && expectedType != kAnyType) {
+                    targetT = expectedType;
+                }
+                if (targetT == kErrorType || targetT == kAnyType) {
+                    reportError("'Prototype." + std::string(sm) + "' requires a target type (e.g., Prototype." + std::string(sm) + "<MyClass> <- handler)", span);
+                    return kErrorType;
+                }
+                if (isPrimitiveProtoTarget(targetT)) {
+                    reportError("Cannot create Prototype for primitive type '" + ctx_.types.get(targetT).name + "'", span);
+                    return kErrorType;
+                }
+                recordReifiedIfGeneric(targetT);
+                (void)checkExpr(*expr.args[0].value, protoHandlerHint);
+                ctx_.prototypeCalls[expr.callee.get()] = {
+                    sm == "of" ? SemaContext::PrototypeCallInfo::Kind::Of : SemaContext::PrototypeCallInfo::Kind::OfDeep,
+                    targetT
+                };
+                return targetT;
+            }
+        }
+        if (const auto* objId = std::get_if<frontend::IdentExpr>(&mem->object->node); objId && objId->name == "Arg" && mem->member == "of") {
+            ctx_.userUsesReflection = true;
+            if (expr.args.size() != 1) {
+                reportError("'Arg.of' expects 1 argument", span);
+                return kErrorType;
+            }
+            (void)checkExpr(*expr.args[0].value);
+            if (auto argTid = ctx_.types.lookupByFqn("feyrn.core.Arg")) {
+                return *argTid;
+            }
+            return kAnyType;
+        }
         if (const auto* objId = std::get_if<frontend::IdentExpr>(&mem->object->node); objId && objId->name == "Incoming") {
             const std::string_view sm = mem->member;
             if (sm == "completed" || sm == "failed" || sm == "supplyAsync" || sm == "runAsync" || sm == "allOf" || sm == "anyOf") {
@@ -6566,6 +7001,11 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                 }
             }
         }
+        if (mem->isNullSafe && info.kind == TypeKind::Nullable && ret != kErrorType && ret != kNoneType) {
+            return (ret == kBoolType && expectedType == kBoolType)
+                ? kBoolType
+                : ctx_.types.getOrCreateNullable(ret);
+        }
         return ret;
     }
 
@@ -6645,6 +7085,16 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                 reportError("Cannot instantiate abstract/contract type '" + ctx_.types.get(clsType).name + "'", span);
                 return kErrorType;
             }
+        } else if (cInfo.kind == TypeKind::GenericParam) {
+            if (currentMethod_) {
+                auto& rlist = ctx_.reifiedGenericParams[currentMethod_];
+                if (std::find(rlist.begin(), rlist.end(), cInfo.name) == rlist.end()) {
+                    rlist.push_back(cInfo.name);
+                }
+                ctx_.reifiedNewParams[currentMethod_].insert(cInfo.name);
+            }
+            ctx_.userUsesReflection = true;
+            return clsType;
         }
         const auto ctors = collectMethodCandidates(clsType, "constructor", nw->unifier);
         if (!ctors.empty()) {
@@ -6880,7 +7330,16 @@ TypeID TypeChecker::resolveNewType(const frontend::NewExpr& nw, TypeID expectedT
         return unwrappedExpected;
     }
 
-    if (nw.type.isDiamond) {
+    const bool tryImplicitGenericFromExpected =
+        !nw.type.isDiamond && nw.type.typeArgs.empty() &&
+        unwrappedExpected != kErrorType && unwrappedExpected != kAnyType && unwrappedExpected != kNoneType &&
+        [&]() -> bool {
+            const TypeID rt = resolveNamedType(nw.type.name, nw.type.span);
+            if (rt == kErrorType) return false;
+            const ClassSymbol* rc = findClassByType(rt);
+            return rc && rc->decl && !rc->decl->genericParams.empty();
+        }();
+    if (nw.type.isDiamond || tryImplicitGenericFromExpected) {
         if (unwrappedExpected == kErrorType || unwrappedExpected == kAnyType || unwrappedExpected == kNoneType) {
             reportError("Cannot infer generic type arguments for '" + std::string(nw.type.name) +
                         "<>' without an expected type", span);
@@ -7038,6 +7497,17 @@ TypeID TypeChecker::checkNewExpr(const frontend::Expr& exprNode, const frontend:
     if (tInfo.kind == TypeKind::Incoming) {
         return tid;
     }
+    if (tInfo.kind == TypeKind::GenericParam) {
+        if (currentMethod_) {
+            auto& rlist = ctx_.reifiedGenericParams[currentMethod_];
+            if (std::find(rlist.begin(), rlist.end(), tInfo.name) == rlist.end()) {
+                rlist.push_back(tInfo.name);
+            }
+            ctx_.reifiedNewParams[currentMethod_].insert(tInfo.name);
+        }
+        ctx_.userUsesReflection = true;
+        return tid;
+    }
     if (const ClassSymbol* cls = findClassByType(tid)) {
         if (cls->isEnum) {
             reportError("Cannot instantiate enum '" + ctx_.types.get(tid).name + "' with 'new'", expr.type.span);
@@ -7110,6 +7580,10 @@ TypeID TypeChecker::checkUnifierExpr(const frontend::Expr& exprNode,
 }
 
 TypeID TypeChecker::checkCastExpr(const frontend::CastExpr& expr, core::Span span, TypeID expectedType) {
+    if (!expr.expr) {
+        reportError("'as Type' pattern cannot be used as a standalone expression", span);
+        return kErrorType;
+    }
     const TypeID toType = resolveTypeRef(expr.targetType);
     ctx_.resolvedTypePatterns[&expr.targetType] = toType;
 
@@ -7194,9 +7668,22 @@ TypeID TypeChecker::checkArrayLiteralExpr(const frontend::ArrayLiteralExpr& expr
             if (isAssignableWithHierarchy(t, elemType)) {
                 elemType = t;
             } else {
-                reportError("Incompatible element type '" + ctx_.types.get(t).name +
-                            "' in array literal (expected '" + ctx_.types.get(elemType).name + "')",
-                            el->span);
+                const ClassSymbol* ec = findClassByType(elemType);
+                const ClassSymbol* tc = findClassByType(t);
+                const auto clsOrigin = ctx_.types.lookupByFqn("feyrn.core.Class");
+                if (clsOrigin && ec && tc &&
+                    (ec->genericOrigin == *clsOrigin || ec->typeId == *clsOrigin) &&
+                    (tc->genericOrigin == *clsOrigin || tc->typeId == *clsOrigin)) {
+                    if (const ClassSymbol* rawCls = findClassByType(*clsOrigin)) {
+                        elemType = instantiateGenericClass(rawCls, {kAnyType}, {}, span);
+                    } else {
+                        elemType = *clsOrigin;
+                    }
+                } else {
+                    reportError("Incompatible element type '" + ctx_.types.get(t).name +
+                                "' in array literal (expected '" + ctx_.types.get(elemType).name + "')",
+                                el->span);
+                }
             }
         }
     }
@@ -7273,25 +7760,39 @@ TypeID TypeChecker::checkBuiltinOpExpr(const frontend::BuiltinOpExpr& expr, core
         return kStringType;
     }
     if (expr.opName == "classOf") {
+        auto makeTypedClass = [&](TypeID elemTid) -> TypeID {
+            if (auto clsTid = ctx_.types.lookupByFqn("feyrn.core.Class")) {
+                if (const ClassSymbol* clsSym = findClassByType(*clsTid)) {
+                    if (clsSym->decl && !clsSym->decl->genericParams.empty()) {
+                        const TypeID argT = (elemTid != kErrorType) ? ctx_.types.materialize(elemTid) : kAnyType;
+                        return instantiateGenericClass(clsSym, {argT}, {}, span);
+                    }
+                }
+                return *clsTid;
+            }
+            return kAnyType;
+        };
         if (expr.argExpr) {
             const TypeID vt = checkExpr(*expr.argExpr);
             if (vt == kErrorType) return kErrorType;
-            if (auto clsTid = ctx_.types.lookupByFqn("feyrn.core.Class")) {
-                return *clsTid;
-            }
-            return kAnyType;
+            return makeTypedClass(vt);
         }
         bool isValueSymbol = false;
+        TypeID valTid = kAnyType;
         if (expr.targetType && !expr.targetType->isNullable && !expr.targetType->isArray &&
             expr.targetType->typeArgs.empty() && !expr.targetType->name.empty()) {
-            if (resolveLocal(expr.targetType->name) != nullptr) isValueSymbol = true;
-            else if (currentClass_ && findFieldInHierarchy(currentClass_->typeId, expr.targetType->name) != nullptr) isValueSymbol = true;
+            if (const LocalSymbol* ls = resolveLocal(expr.targetType->name)) {
+                isValueSymbol = true;
+                valTid = ls->type;
+            } else if (currentClass_) {
+                if (const FieldSig* fs = findFieldInHierarchy(currentClass_->typeId, expr.targetType->name)) {
+                    isValueSymbol = true;
+                    valTid = fs->type;
+                }
+            }
         }
         if (isValueSymbol) {
-            if (auto clsTid = ctx_.types.lookupByFqn("feyrn.core.Class")) {
-                return *clsTid;
-            }
-            return kAnyType;
+            return makeTypedClass(valTid);
         }
         const TypeID tid = resolveTarget();
         if (tid == kErrorType) {
@@ -7299,11 +7800,14 @@ TypeID TypeChecker::checkBuiltinOpExpr(const frontend::BuiltinOpExpr& expr, core
                 reportError("Unknown type '" + std::string(expr.target) + "' in classOf(...)", span);
                 return kErrorType;
             }
+        } else if (ctx_.types.get(tid).kind == TypeKind::GenericParam && currentMethod_) {
+            const std::string_view gpName = ctx_.types.get(tid).name;
+            auto& rlist = ctx_.reifiedGenericParams[currentMethod_];
+            if (std::find(rlist.begin(), rlist.end(), gpName) == rlist.end()) {
+                rlist.push_back(gpName);
+            }
         }
-        if (auto clsTid = ctx_.types.lookupByFqn("feyrn.core.Class")) {
-            return *clsTid;
-        }
-        return kAnyType;
+        return makeTypedClass(tid);
     }
     if (expr.opName == "wordOf") return kAnyType;
     return kErrorType;
@@ -8620,6 +9124,25 @@ bool TypeChecker::inferMethodGenericArgs(const MethodSig& tmpl,
     const size_t n = std::min(tmpl.params.size(), argTypes.size());
     for (size_t i = 0; i < n; ++i) {
         unify(unify, tmpl.params[i].type, argTypes[i]);
+        // Fallback when parameter type was left as raw generic base due to unbound method generic param (e.g. `Class<T>`)
+        if (tmpl.decl && i < tmpl.decl->params.size()) {
+            const auto& pRef = tmpl.decl->params[i].type;
+            if (!pRef.typeArgs.empty()) {
+                if (const ClassSymbol* aCls = findClassByType(argTypes[i]);
+                    aCls && aCls->genericOrigin != kErrorType &&
+                    aCls->genericArgTypes.size() == pRef.typeArgs.size()) {
+                    for (size_t j = 0; j < pRef.typeArgs.size(); ++j) {
+                        const std::string_view taName = pRef.typeArgs[j].name;
+                        for (const auto& gp : tmpl.decl->genericParams) {
+                            if (gp.name == taName && !bound.contains(gp.name)) {
+                                bound.emplace(gp.name, aCls->genericArgTypes[j]);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     if (expectedType != kErrorType && expectedType != kAnyType) {
         unify(unify, tmpl.returnType, expectedType);
@@ -8684,17 +9207,81 @@ const MethodSig* TypeChecker::instantiateGenericMethod(ClassSymbol& owner,
     ClassSymbol* savedCls = currentClass_;
     currentClass_ = &owner;
     if (!tmpl.decl->genericConstraints.empty()) {
+        auto substBoundRef = [&](auto&& self, const frontend::TypeRef& tr) -> frontend::TypeRef {
+            frontend::TypeRef out = tr;
+            for (size_t k = 0; k < tmpl.decl->genericParams.size() && k < typeArgs.size(); ++k) {
+                if (tr.name == tmpl.decl->genericParams[k].name && tr.typeArgs.empty()) {
+                    out = buildTypeRefFromTypeID(typeArgs[k], span);
+                    if (tr.isNullable) out.isNullable = true;
+                    if (tr.isNonNull) out.isNonNull = true;
+                    if (tr.isArray) out.isArray = true;
+                    return out;
+                }
+            }
+            out.typeArgs.clear();
+            for (const auto& ta : tr.typeArgs) out.typeArgs.push_back(self(self, ta));
+            return out;
+        };
         for (const auto& inh : tmpl.decl->genericConstraints) {
             for (size_t gi = 0; gi < tmpl.decl->genericParams.size() && gi < typeArgs.size(); ++gi) {
                 if (tmpl.decl->genericParams[gi].name != inh.target) continue;
+                const TypeID argTid = typeArgs[gi];
                 for (const auto& baseRef : inh.bases) {
-                    const TypeID boundTid = resolveTypeRef(baseRef);
-                    if (boundTid != kErrorType && !isAssignableWithHierarchy(boundTid, typeArgs[gi])) {
-                        reportError("Type argument '" + ctx_.types.get(typeArgs[gi]).name +
-                                    "' does not satisfy constraint '" + ctx_.types.get(boundTid).name +
-                                    "' for generic parameter '" + std::string(inh.target) + "'", span);
-                        currentClass_ = savedCls;
-                        return nullptr;
+                    const frontend::TypeRef subRef = substBoundRef(substBoundRef, baseRef);
+                    const TypeID boundTid = resolveTypeRef(subRef);
+                    if (boundTid == kErrorType) continue;
+                    const ClassSymbol* boundCls = findClassByType(boundTid);
+                    const TypeInfo& boundInfo = ctx_.types.get(boundTid);
+                    if (inh.kind == frontend::TokenKind::KwParent) {
+                        if (!boundCls || boundCls->isContract || boundCls->isEnum || boundCls->isFrame ||
+                            boundInfo.kind == TypeKind::Primitive || boundInfo.kind == TypeKind::BitInt || boundTid == kStringType) {
+                            reportError("Constraint 'parent " + std::string(inh.target) + "' requires a class, got '" +
+                                        boundInfo.name + "'", inh.span);
+                            currentClass_ = savedCls;
+                            return nullptr;
+                        }
+                    } else if (inh.kind == frontend::TokenKind::KwContract) {
+                        if (!boundCls || (!boundCls->isContract && !boundCls->isTemplate)) {
+                            reportError("Constraint 'contract " + std::string(inh.target) + "' requires a contract, got '" +
+                                        boundInfo.name + "'", inh.span);
+                            currentClass_ = savedCls;
+                            return nullptr;
+                        }
+                    }
+                    if (ctx_.types.get(argTid).kind == TypeKind::GenericParam) {
+                        const std::string_view gpName = ctx_.types.get(argTid).name;
+                        bool satisfied = false;
+                        auto checkGpBounds = [&](const std::vector<frontend::InheritanceDecl>& cons) {
+                            for (const auto& ci : cons) {
+                                if (ci.target != gpName) continue;
+                                for (const auto& cb : ci.bases) {
+                                    const TypeID cTid = resolveTypeRef(cb);
+                                    if (cTid != kErrorType && (cTid == boundTid || isAssignableWithHierarchy(boundTid, cTid))) {
+                                        satisfied = true;
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        if (currentMethod_ && currentMethod_->decl) checkGpBounds(currentMethod_->decl->genericConstraints);
+                        if (!satisfied && savedCls && savedCls->decl) checkGpBounds(savedCls->decl->inheritances);
+                        if (!satisfied) {
+                            reportError("Generic parameter '" + std::string(gpName) + "' does not satisfy constraint '" +
+                                        boundInfo.name + "' for '" + std::string(inh.target) + "'", span);
+                            currentClass_ = savedCls;
+                            return nullptr;
+                        }
+                    } else {
+                        const bool ok = (boundCls && boundCls->isTemplate)
+                            ? satisfiesTemplate(argTid, *boundCls)
+                            : isAssignableWithHierarchy(boundTid, argTid);
+                        if (!ok) {
+                            reportError("Type argument '" + ctx_.types.get(argTid).name +
+                                        "' does not satisfy constraint '" + boundInfo.name +
+                                        "' for generic parameter '" + std::string(inh.target) + "'", span);
+                            currentClass_ = savedCls;
+                            return nullptr;
+                        }
                     }
                 }
             }
@@ -8842,6 +9429,83 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
             if (!ownerCls) continue;
             const MethodSig* inst = instantiateGenericMethod(*ownerCls, *cand, gArgs, span);
             if (!inst) continue;
+            if (auto rit = ctx_.reifiedGenericParams.find(cand); rit != ctx_.reifiedGenericParams.end()) {
+                ctx_.reifiedGenericParams[inst] = rit->second;
+            }
+            if (auto rnit = ctx_.reifiedNewParams.find(cand); rnit != ctx_.reifiedNewParams.end()) {
+                ctx_.reifiedNewParams[inst] = rnit->second;
+            }
+            if (callSite && cand->decl && !cand->decl->genericParams.empty()) {
+                if (auto rit = ctx_.reifiedGenericParams.find(cand); rit != ctx_.reifiedGenericParams.end() && !rit->second.empty()) {
+                    std::vector<TypeID> reifiedArgs;
+                    reifiedArgs.reserve(rit->second.size());
+                    auto newSetIt = ctx_.reifiedNewParams.find(cand);
+                    for (const std::string_view rName : rit->second) {
+                        TypeID boundT = kAnyType;
+                        for (size_t gi = 0; gi < cand->decl->genericParams.size() && gi < gArgs.size(); ++gi) {
+                            if (cand->decl->genericParams[gi].name == rName) {
+                                boundT = gArgs[gi];
+                                break;
+                            }
+                        }
+                        if (!explicitGenericArgs && boundT == kAnyType) {
+                            reportError("Generic parameter '" + std::string(rName) + "' of '" +
+                                        std::string(cand->name) + "' must be specified explicitly (e.g. " +
+                                        std::string(cand->name) + "<MyType>)", span);
+                        }
+                        if (newSetIt != ctx_.reifiedNewParams.end() && newSetIt->second.contains(rName)) {
+                            const TypeInfo& bi = ctx_.types.get(ctx_.types.unwrapExact(boundT));
+                            if (bi.kind == TypeKind::GenericParam) {
+                                if (currentMethod_) {
+                                    auto& er = ctx_.reifiedGenericParams[currentMethod_];
+                                    if (std::find(er.begin(), er.end(), bi.name) == er.end()) er.push_back(bi.name);
+                                    ctx_.reifiedNewParams[currentMethod_].insert(bi.name);
+                                }
+                            } else if (const ClassSymbol* bCls = findClassByType(boundT)) {
+                                if (bCls->isAbstract || bCls->isContract || bCls->isEnum) {
+                                    reportError("Cannot instantiate abstract/contract/enum type '" + bi.name + "' via 'new " + std::string(rName) + "'", span);
+                                } else {
+                                    std::vector<size_t> reqArities{0};
+                                    if (auto arIt = ctx_.reifiedNewParamArities.find(cand); arIt != ctx_.reifiedNewParamArities.end()) {
+                                        if (auto a2 = arIt->second.find(rName); a2 != arIt->second.end() && !a2->second.empty()) {
+                                            reqArities = a2->second;
+                                        }
+                                    }
+                                    const auto ctors = collectMethodCandidates(boundT, "constructor", std::nullopt);
+                                    if (!ctors.empty()) {
+                                        for (const size_t reqA : reqArities) {
+                                            const MethodSig* matchedCtor = nullptr;
+                                            for (const MethodSig* cm : ctors) {
+                                                size_t minA = 0, maxA = 0;
+                                                for (const auto& p : cm->params) {
+                                                    if (p.isProvided) continue;
+                                                    ++maxA;
+                                                    if (!p.hasDefault) ++minA;
+                                                }
+                                                if (reqA >= minA && reqA <= maxA) {
+                                                    matchedCtor = cm;
+                                                    break;
+                                                }
+                                            }
+                                            if (!matchedCtor) {
+                                                reportError("Type '" + bi.name + "' has no constructor accepting " +
+                                                            std::to_string(reqA) + " argument(s) required by 'new " +
+                                                            std::string(rName) + "'", span);
+                                            } else {
+                                                checkMemberVisibility(boundT, bi.name, matchedCtor->accessModifier, "constructor", span);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (bi.kind == TypeKind::Primitive || bi.kind == TypeKind::BitInt || boundT == kStringType || boundT == kNoneType) {
+                                reportError("Cannot instantiate primitive type '" + bi.name + "' via 'new " + std::string(rName) + "'", span);
+                            }
+                        }
+                        reifiedArgs.push_back(boundT);
+                    }
+                    ctx_.callReifiedTypeArgs[callSite] = std::move(reifiedArgs);
+                }
+            }
             for (size_t ai = 0; ai < args.size() && ai < inst->params.size(); ++ai) {
                 const frontend::Expr* ae = args[ai].value.get();
                 while (ae) {
@@ -8913,7 +9577,12 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
         if (chosen.packTrailingVararg) ctx_.varargCallSites[callSite] = true;
     }
 
-    if (method->ownerClass == "Class" && method->name == "newInstance" && args.empty()) {
+    if ((method->ownerClass == "Class" || method->ownerClass.starts_with("Class<")) &&
+        method->name == "newInstance" && args.empty()) {
+        if (const ClassSymbol* recvCls = findClassByType(receiverType);
+            recvCls && recvCls->genericArgTypes.size() == 1 && recvCls->genericArgTypes[0] != kAnyType) {
+            return ctx_.types.getOrCreateNullable(recvCls->genericArgTypes[0]);
+        }
         const TypeInfo& expInfo = ctx_.types.get(expectedType);
         if (expectedType == kErrorType || expInfo.kind != TypeKind::Nullable) {
             reportError("newInstance requires an explicit nullable target type", span);
@@ -8922,7 +9591,7 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
         const TypeID innerTid = ctx_.types.unwrapExact(expInfo.inner);
         const TypeInfo& innerInfo = ctx_.types.get(innerTid);
         if ((innerInfo.kind != TypeKind::Class && innerInfo.kind != TypeKind::Contract) ||
-            innerInfo.name == "Class" || innerInfo.name == "Types" ||
+            innerInfo.name == "Class" || innerInfo.name.starts_with("Class<") || innerInfo.name == "Types" ||
             innerInfo.name == "RuntimeField" || innerInfo.name == "RuntimeMethod" || innerInfo.name == "RuntimeParam") {
             reportError("newInstance target type must be a nullable class or contract, got '" + expInfo.name + "'", span);
             return kErrorType;
@@ -9292,6 +9961,7 @@ bool TypeChecker::isHandleType(TypeID type) const noexcept {
            n == "RuntimeField" ||
            n == "RuntimeMethod" ||
            n == "Class" ||
+           n.starts_with("Class<") ||
            n == "Types" ||
            n == "CodeBlock" ||
            n == "CodePredicate" ||
@@ -9319,7 +9989,16 @@ bool TypeChecker::isHandleType(TypeID type) const noexcept {
 }
 
 bool TypeChecker::isLockTarget(const frontend::Expr& expr) const noexcept {
-    if (const auto* ident = std::get_if<frontend::IdentExpr>(&expr.node)) {
+    const frontend::Expr* cur = &expr;
+    while (cur) {
+        if (const auto* g = std::get_if<frontend::GroupingExpr>(&cur->node)) {
+            cur = g->inner.get();
+        } else {
+            break;
+        }
+    }
+    if (!cur) return false;
+    if (const auto* ident = std::get_if<frontend::IdentExpr>(&cur->node)) {
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
             if (auto found = it->find(ident->name); found != it->end()) return found->second.isLock;
         }
@@ -9328,7 +10007,7 @@ bool TypeChecker::isLockTarget(const frontend::Expr& expr) const noexcept {
                 return f->isLock;
             }
         }
-    } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&expr.node)) {
+    } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&cur->node)) {
         if (auto it = ctx_.exprTypes.find(mem->object.get()); it != ctx_.exprTypes.end()) {
             const TypeInfo& info = ctx_.types.get(it->second);
             const TypeID base = (info.kind == TypeKind::Nullable) ? info.inner : it->second;
@@ -9494,6 +10173,21 @@ bool TypeChecker::isAssignableWithHierarchy(TypeID target, TypeID source) const 
     }
     if (s.kind == TypeKind::Nullable) {
         return isAssignableWithHierarchy(target, s.inner);
+    }
+
+    // Covariant Class<S> -> Class<D> when D == any or D is assignable from S
+    if (const auto clsOrigin = ctx_.types.lookupByFqn("feyrn.core.Class")) {
+        const ClassSymbol* tc = findClassByType(target);
+        const ClassSymbol* sc = findClassByType(source);
+        if (tc && sc &&
+            (tc->genericOrigin == *clsOrigin || tc->typeId == *clsOrigin) &&
+            (sc->genericOrigin == *clsOrigin || sc->typeId == *clsOrigin)) {
+            const TypeID tArg = tc->genericArgTypes.empty() ? kAnyType : tc->genericArgTypes[0];
+            const TypeID sArg = sc->genericArgTypes.empty() ? kAnyType : sc->genericArgTypes[0];
+            if (tArg == kAnyType || tArg == sArg || isAssignableWithHierarchy(tArg, sArg)) {
+                return true;
+            }
+        }
     }
 
     auto isGenericNullabilityCompatible = [&](auto&& selfGen, TypeID tId, TypeID sId) -> bool {

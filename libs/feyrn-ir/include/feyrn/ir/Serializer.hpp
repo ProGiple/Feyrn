@@ -70,6 +70,7 @@ public:
             writeVecU16(out, cls.baseClassIndices);
             writeVecU16(out, cls.vtable);
             writeU16(out, cls.zeroArgCtorFuncIdx);
+            writeU16(out, cls.destroyFuncIdx);
             writeVecU16(out, cls.ctorFuncIndices);
         }
 
@@ -349,6 +350,7 @@ public:
                 !readVecU16(data, pos, cls.baseClassIndices) ||
                 !readVecU16(data, pos, cls.vtable) ||
                 !readU16(data, pos, cls.zeroArgCtorFuncIdx) ||
+                !readU16(data, pos, cls.destroyFuncIdx) ||
                 !readVecU16(data, pos, cls.ctorFuncIndices)) {
                 return fail("Truncated class offset/vtable arrays");
             }
@@ -704,13 +706,13 @@ private:
         return true;
     }
     static bool readU16(const std::vector<uint8_t>& d, size_t& p, uint16_t& out) noexcept {
-        if (p + 2 > d.size()) return false;
+        if (2 > d.size() - p) return false;
         out = static_cast<uint16_t>(d[p] | (static_cast<uint16_t>(d[p + 1]) << 8));
         p += 2;
         return true;
     }
     static bool readU32(const std::vector<uint8_t>& d, size_t& p, uint32_t& out) noexcept {
-        if (p + 4 > d.size()) return false;
+        if (4 > d.size() - p) return false;
         out = static_cast<uint32_t>(d[p]) |
               (static_cast<uint32_t>(d[p + 1]) << 8) |
               (static_cast<uint32_t>(d[p + 2]) << 16) |
@@ -719,7 +721,7 @@ private:
         return true;
     }
     static bool readU64(const std::vector<uint8_t>& d, size_t& p, uint64_t& out) noexcept {
-        if (p + 8 > d.size()) return false;
+        if (8 > d.size() - p) return false;
         out = 0;
         for (int i = 0; i < 8; ++i) out |= (static_cast<uint64_t>(d[p + i]) << (i * 8));
         p += 8;
@@ -727,7 +729,7 @@ private:
     }
     static bool readStr(const std::vector<uint8_t>& d, size_t& p, std::string& out) {
         uint32_t len = 0;
-        if (!readU32(d, p, len) || p + len > d.size()) return false;
+        if (!readU32(d, p, len) || len > d.size() - p) return false;
         out.assign(reinterpret_cast<const char*>(d.data() + p), len);
         p += len;
         return true;

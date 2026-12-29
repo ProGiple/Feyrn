@@ -1,0 +1,14 @@
+func [0] Launch::main (params=1, ret=0, regs=3):
+  0000: LOAD_I16      r2, 11
+  0001: PRINT_I64     r2, 0, 0
+  0002: RET           r0, 0, 0
+--
+func [1118] Probe::main (params=1, ret=0, regs=1):
+  0000: RET           r0, 0, 0
+func [1119] $Lambda#0::run (params=1, ret=0, regs=1):
+  0000: RET           r0, 0, 0
+--
+│  ⚡ FEYRN COMPILER & VM  v1.7.1      target: Probe::main │
+├──────────────────────────────────────────────────────────┤
+│ ● LEX     │ 28 tokens                            0.00 ms │
+│ ● PARSE   │ 3 top-level decls                    0.00 ms │

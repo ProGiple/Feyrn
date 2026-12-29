@@ -1,2 +1,0 @@
-/usr/bin/ar qc libfeyrn-frontend.a "CMakeFiles/feyrn-frontend.dir/libs/feyrn-frontend/src/Lexer.cpp.o" "CMakeFiles/feyrn-frontend.dir/libs/feyrn-frontend/src/Parser.cpp.o"
-/usr/bin/ranlib libfeyrn-frontend.a

@@ -21,23 +21,23 @@ public class LoadedModule {
         classNames = modClasses;
     }
 
-    public findClass (Class?) {
+    public findClass (Class<any>?) {
         -arg nameOrFqn: string;
         return Types.forName <- nameOrFqn;
     }
 
-    public classes (Class[]) {
-        out: Class[] = new Class[classNames.len];
+    public classes (Class<any>[]) {
+        out: Class<any>[] = new Class<any>[classNames.len];
         count: int = 0;
         for i in 0 ..< classNames.len {
-            c: Class? = Types.forName <- classNames[i];
+            c: Class<any>? = Types.forName <- classNames[i];
             if c != null {
                 out[count] = c;
                 count = count + 1;
             }
         }
         if count == out.len => return out;
-        trimmed: Class[] = new Class[count];
+        trimmed: Class<any>[] = new Class<any>[count];
         for j in 0 ..< count => trimmed[j] = out[j];
         return trimmed;
     }

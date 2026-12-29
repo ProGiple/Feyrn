@@ -41,6 +41,8 @@ inline constexpr uint8_t kHdrFlagRefElem    = 0x04u;
 inline constexpr uint8_t kHdrGcColorMask    = 0x18u;
 inline constexpr uint8_t kHdrGcColorShift   = 3u;
 inline constexpr uint8_t kHdrFlagFreed      = 0x20u;
+inline constexpr uint8_t kHdrFlagPrototype  = 0x40u;
+inline constexpr uint8_t kHdrFlagArgOrCall  = 0x80u;
 inline constexpr uint8_t kSlabClassNone     = 0xFFu;
 inline constexpr uint32_t kStringTypeId     = 13u;
 
@@ -336,6 +338,14 @@ public:
 
     void setInitialGcThreshold(size_t t) noexcept {
         gcThreshold_ = std::max<size_t>(16, t);
+    }
+
+    void setOnFreeCallback(std::function<void(ObjectHeader*)> cb) {
+        onFreeCallback_ = std::move(cb);
+    }
+
+    void setOnMarkExtraCallback(std::function<void(ObjectHeader*, const std::function<void(ObjectHeader*)>&)> cb) {
+        onMarkExtraCallback_ = std::move(cb);
     }
 
     static uint64_t* objectSlots(ObjectHeader* hdr) noexcept {
@@ -645,9 +655,19 @@ private:
         if (hdr->color == static_cast<uint8_t>(HeapColor::Safe)) return false;
         if (hdr->color == static_cast<uint8_t>(HeapColor::Arena)) return true;
         hdr->flags |= kHdrFlagFreed;
+        if (gcPhase_.load(std::memory_order_relaxed) == GcPhase::Mark &&
+            hdr->gcColor() == GcMarkColor::Gray) [[unlikely]] {
+            for (ObjectHeader*& g : grayStack_) {
+                if (g == hdr) g = nullptr;
+            }
+        }
+        hdr->setGcColor(GcMarkColor::White);
         unlinkNode(ownedHead_, hdr);
         --liveOwnedCount_;
         const uint8_t sCls = hdr->slabClass;
+        if ((hdr->flags & (kHdrFlagPrototype | kHdrFlagArgOrCall)) != 0 && onFreeCallback_) [[unlikely]] {
+            onFreeCallback_(hdr);
+        }
         destroyPayloadStatic(hdr, mod);
         slab_.dealloc(hdr, sCls);
         return true;
@@ -827,6 +847,7 @@ private:
         while (!grayStack_.empty() && work < budget) {
             ObjectHeader* obj = grayStack_.back();
             grayStack_.pop_back();
+            if (!obj) continue;
             obj->setGcColor(GcMarkColor::Black);
             ++work;
 
@@ -845,6 +866,9 @@ private:
                             if (child) shadeGray(child);
                         }
                     }
+                }
+                if ((obj->flags & (kHdrFlagPrototype | kHdrFlagArgOrCall)) != 0 && onMarkExtraCallback_) [[unlikely]] {
+                    onMarkExtraCallback_(obj, [this](ObjectHeader* extra) { shadeGray(extra); });
                 }
             } else if ((obj->flags & kHdrFlagRefElem) != 0) {
                 auto* arr = reinterpret_cast<ArrayHeader*>(obj);
@@ -873,6 +897,9 @@ private:
                 --liveGcCount_;
                 ++gcObjectsCollected_;
                 const uint8_t sCls = obj->slabClass;
+                if ((obj->flags & (kHdrFlagPrototype | kHdrFlagArgOrCall)) != 0 && onFreeCallback_) [[unlikely]] {
+                    onFreeCallback_(obj);
+                }
                 destroyPayloadStatic(obj, mod);
                 slab_.dealloc(obj, sCls);
             } else {
@@ -1026,6 +1053,8 @@ private:
     std::atomic<GcPhase> gcPhase_{GcPhase::Idle};
     size_t gcThreshold_ = kMinGcThreshold;
     std::vector<ObjectHeader*> grayStack_{};
+    std::function<void(ObjectHeader*)> onFreeCallback_{};
+    std::function<void(ObjectHeader*, const std::function<void(ObjectHeader*)>&)> onMarkExtraCallback_{};
     ObjectHeader* sweepCursor_ = nullptr;
     size_t gcCycles_ = 0;
     size_t gcObjectsCollected_ = 0;

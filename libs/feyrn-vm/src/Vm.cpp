@@ -668,6 +668,7 @@ struct VirtualMachine::ConcurrencyRuntime {
         std::vector<std::shared_ptr<ThreadBox>> allThreads;
         std::vector<std::shared_ptr<IncomingBox>> allIncomings;
         std::vector<std::shared_ptr<ThreadPoolBox>> allPools;
+        std::vector<std::shared_ptr<HttpServerBox>> allHttpServers;
         std::vector<std::thread> allWaiters;
         std::shared_ptr<ThreadPoolBox> defPool;
         {
@@ -675,8 +676,13 @@ struct VirtualMachine::ConcurrencyRuntime {
             for (auto& [k, tb] : threads) allThreads.push_back(tb);
             for (auto& [k, ib] : incomings) allIncomings.push_back(ib);
             for (auto& [k, tp] : threadPools) allPools.push_back(tp);
+            for (auto& [k, sb] : httpServers) allHttpServers.push_back(sb);
+            httpServers.clear();
             allWaiters.swap(timeoutWaiters);
             defPool = std::move(defaultPool);
+        }
+        for (auto& sb : allHttpServers) {
+            if (sb) sb->engine.stop();
         }
         for (auto& ib : allIncomings) {
             if (ib) ib->cv.notify_all();
@@ -740,6 +746,39 @@ struct VirtualMachine::ConcurrencyRuntime {
 VirtualMachine::VirtualMachine()
     : rt_(std::make_unique<ConcurrencyRuntime>()) {
     mainCtx_.stack.assign(kStackSlots, 0u);
+    heap_.setOnFreeCallback([this](ObjectHeader* hdr) {
+        std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+        if ((hdr->flags & kHdrFlagPrototype) != 0) {
+            prototypeHandlers_.erase(hdr);
+        }
+        if ((hdr->flags & kHdrFlagArgOrCall) != 0) {
+            argBoxes_.erase(hdr);
+            methodCallBoxes_.erase(hdr);
+        }
+    });
+    heap_.setOnMarkExtraCallback([this](ObjectHeader* hdr, const std::function<void(ObjectHeader*)>& mark) {
+        std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+        if ((hdr->flags & kHdrFlagPrototype) != 0) {
+            if (auto pit = prototypeHandlers_.find(hdr); pit != prototypeHandlers_.end()) {
+                if (pit->second.handlerObj) mark(pit->second.handlerObj);
+                if (pit->second.targetObj && pit->second.targetObj != hdr) mark(pit->second.targetObj);
+            }
+        }
+        if ((hdr->flags & kHdrFlagArgOrCall) != 0) {
+            if (auto ait = argBoxes_.find(hdr); ait != argBoxes_.end()) {
+                if (ait->second.kind == ArgBox::Kind::Object) {
+                    if (ObjectHeader* inner = asObjPtr(ait->second.raw)) mark(inner);
+                }
+            }
+            if (auto mit = methodCallBoxes_.find(hdr); mit != methodCallBoxes_.end()) {
+                if (mit->second.proxyObj) mark(mit->second.proxyObj);
+                if (mit->second.targetObj) mark(mit->second.targetObj);
+                for (ObjectHeader* ao : mit->second.argObjs) {
+                    if (ao) mark(ao);
+                }
+            }
+        }
+    });
 }
 
 VirtualMachine::~VirtualMachine() {
@@ -776,10 +815,7 @@ void VirtualMachine::scanGcRoots(const ir::BytecodeModule& module,
             }
         }
     }
-    for (const auto& [protoObj, entry] : prototypeHandlers_) {
-        if (protoObj) markRoot(protoObj);
-        if (entry.handlerObj) markRoot(entry.handlerObj);
-    }
+    // prototypeHandlers_, argBoxes_, and methodCallBoxes_ are traced weakly via heap_.onMarkExtraCallback_.
     auto scanContext = [&](const ExecContext& ec) {
         if (ec.activeException) markRoot(ec.activeException);
         const size_t fc = std::min(ec.frameCount, ec.frames.size());
@@ -947,8 +983,8 @@ VmResult VirtualMachine::executeImpl(const ir::BytecodeModule& module,
     result.slabAllocs = heap_.slabAllocs();
     result.gcCycles = heap_.gcCycles();
     result.gcObjectsCollected = heap_.gcObjectsCollected();
-    mainCtx_.arena.releaseAll(&module);
-    heap_.releaseAll(&module);
+    mainCtx_.arena.releaseAll(&activeMod);
+    heap_.releaseAll(&activeMod);
     return result;
 }
 
@@ -1291,8 +1327,46 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
 
     CASE_OP(FREE_OBJ) {
         const uint8_t r = decodeA(inst);
+        const bool runDtor = (decodeB(inst) != 0);
         ObjectHeader* obj = asObjPtr(regs[r]);
         if (obj) {
+            if (runDtor && heap_.isLiveObjectPtr(obj, &ctx.arena) && (obj->flags & kHdrFlagFreed) == 0) {
+                if ((obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+                    PrototypeEntry pe{};
+                    bool hasPe = false;
+                    {
+                        std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                        if (auto pit = prototypeHandlers_.find(obj); pit != prototypeHandlers_.end()) {
+                            pe = pit->second;
+                            hasPe = true;
+                        }
+                    }
+                    if (hasPe) {
+                        if (pe.handlerObj && pe.handlerObj->classIdx < module.classes.size()) {
+                            const uint16_t hDtor = module.classes[pe.handlerObj->classIdx].destroyFuncIdx;
+                            if (hDtor != 0xFFFFu) runObjectDestroyWrapper(module, pe.handlerObj, hDtor);
+                        }
+                        if (pe.targetObj && (pe.targetObj == obj || pe.targetObj->color == static_cast<uint8_t>(HeapColor::Owned))) {
+                            if (pe.targetObj->classIdx < module.classes.size()) {
+                                const uint16_t tDtor = module.classes[pe.targetObj->classIdx].destroyFuncIdx;
+                                if (tDtor != 0xFFFFu) runObjectDestroyWrapper(module, pe.targetObj, tDtor);
+                            }
+                            if (pe.targetObj != obj && pe.targetObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                                (void)heap_.freeOwned(pe.targetObj, module);
+                            }
+                        }
+                        if (pe.handlerObj && pe.handlerObj != obj && pe.handlerObj != pe.targetObj &&
+                            pe.handlerObj->color == static_cast<uint8_t>(HeapColor::Owned)) {
+                            (void)heap_.freeOwned(pe.handlerObj, module);
+                        }
+                    }
+                } else if (obj->kind == static_cast<uint8_t>(HeapKind::Object) && obj->classIdx < module.classes.size()) {
+                    const uint16_t dtorIdx = module.classes[obj->classIdx].destroyFuncIdx;
+                    if (dtorIdx != 0xFFFFu) {
+                        runObjectDestroyWrapper(module, obj, dtorIdx);
+                    }
+                }
+            }
             (void)heap_.freeOwned(obj, module);
             regs[r] = 0;
         }
@@ -1302,6 +1376,13 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
     CASE_OP(GET_FIELD) {
         ObjectHeader* obj = asObjPtr(regs[decodeB(inst)]);
         if (!obj) return fail("NullPointerException on field read");
+        if ((obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+            std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+            if (auto pit = prototypeHandlers_.find(obj); pit != prototypeHandlers_.end() &&
+                pit->second.targetObj && pit->second.targetObj != obj) {
+                obj = pit->second.targetObj;
+            }
+        }
         const uint8_t off = decodeC(inst);
         if (obj->classIdx >= module.classes.size() || off >= module.classes[obj->classIdx].totalSlots) {
             return fail("Field offset out of bounds");
@@ -1313,6 +1394,13 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
     CASE_OP(SET_FIELD) {
         ObjectHeader* obj = asObjPtr(regs[decodeA(inst)]);
         if (!obj) return fail("NullPointerException on field write");
+        if ((obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+            std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+            if (auto pit = prototypeHandlers_.find(obj); pit != prototypeHandlers_.end() &&
+                pit->second.targetObj && pit->second.targetObj != obj) {
+                obj = pit->second.targetObj;
+            }
+        }
         const uint8_t off = decodeC(inst);
         if (obj->classIdx >= module.classes.size() || off >= module.classes[obj->classIdx].totalSlots) {
             return fail("Field offset out of bounds");
@@ -1320,11 +1408,21 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
         uint64_t* slot = &heap_.objectSlots(obj)[off];
         const uint64_t newVal = regs[decodeB(inst)];
         if (heap_.isMarking()) [[unlikely]] {
-            if (obj->color == static_cast<uint8_t>(HeapColor::Safe)) {
+            if (obj->color == static_cast<uint8_t>(HeapColor::Safe) ||
+                obj->color == static_cast<uint8_t>(HeapColor::Owned)) {
                 const auto& meta = module.classes[obj->classIdx];
-                const bool isRef = (off < 64u)
+                bool isRef = (off < 64u)
                     ? ((meta.refFieldMask & (uint64_t(1) << off)) != 0)
                     : (std::find(meta.refFieldOffsets.begin(), meta.refFieldOffsets.end(), off) != meta.refFieldOffsets.end());
+                if (!isRef) {
+                    for (const auto& uf : meta.unionFieldSlots) {
+                        if (uf.tagOffset + 1 == off) {
+                            const uint32_t tag = static_cast<uint32_t>(heap_.objectSlots(obj)[uf.tagOffset]);
+                            isRef = (std::find(uf.refTags.begin(), uf.refTags.end(), tag) != uf.refTags.end());
+                            break;
+                        }
+                    }
+                }
                 if (isRef) heap_.writeBarrier(obj, asObjPtr(newVal), asObjPtr(*slot));
             }
         }
@@ -1335,6 +1433,13 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
     CASE_OP(GET_FIELD_STR) {
         ObjectHeader* obj = asObjPtr(regs[decodeB(inst)]);
         if (!obj) return fail("NullPointerException on string field read");
+        if ((obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+            std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+            if (auto pit = prototypeHandlers_.find(obj); pit != prototypeHandlers_.end() &&
+                pit->second.targetObj && pit->second.targetObj != obj) {
+                obj = pit->second.targetObj;
+            }
+        }
         const uint8_t off = decodeC(inst);
         if (obj->classIdx >= module.classes.size() ||
             static_cast<uint32_t>(off) + ir::kStringSlots > module.classes[obj->classIdx].totalSlots) {
@@ -1348,6 +1453,13 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
     CASE_OP(SET_FIELD_STR) {
         ObjectHeader* obj = asObjPtr(regs[decodeA(inst)]);
         if (!obj) return fail("NullPointerException on string field write");
+        if ((obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+            std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+            if (auto pit = prototypeHandlers_.find(obj); pit != prototypeHandlers_.end() &&
+                pit->second.targetObj && pit->second.targetObj != obj) {
+                obj = pit->second.targetObj;
+            }
+        }
         const uint8_t off = decodeC(inst);
         if (obj->classIdx >= module.classes.size() ||
             static_cast<uint32_t>(off) + ir::kStringSlots > module.classes[obj->classIdx].totalSlots) {
@@ -1835,6 +1947,18 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
                 const auto& bases = module.classes[obj->classIdx].baseClassIndices;
                 match = std::find(bases.begin(), bases.end(), targetCls) != bases.end();
             }
+            if (!match && (obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto pit = prototypeHandlers_.find(obj); pit != prototypeHandlers_.end() &&
+                    pit->second.handlerObj && pit->second.handlerObj->classIdx < module.classes.size()) {
+                    const uint32_t hCls = pit->second.handlerObj->classIdx;
+                    if (hCls == targetCls) match = true;
+                    else {
+                        const auto& hbases = module.classes[hCls].baseClassIndices;
+                        match = std::find(hbases.begin(), hbases.end(), targetCls) != hbases.end();
+                    }
+                }
+            }
         }
         regs[decodeA(inst)] = match ? 1u : 0u;
     }
@@ -1851,6 +1975,18 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
                 const auto& bases = module.classes[obj->classIdx].baseClassIndices;
                 match = std::find(bases.begin(), bases.end(), targetCls) != bases.end();
             }
+            if (!match && (obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto pit = prototypeHandlers_.find(obj); pit != prototypeHandlers_.end() &&
+                    pit->second.handlerObj && pit->second.handlerObj->classIdx < module.classes.size()) {
+                    const uint32_t hCls = pit->second.handlerObj->classIdx;
+                    if (hCls == targetCls) match = true;
+                    else {
+                        const auto& hbases = module.classes[hCls].baseClassIndices;
+                        match = std::find(hbases.begin(), hbases.end(), targetCls) != hbases.end();
+                    }
+                }
+            }
         }
         regs[decodeA(inst)] = match ? 1u : 0u;
     }
@@ -1863,104 +1999,65 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
         ObjectHeader* obj = asObjPtr(regs[callBaseOff]);
         if (!obj) return fail("NullPointerException on virtual call");
         if (obj->classIdx >= module.classes.size()) return fail("InvalidClassIndexError on virtual call");
-        const auto& vt = module.classes[obj->classIdx].vtable;
-        if (vslot >= vt.size() || vt[vslot] == 0xFFFFu || vt[vslot] >= module.functions.size()) {
-            bool protoDispatched = false;
-            auto pit = prototypeHandlers_.find(obj);
-            if (pit != prototypeHandlers_.end() &&
-                pit->second.invokeFnIdx < module.functions.size() &&
-                pit->second.targetTypeIdx > 0 &&
-                pit->second.targetTypeIdx <= module.reflectTypes.size()) {
-                const auto& entry = pit->second;
-                const ir::ReflectMethodEntry* rm = nullptr;
-                {
-                    std::vector<uint32_t> stack{entry.targetTypeIdx};
-                    while (!stack.empty() && !rm) {
-                        const uint32_t rtIdx1Based = stack.back();
-                        stack.pop_back();
-                        if (rtIdx1Based == 0 || rtIdx1Based > module.reflectTypes.size()) continue;
-                        const auto& crt = module.reflectTypes[rtIdx1Based - 1];
-                        for (uint32_t mi : crt.methodIndices) {
-                            if (mi < module.reflectMethods.size() && module.reflectMethods[mi].vtableSlot == vslot) {
-                                rm = &module.reflectMethods[mi];
-                                break;
-                            }
-                        }
-                        if (!rm) {
-                            for (uint32_t ci : crt.contractTypeIndices) stack.push_back(ci);
-                            for (uint32_t pi : crt.parentTypeIndices) stack.push_back(pi);
+        if (((obj->flags & kHdrFlagPrototype) != 0) || frame->activeSelfProxy != nullptr) [[unlikely]] {
+            ObjectHeader* dispatchTarget = nullptr;
+            uint32_t dispatchRmIdx = UINT32_MAX;
+            {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if ((obj->flags & kHdrFlagPrototype) != 0 && prototypeHandlers_.contains(obj)) {
+                    dispatchTarget = obj;
+                } else if (frame->activeSelfProxy != nullptr) {
+                    auto spit = prototypeHandlers_.find(frame->activeSelfProxy);
+                    if (spit != prototypeHandlers_.end() && spit->second.selfIntercept &&
+                        (obj == spit->second.targetObj || obj == frame->activeSelfProxy)) {
+                        uint32_t rmIdx = UINT32_MAX;
+                        const ir::ReflectMethodEntry* rm = findReflectMethodForVslot(
+                            module, spit->second.targetTypeIdx, vslot, &rmIdx);
+                        if (rm && rm->access != 1) {
+                            dispatchTarget = frame->activeSelfProxy;
+                            dispatchRmIdx = rmIdx;
                         }
                     }
                 }
-                if (!rm) {
-                    return fail("AbstractMethodError: prototype method not found for vtable slot " + std::to_string(vslot));
-                }
-                const FunctionChunk* callee = &module.functions[entry.invokeFnIdx];
-                const uint32_t newBase = frame->base + callBaseOff;
-                if (newBase + callee->maxRegs >= ctx.stack.size()) return fail("RegisterStackOverflowError");
-
-                const uint32_t argc = static_cast<uint32_t>(rm->paramIndices.size());
-                ArrayHeader* rawArgsArr = heap_.allocArray(argc, 1, false, HeapColor::Safe, false);
-                ArrayHeader* strArgsArr = heap_.allocArray(argc, ir::kStringSlots, true, HeapColor::Safe, false);
-                if (!rawArgsArr || !strArgsArr) return fail("OutOfMemoryError in prototype dispatch");
-                uint64_t* rawData = heap_.arrayData(rawArgsArr);
-                uint64_t* strData = heap_.arrayData(strArgsArr);
-
-                uint32_t cursor = callBaseOff + 1;
-                for (uint32_t i = 0; i < argc; ++i) {
-                    const uint32_t pIdx = rm->paramIndices[i];
-                    const std::string& pType = (pIdx < module.reflectParams.size()) ? module.reflectParams[pIdx].typeName : std::string{};
-                    if (pType == "string" || pType == "string?") {
-                        const StringFrame sf = StringFrame::loadFromSlots(regs + cursor);
-                        StringFrame::storeToSlots(strData + i * ir::kStringSlots, sf.clone());
-                        rawData[i] = 0u;
-                        cursor += ir::kStringSlots;
-                    } else if (pType == "int" || pType == "long" || pType == "i32" || pType == "i64" || pType == "short" || pType == "byte") {
-                        rawData[i] = regs[cursor];
-                        StringFrame::storeToSlots(strData + i * ir::kStringSlots,
-                            StringFrame::makeFromView(std::to_string(static_cast<int64_t>(regs[cursor]))));
-                        cursor += 1u;
-                    } else if (pType == "bool") {
-                        rawData[i] = regs[cursor];
-                        StringFrame::storeToSlots(strData + i * ir::kStringSlots,
-                            StringFrame::makeFromView(regs[cursor] ? "true" : "false"));
-                        cursor += 1u;
-                    } else if (pType == "double" || pType == "float") {
-                        rawData[i] = regs[cursor];
-                        double dv = 0.0;
-                        std::memcpy(&dv, &regs[cursor], sizeof(double));
-                        StringFrame::storeToSlots(strData + i * ir::kStringSlots,
-                            StringFrame::makeFromView(std::to_string(dv)));
-                        cursor += 1u;
-                    } else {
-                        rawData[i] = regs[cursor];
-                        StringFrame::storeToSlots(strData + i * ir::kStringSlots, StringFrame::makeFromView(""));
-                        cursor += 1u;
-                    }
-                }
-
-                uint64_t* calleeRegs = ctx.stack.data() + newBase;
-                calleeRegs[0] = fromObjPtr(entry.handlerObj);
-                StringFrame::storeToSlots(calleeRegs + 1, StringFrame::makeFromView(rm->name));
-                calleeRegs[1 + ir::kStringSlots] = fromObjPtr(reinterpret_cast<ObjectHeader*>(rawArgsArr));
-                calleeRegs[2 + ir::kStringSlots] = fromObjPtr(reinterpret_cast<ObjectHeader*>(strArgsArr));
-
-                if (callee->maxRegs > callee->paramSlots &&
-                    (!callee->refRegSlots.empty() || !callee->unionRegSlots.empty())) {
-                    std::memset(calleeRegs + callee->paramSlots, 0,
-                                static_cast<size_t>(callee->maxRegs - callee->paramSlots) * sizeof(uint64_t));
-                }
-                frame->ip = static_cast<size_t>(ip - code);
-                ctx.frames[ctx.frameCount++] = CallFrame{.fn = callee, .fnIdx = entry.invokeFnIdx, .base = newBase, .ip = 0, .arenaBaseDepth = heap_.arenaDepth(&ctx.arena)};
-                frame = &ctx.frames[ctx.frameCount - 1];
-                code = frame->fn->code.data();
-                ip = code;
-                regs = ctx.stack.data() + frame->base;
-                protoDispatched = true;
             }
-            if (protoDispatched) {
+            if (dispatchTarget) {
+                bool pOk = false;
+                ObjectHeader* pEx = nullptr;
+                {
+                    std::string pErr;
+                    pOk = dispatchPrototypeCall(module, dispatchTarget, dispatchRmIdx, vslot,
+                                                regs + callBaseOff + 1, regs + callBaseOff, pErr, &pEx);
+                    if (!pOk && !pEx) return fail(std::move(pErr));
+                }
+                if (!pOk && pEx) {
+                    syncIp();
+                    std::vector<std::string> savedTrace;
+                    savedTrace.reserve(ctx.frameCount);
+                    for (size_t fi = ctx.frameCount; fi > 0; --fi) {
+                        const CallFrame& f = ctx.frames[fi - 1];
+                        const size_t lIdx = (f.ip > 0) ? (f.ip - 1) : 0;
+                        const uint32_t ln = (lIdx < f.fn->lines.size()) ? f.fn->lines[lIdx] : 0;
+                        savedTrace.push_back(f.fn->name + " (line " + std::to_string(ln) + ")");
+                    }
+                    const std::string throwFnName = frame->fn->name;
+                    const size_t throwLIdx = (frame->ip > 0) ? (frame->ip - 1) : 0;
+                    const uint32_t throwLine = (throwLIdx < frame->fn->lines.size()) ? frame->fn->lines[throwLIdx] : 0;
+                    if (ctx.throwLine == 0) {
+                        ctx.throwLine = throwLine;
+                        ctx.throwFnName = throwFnName;
+                        ctx.stackTrace = savedTrace;
+                    }
+                    if (!dispatchException(pEx)) {
+                        std::string exName = (pEx->classIdx < module.classes.size())
+                            ? module.classes[pEx->classIdx].name : "UnhandledException";
+                        return failUnhandled("Unhandled exception: " + exName, std::move(savedTrace), throwFnName, throwLine, pEx);
+                    }
+                }
                 DISPATCH();
             }
+        }
+        const auto& vt = module.classes[obj->classIdx].vtable;
+        if (vslot >= vt.size() || vt[vslot] == 0xFFFFu || vt[vslot] >= module.functions.size()) {
             return fail("AbstractMethodError: vtable slot " + std::to_string(vslot) + " not implemented in " + module.classes[obj->classIdx].name);
         }
         const uint16_t vFnIdx = vt[vslot];
@@ -2003,6 +2100,15 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
                 if (uf.hasString && static_cast<uint32_t>(srcSlots[uf.tagOffset]) == kStringTypeId) {
                     const StringFrame sf = StringFrame::loadFromSlots(srcSlots + uf.tagOffset + 1);
                     StringFrame::storeToSlots(dstSlots + uf.tagOffset + 1, sf.clone());
+                }
+            }
+            if ((src->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto pit = prototypeHandlers_.find(src); pit != prototypeHandlers_.end()) {
+                    PrototypeEntry copyEntry = pit->second;
+                    if (copyEntry.targetObj == src) copyEntry.targetObj = dstObj;
+                    prototypeHandlers_[dstObj] = copyEntry;
+                    dstObj->flags |= kHdrFlagPrototype;
                 }
             }
             if (col == HeapColor::Safe) heap_.shadeChildrenOnCopy(dstObj, module);
@@ -2052,6 +2158,16 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
             const HeapColor col = (decodeC(inst) != 0) ? HeapColor::Owned : HeapColor::Safe;
             ObjectHeader* promoted = heap_.promoteArenaObject(src, col, module);
             if (!promoted) return fail("OutOfMemoryError");
+            if ((src->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto pit = prototypeHandlers_.find(src); pit != prototypeHandlers_.end()) {
+                    PrototypeEntry moved = pit->second;
+                    if (moved.targetObj == src) moved.targetObj = promoted;
+                    prototypeHandlers_.erase(pit);
+                    prototypeHandlers_[promoted] = moved;
+                    promoted->flags |= kHdrFlagPrototype;
+                }
+            }
             regs[decodeA(inst)] = fromObjPtr(promoted);
         } else {
             regs[decodeA(inst)] = regs[decodeB(inst)];
@@ -2614,18 +2730,26 @@ bool VirtualMachine::linkDynamicModule(ir::BytecodeModule& host,
                 case OpCode::NewObjSafe:
                 case OpCode::NewObjOwned:
                 case OpCode::NewObjArena:
-                case OpCode::IsInstance:
                 case OpCode::IsInstanceWide:
                     if (bx < clsRemap.size()) inst = encodeABx(op, a, clsRemap[bx]);
                     break;
+                case OpCode::IsInstance: {
+                    const uint8_t b = decodeB(inst);
+                    const uint8_t c = decodeC(inst);
+                    if (c < clsRemap.size()) inst = encodeABC(op, a, b, static_cast<uint8_t>(clsRemap[c]));
+                    break;
+                }
                 case OpCode::CallVirtual:
                     if (bx < vslotRemap.size() && vslotRemap[bx] != 0xFFFFu) {
                         inst = encodeABx(op, a, vslotRemap[bx]);
                     }
                     break;
-                case OpCode::PhaseCas:
-                    inst = encodeABx(op, a, static_cast<uint16_t>(bx + phaseOff));
+                case OpCode::PhaseCas: {
+                    const uint8_t b = decodeB(inst);
+                    const uint8_t c = decodeC(inst);
+                    inst = encodeABC(op, a, b, static_cast<uint8_t>(c + phaseOff));
                     break;
+                }
                 case OpCode::CallExtern:
                     inst = encodeABx(op, a, static_cast<uint16_t>(bx + extOff));
                     break;
@@ -2648,6 +2772,9 @@ bool VirtualMachine::linkDynamicModule(ir::BytecodeModule& host,
         }
         hc.zeroArgCtorFuncIdx = (pc.zeroArgCtorFuncIdx != 0xFFFFu)
             ? static_cast<uint16_t>(pc.zeroArgCtorFuncIdx + fnOff)
+            : 0xFFFFu;
+        hc.destroyFuncIdx = (pc.destroyFuncIdx != 0xFFFFu)
+            ? static_cast<uint16_t>(pc.destroyFuncIdx + fnOff)
             : 0xFFFFu;
         hc.ctorFuncIndices.clear();
         for (const uint16_t cf : pc.ctorFuncIndices) {
@@ -2738,6 +2865,582 @@ bool VirtualMachine::linkDynamicModule(ir::BytecodeModule& host,
             host.reflectTypes.push_back(std::move(rt));
         }
     }
+    return true;
+}
+
+namespace {
+uint16_t findClassIdxByName(const ir::BytecodeModule& module, std::string_view shortName, std::string_view fqn = {}) noexcept {
+    for (uint16_t i = 0; i < module.classes.size(); ++i) {
+        if (!fqn.empty() && module.classes[i].name == fqn) return i;
+        if (module.classes[i].name == shortName) return i;
+    }
+    return 0xFFFFu;
+}
+uint32_t findReflectTypeIdxByName(const ir::BytecodeModule& module, std::string_view name) noexcept {
+    for (uint32_t i = 0; i < module.reflectTypes.size(); ++i) {
+        if (module.reflectTypes[i].name == name || module.reflectTypes[i].fqn == name) {
+            return i + 1u;
+        }
+    }
+    return 0u;
+}
+bool isIntTypeName(std::string_view t) noexcept {
+    return t == "int" || t == "long" || t == "i32" || t == "i64" || t == "i16" || t == "i8" ||
+           t == "short" || t == "byte" || t == "uint" || t == "ulong" || t == "ushort" || t == "ubyte";
+}
+bool isFloatTypeName(std::string_view t) noexcept {
+    return t == "double" || t == "float" || t == "f32" || t == "f64";
+}
+std::string_view stripNullable(std::string_view t, bool& outNullable) noexcept {
+    outNullable = false;
+    while (!t.empty() && (t.back() == '?' || t.back() == '~' || t.back() == '!')) {
+        if (t.back() == '?') outNullable = true;
+        t.remove_suffix(1);
+    }
+    return t;
+}
+} // namespace
+
+uint16_t VirtualMachine::resolvePrototypeInvokeFn(const ir::BytecodeModule& module, ObjectHeader* handlerObj) const noexcept {
+    if (!handlerObj || handlerObj->classIdx >= module.classes.size()) return 0xFFFFu;
+    const auto& hvt = module.classes[handlerObj->classIdx].vtable;
+    for (const auto& t : module.reflectTypes) {
+        if (t.name == "PrototypeHandler" || t.fqn == "feyrn.core.PrototypeHandler") {
+            for (uint32_t mi : t.methodIndices) {
+                if (mi < module.reflectMethods.size() && module.reflectMethods[mi].name == "invoke") {
+                    const uint16_t invSlot = module.reflectMethods[mi].vtableSlot;
+                    if (invSlot < hvt.size() && hvt[invSlot] != 0xFFFFu) return hvt[invSlot];
+                }
+            }
+        }
+        if (t.name == "Prototype" || t.fqn == "feyrn.core.Prototype" || t.name.starts_with("Prototype<")) {
+            for (uint32_t mi : t.methodIndices) {
+                if (mi < module.reflectMethods.size() && module.reflectMethods[mi].name == "onCallMethod") {
+                    const uint16_t invSlot = module.reflectMethods[mi].vtableSlot;
+                    if (invSlot < hvt.size() && hvt[invSlot] != 0xFFFFu) return hvt[invSlot];
+                }
+            }
+        }
+    }
+    for (const auto& rm : module.reflectMethods) {
+        if (rm.name == "onCallMethod" || rm.name == "invoke") {
+            if (rm.vtableSlot < hvt.size() && hvt[rm.vtableSlot] != 0xFFFFu) {
+                const uint16_t fnIdx = hvt[rm.vtableSlot];
+                if (fnIdx < module.functions.size() && module.functions[fnIdx].name.find(rm.name) != std::string::npos) {
+                    return fnIdx;
+                }
+            }
+        }
+    }
+    return 0xFFFFu;
+}
+
+const ir::ReflectMethodEntry* VirtualMachine::findReflectMethodForVslot(
+    const ir::BytecodeModule& module,
+    uint32_t targetTypeIdx1Based,
+    uint16_t vslot,
+    uint32_t* outIdx) const noexcept {
+    std::vector<uint32_t> stack;
+    if (targetTypeIdx1Based > 0 && targetTypeIdx1Based <= module.reflectTypes.size()) {
+        stack.push_back(targetTypeIdx1Based);
+    }
+    while (!stack.empty()) {
+        const uint32_t rtIdx1 = stack.back();
+        stack.pop_back();
+        if (rtIdx1 == 0 || rtIdx1 > module.reflectTypes.size()) continue;
+        const auto& crt = module.reflectTypes[rtIdx1 - 1];
+        for (uint32_t mi : crt.methodIndices) {
+            if (mi < module.reflectMethods.size() && module.reflectMethods[mi].vtableSlot == vslot) {
+                if (outIdx) *outIdx = mi;
+                return &module.reflectMethods[mi];
+            }
+        }
+        for (uint32_t ci : crt.contractTypeIndices) stack.push_back(ci);
+        for (uint32_t pi : crt.parentTypeIndices) stack.push_back(pi);
+    }
+    for (uint32_t mi = 0; mi < module.reflectMethods.size(); ++mi) {
+        if (module.reflectMethods[mi].vtableSlot == vslot) {
+            if (outIdx) *outIdx = mi;
+            return &module.reflectMethods[mi];
+        }
+    }
+    return nullptr;
+}
+
+ObjectHeader* VirtualMachine::allocArgBox(const ir::BytecodeModule& module, ArgBox box) {
+    uint16_t argClsIdx = findClassIdxByName(module, "Arg", "feyrn.core.Arg");
+    if (argClsIdx == 0xFFFFu) {
+        argClsIdx = findClassIdxByName(module, "Arg");
+    }
+    if (argClsIdx == 0xFFFFu || argClsIdx >= module.classes.size()) return nullptr;
+    const auto& meta = module.classes[argClsIdx];
+    ObjectHeader* obj = heap_.allocObject(argClsIdx, meta.totalSlots, HeapColor::Safe, &module);
+    if (!obj) return nullptr;
+    obj->flags |= kHdrFlagArgOrCall;
+    std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+    argBoxes_[obj] = std::move(box);
+    return obj;
+}
+
+void VirtualMachine::runObjectDestroyWrapper(ir::BytecodeModule& module, ObjectHeader* obj, uint16_t destroyFnIdx) {
+    if (!obj || destroyFnIdx == 0xFFFFu || destroyFnIdx >= module.functions.size()) return;
+    auto nCtx = std::make_unique<ExecContext>();
+    nCtx->stack.assign(kWorkerStackSlots, 0u);
+    nCtx->isWorker = true;
+    nCtx->stack[0] = fromObjPtr(obj);
+    heap_.enterArena(4096, &nCtx->arena);
+    const size_t ad = heap_.arenaDepth(&nCtx->arena);
+    nCtx->frames[0] = CallFrame{
+        .fn = &module.functions[destroyFnIdx],
+        .fnIdx = destroyFnIdx,
+        .base = 0,
+        .ip = 0,
+        .arenaBaseDepth = ad
+    };
+    nCtx->frameCount = 1;
+    {
+        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+        activeCtxs_.push_back(nCtx.get());
+    }
+    (void)runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+    {
+        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+        auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), nCtx.get());
+        if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+    }
+    heap_.exitArena(module, &nCtx->arena);
+}
+
+bool VirtualMachine::invokeTargetMethodWithArgs(
+    ir::BytecodeModule& module,
+    ObjectHeader* proxyObj,
+    ObjectHeader* targetObj,
+    const ir::ReflectMethodEntry& rm,
+    uint16_t targetFnIdx,
+    bool selfIntercept,
+    const std::vector<ObjectHeader*>& argObjs,
+    ObjectHeader*& outArgObj,
+    std::string& outError,
+    ObjectHeader** outException) {
+    outArgObj = nullptr;
+    if (!targetObj || targetFnIdx == 0xFFFFu || targetFnIdx >= module.functions.size()) {
+        outError = "AbstractMethodError: cannot call invoke() on abstract method '" + rm.name + "'";
+        return false;
+    }
+    {
+        bool isChainedProto = false;
+        if (targetObj != proxyObj) {
+            std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+            isChainedProto = prototypeHandlers_.contains(targetObj);
+        }
+        if (isChainedProto) {
+            std::vector<uint64_t> rawBuf;
+            for (size_t i = 0; i < rm.paramIndices.size(); ++i) {
+                const uint32_t pIdx = rm.paramIndices[i];
+                const std::string& pType = (pIdx < module.reflectParams.size()) ? module.reflectParams[pIdx].typeName : std::string{};
+                ArgBox ab{};
+                if (i < argObjs.size() && argObjs[i]) {
+                    std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                    if (auto it = argBoxes_.find(argObjs[i]); it != argBoxes_.end()) ab = it->second;
+                }
+                if (pType == "string" || pType == "string?") {
+                    const size_t base = rawBuf.size();
+                    rawBuf.resize(base + ir::kStringSlots, 0u);
+                    StringFrame::storeToSlots(rawBuf.data() + base, StringFrame::makeFromView(ab.strVal));
+                } else {
+                    rawBuf.push_back(ab.raw);
+                }
+            }
+            bool nullableRet = false;
+            const std::string_view retT = stripNullable(rm.returnTypeName, nullableRet);
+            std::vector<uint64_t> retBuf(std::max<size_t>(1, (retT == "string") ? ir::kStringSlots : 1), 0u);
+            if (!dispatchPrototypeCall(module, targetObj, UINT32_MAX, rm.vtableSlot,
+                                       rawBuf.data(), retBuf.data(), outError)) {
+                return false;
+            }
+            ArgBox resBox{};
+            if (retT.empty() || retT == "none") {
+                resBox.kind = ArgBox::Kind::Null;
+            } else if (retT == "string") {
+                resBox.kind = ArgBox::Kind::String;
+                StringFrame sf = StringFrame::loadFromSlots(retBuf.data());
+                resBox.strVal.assign(sf.view());
+                sf.destroy();
+                resBox.typeIdx = findReflectTypeIdxByName(module, "string");
+            } else if (isIntTypeName(retT)) {
+                resBox.kind = ArgBox::Kind::Int;
+                resBox.raw = retBuf[0];
+                resBox.typeIdx = findReflectTypeIdxByName(module, "int");
+            } else if (isFloatTypeName(retT)) {
+                resBox.kind = ArgBox::Kind::Double;
+                resBox.raw = retBuf[0];
+                resBox.typeIdx = findReflectTypeIdxByName(module, "double");
+            } else if (retT == "bool") {
+                resBox.kind = ArgBox::Kind::Bool;
+                resBox.raw = retBuf[0] ? 1u : 0u;
+                resBox.typeIdx = findReflectTypeIdxByName(module, "bool");
+            } else if (retBuf[0] == 0u) {
+                resBox.kind = ArgBox::Kind::Null;
+            } else {
+                resBox.kind = ArgBox::Kind::Object;
+                resBox.raw = retBuf[0];
+            }
+            outArgObj = allocArgBox(module, std::move(resBox));
+            return outArgObj != nullptr;
+        }
+    }
+
+    auto nCtx = std::make_unique<ExecContext>();
+    nCtx->stack.assign(kWorkerStackSlots, 0u);
+    nCtx->isWorker = true;
+    const ir::FunctionChunk* callee = &module.functions[targetFnIdx];
+    nCtx->stack[0] = fromObjPtr(targetObj);
+    uint32_t cursor = 1;
+    std::vector<uint32_t> strParamSlots;
+    for (size_t i = 0; i < rm.paramIndices.size(); ++i) {
+        const uint32_t pIdx = rm.paramIndices[i];
+        const std::string& pType = (pIdx < module.reflectParams.size()) ? module.reflectParams[pIdx].typeName : std::string{};
+        ArgBox ab{};
+        if (i < argObjs.size() && argObjs[i]) {
+            std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+            if (auto it = argBoxes_.find(argObjs[i]); it != argBoxes_.end()) ab = it->second;
+        }
+        if (pType == "string" || pType == "string?") {
+            if (cursor + ir::kStringSlots >= nCtx->stack.size()) { outError = "StackOverflowError"; return false; }
+            StringFrame::storeToSlots(nCtx->stack.data() + cursor, StringFrame::makeFromView(ab.strVal));
+            strParamSlots.push_back(cursor);
+            cursor += ir::kStringSlots;
+        } else {
+            if (cursor >= nCtx->stack.size()) { outError = "StackOverflowError"; return false; }
+            nCtx->stack[cursor++] = ab.raw;
+        }
+    }
+    heap_.enterArena(4096, &nCtx->arena);
+    const size_t arenaDepth = heap_.arenaDepth(&nCtx->arena);
+    nCtx->frames[0] = CallFrame{
+        .fn = callee,
+        .fnIdx = targetFnIdx,
+        .base = 0,
+        .ip = 0,
+        .arenaBaseDepth = arenaDepth,
+        .activeSelfProxy = (selfIntercept && proxyObj) ? proxyObj : nullptr
+    };
+    nCtx->frameCount = 1;
+    {
+        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+        activeCtxs_.push_back(nCtx.get());
+    }
+    const bool ok = runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+    {
+        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+        auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), nCtx.get());
+        if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+    }
+    for (uint32_t sOff : strParamSlots) {
+        StringFrame sf = StringFrame::loadFromSlots(nCtx->stack.data() + sOff);
+        sf.destroy();
+    }
+    if (!ok) {
+        if (outException && nCtx->thrownExceptionObj) {
+            *outException = nCtx->thrownExceptionObj;
+        }
+        outError = nCtx->error.empty() ? "Prototype target invocation failed" : nCtx->error;
+        heap_.exitArena(module, &nCtx->arena);
+        return false;
+    }
+
+    const bool isExceptionalRet = (!rm.returnTypeName.empty() && rm.returnTypeName.back() == '~');
+    if (isExceptionalRet && nCtx->returnSlots.size() >= 2 && nCtx->returnSlots.back() != 0u) {
+        if (outException) *outException = asObjPtr(nCtx->returnSlots.back());
+        outError = "Exceptional return from prototype target";
+        heap_.exitArena(module, &nCtx->arena);
+        return false;
+    }
+
+    bool nullableRet = false;
+    const std::string_view retT = stripNullable(rm.returnTypeName, nullableRet);
+    ArgBox resBox{};
+    if (retT.empty() || retT == "none") {
+        resBox.kind = ArgBox::Kind::Null;
+    } else if (retT == "string") {
+        if (nCtx->returnSlots.size() >= ir::kStringSlots) {
+            StringFrame sf = StringFrame::loadFromSlots(nCtx->returnSlots.data());
+            resBox.kind = ArgBox::Kind::String;
+            resBox.strVal.assign(sf.view());
+            resBox.typeIdx = findReflectTypeIdxByName(module, "string");
+            sf.destroy();
+        } else {
+            resBox.kind = ArgBox::Kind::Null;
+        }
+    } else if (isIntTypeName(retT)) {
+        resBox.kind = ArgBox::Kind::Int;
+        resBox.raw = nCtx->returnSlots.empty() ? 0u : nCtx->returnSlots[0];
+        resBox.typeIdx = findReflectTypeIdxByName(module, "int");
+    } else if (isFloatTypeName(retT)) {
+        resBox.kind = ArgBox::Kind::Double;
+        resBox.raw = nCtx->returnSlots.empty() ? 0u : nCtx->returnSlots[0];
+        resBox.typeIdx = findReflectTypeIdxByName(module, "double");
+    } else if (retT == "bool") {
+        resBox.kind = ArgBox::Kind::Bool;
+        resBox.raw = (!nCtx->returnSlots.empty() && nCtx->returnSlots[0]) ? 1u : 0u;
+        resBox.typeIdx = findReflectTypeIdxByName(module, "bool");
+    } else if (retT == "Class") {
+        resBox.kind = ArgBox::Kind::ClassHandle;
+        resBox.raw = nCtx->returnSlots.empty() ? 0u : nCtx->returnSlots[0];
+        resBox.typeIdx = findReflectTypeIdxByName(module, "Class");
+    } else {
+        const uint64_t rv = nCtx->returnSlots.empty() ? 0u : nCtx->returnSlots[0];
+        if (rv == 0u) {
+            resBox.kind = ArgBox::Kind::Null;
+        } else {
+            resBox.kind = ArgBox::Kind::Object;
+            resBox.raw = rv;
+        }
+    }
+    heap_.exitArena(module, &nCtx->arena);
+    outArgObj = allocArgBox(module, std::move(resBox));
+    return outArgObj != nullptr;
+}
+
+bool VirtualMachine::dispatchPrototypeCall(
+    ir::BytecodeModule& module,
+    ObjectHeader* proxyObj,
+    uint32_t reflectMethodIdx,
+    uint16_t vslot,
+    const uint64_t* rawArgRegs,
+    uint64_t* outRetRegs,
+    std::string& outError,
+    ObjectHeader** outException) {
+    PrototypeEntry entry{};
+    {
+        std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+        auto pit = prototypeHandlers_.find(proxyObj);
+        if (pit == prototypeHandlers_.end()) {
+            outError = "IllegalStateException: object is not a Prototype";
+            return false;
+        }
+        entry = pit->second;
+    }
+    if (entry.invokeFnIdx == 0xFFFFu || entry.invokeFnIdx >= module.functions.size()) {
+        outError = "IllegalStateException: Prototype handler has no invoke/onCallMethod body";
+        return false;
+    }
+
+    const ir::ReflectMethodEntry* rm = nullptr;
+    uint32_t rmIdx = reflectMethodIdx;
+    if (rmIdx != UINT32_MAX && rmIdx < module.reflectMethods.size()) {
+        rm = &module.reflectMethods[rmIdx];
+    } else {
+        rm = findReflectMethodForVslot(module, entry.targetTypeIdx, vslot, &rmIdx);
+    }
+    if (!rm) {
+        outError = "AbstractMethodError: prototype method not found for vtable slot " + std::to_string(vslot);
+        return false;
+    }
+    if (vslot == 0xFFFFu) vslot = rm->vtableSlot;
+
+    uint16_t targetFnIdx = 0xFFFFu;
+    if (entry.targetObj && entry.targetObj->classIdx < module.classes.size()) {
+        const auto& tvt = module.classes[entry.targetObj->classIdx].vtable;
+        if (vslot < tvt.size()) targetFnIdx = tvt[vslot];
+    }
+
+    // Pack arguments into unified Arg objects
+    std::vector<ObjectHeader*> argObjs;
+    argObjs.reserve(rm->paramIndices.size());
+    uint32_t cursor = 0;
+    for (uint32_t pIdx : rm->paramIndices) {
+        const std::string& pType = (pIdx < module.reflectParams.size()) ? module.reflectParams[pIdx].typeName : std::string{};
+        ArgBox ab{};
+        if (pType == "string" || pType == "string?") {
+            const StringFrame sf = StringFrame::loadFromSlots(rawArgRegs + cursor);
+            ab.kind = ArgBox::Kind::String;
+            ab.strVal.assign(sf.view());
+            ab.typeIdx = findReflectTypeIdxByName(module, "string");
+            cursor += ir::kStringSlots;
+        } else if (isIntTypeName(pType)) {
+            ab.kind = ArgBox::Kind::Int;
+            ab.raw = rawArgRegs[cursor++];
+            ab.typeIdx = findReflectTypeIdxByName(module, "int");
+        } else if (isFloatTypeName(pType)) {
+            ab.kind = ArgBox::Kind::Double;
+            ab.raw = rawArgRegs[cursor++];
+            ab.typeIdx = findReflectTypeIdxByName(module, "double");
+        } else if (pType == "bool") {
+            ab.kind = ArgBox::Kind::Bool;
+            ab.raw = rawArgRegs[cursor++] ? 1u : 0u;
+            ab.typeIdx = findReflectTypeIdxByName(module, "bool");
+        } else if (pType == "Class") {
+            ab.kind = ArgBox::Kind::ClassHandle;
+            ab.raw = rawArgRegs[cursor++];
+            ab.typeIdx = findReflectTypeIdxByName(module, "Class");
+        } else {
+            const uint64_t val = rawArgRegs[cursor++];
+            if (val == 0u) {
+                ab.kind = ArgBox::Kind::Null;
+            } else {
+                ab.kind = ArgBox::Kind::Object;
+                ab.raw = val;
+            }
+        }
+        ObjectHeader* argObj = allocArgBox(module, std::move(ab));
+        if (!argObj) { outError = "OutOfMemoryError in prototype arg boxing"; return false; }
+        argObjs.push_back(argObj);
+    }
+
+    uint16_t mcClsIdx = findClassIdxByName(module, "MethodCall", "feyrn.core.MethodCall");
+    if (mcClsIdx == 0xFFFFu) mcClsIdx = findClassIdxByName(module, "MethodCall");
+    if (mcClsIdx == 0xFFFFu || mcClsIdx >= module.classes.size()) {
+        outError = "IllegalStateException: MethodCall class not loaded in module";
+        return false;
+    }
+    ObjectHeader* mcObj = heap_.allocObject(mcClsIdx, module.classes[mcClsIdx].totalSlots, HeapColor::Safe, &module);
+    if (!mcObj) { outError = "OutOfMemoryError in MethodCall allocation"; return false; }
+    mcObj->flags |= kHdrFlagArgOrCall;
+    {
+        std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+        methodCallBoxes_[mcObj] = MethodCallBox{
+            .proxyObj = proxyObj,
+            .targetObj = entry.targetObj,
+            .reflectMethodIdx = rmIdx,
+            .vslot = vslot,
+            .targetFnIdx = targetFnIdx,
+            .selfIntercept = entry.selfIntercept,
+            .argObjs = std::move(argObjs)
+        };
+    }
+
+    // Invoke handler(handlerObj, mcObj) in nested ExecContext
+    auto nCtx = std::make_unique<ExecContext>();
+    nCtx->stack.assign(kWorkerStackSlots, 0u);
+    nCtx->isWorker = true;
+    heap_.enterArena(4096, &nCtx->arena);
+    const size_t arenaDepth = heap_.arenaDepth(&nCtx->arena);
+    const ir::FunctionChunk* callee = &module.functions[entry.invokeFnIdx];
+    nCtx->stack[0] = fromObjPtr(entry.handlerObj);
+    nCtx->stack[1] = fromObjPtr(mcObj);
+    nCtx->frames[0] = CallFrame{
+        .fn = callee,
+        .fnIdx = entry.invokeFnIdx,
+        .base = 0,
+        .ip = 0,
+        .arenaBaseDepth = arenaDepth
+    };
+    nCtx->frameCount = 1;
+    {
+        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+        activeCtxs_.push_back(nCtx.get());
+    }
+    const bool ok = runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+    {
+        std::lock_guard<std::mutex> lk(activeCtxMutex_);
+        auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), nCtx.get());
+        if (it != activeCtxs_.end()) activeCtxs_.erase(it);
+    }
+    if (!ok) {
+        if (outException && nCtx->thrownExceptionObj) {
+            *outException = nCtx->thrownExceptionObj;
+        }
+        outError = nCtx->error.empty() ? "Prototype handler threw an error" : nCtx->error;
+        heap_.exitArena(module, &nCtx->arena);
+        return false;
+    }
+
+    // Strictly validate and unbox return value
+    bool nullableRet = false;
+    const std::string_view retT = stripNullable(rm->returnTypeName, nullableRet);
+    const uint64_t rawRet = nCtx->returnSlots.empty() ? 0u : nCtx->returnSlots[0];
+    ArgBox retBox{};
+    bool hasBox = false;
+    if (ObjectHeader* rObj = asObjPtr(rawRet)) {
+        std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+        if (auto it = argBoxes_.find(rObj); it != argBoxes_.end()) {
+            retBox = it->second;
+            hasBox = true;
+        }
+    }
+    heap_.exitArena(module, &nCtx->arena);
+
+    if (retT.empty() || retT == "none") {
+        if (outRetRegs) outRetRegs[0] = 0u;
+        return true;
+    }
+    if (!hasBox) {
+        if (rawRet == 0u && nullableRet) {
+            if (retT == "string") {
+                StringFrame::storeToSlots(outRetRegs, StringFrame::makeFromView(""));
+            } else {
+                outRetRegs[0] = 0u;
+            }
+            return true;
+        }
+        outError = "TypeError: Prototype handler for '" + rm->name + "' must return '" + rm->returnTypeName + "', got null/none";
+        return false;
+    }
+    if (retBox.kind == ArgBox::Kind::Null) {
+        if (nullableRet) {
+            if (retT == "string") StringFrame::storeToSlots(outRetRegs, StringFrame::makeFromView(""));
+            else outRetRegs[0] = 0u;
+            return true;
+        }
+        outError = "TypeError: Prototype handler for '" + rm->name + "' must return non-null '" + rm->returnTypeName + "', got null";
+        return false;
+    }
+    if (retT == "string") {
+        if (retBox.kind != ArgBox::Kind::String) {
+            outError = "TypeError: Prototype handler for '" + rm->name + "' must return 'string'";
+            return false;
+        }
+        StringFrame::storeToSlots(outRetRegs, StringFrame::makeFromView(retBox.strVal));
+        return true;
+    }
+    if (isIntTypeName(retT)) {
+        if (retBox.kind != ArgBox::Kind::Int) {
+            outError = "TypeError: Prototype handler for '" + rm->name + "' must return '" + rm->returnTypeName + "'";
+            return false;
+        }
+        outRetRegs[0] = retBox.raw;
+        return true;
+    }
+    if (isFloatTypeName(retT)) {
+        if (retBox.kind != ArgBox::Kind::Double) {
+            outError = "TypeError: Prototype handler for '" + rm->name + "' must return '" + rm->returnTypeName + "'";
+            return false;
+        }
+        outRetRegs[0] = retBox.raw;
+        return true;
+    }
+    if (retT == "bool") {
+        if (retBox.kind != ArgBox::Kind::Bool) {
+            outError = "TypeError: Prototype handler for '" + rm->name + "' must return 'bool'";
+            return false;
+        }
+        outRetRegs[0] = retBox.raw ? 1u : 0u;
+        return true;
+    }
+    if (retT == "any") {
+        outRetRegs[0] = retBox.raw;
+        return true;
+    }
+    if (retBox.kind != ArgBox::Kind::Object) {
+        outError = "TypeError: Prototype handler for '" + rm->name + "' must return '" + rm->returnTypeName + "'";
+        return false;
+    }
+    ObjectHeader* o = asObjPtr(retBox.raw);
+    if (!o || o->classIdx >= module.classes.size()) {
+        outError = "TypeError: Prototype handler for '" + rm->name + "' returned invalid object";
+        return false;
+    }
+    const uint16_t expCls = findClassIdxByName(module, retT);
+    if (expCls != 0xFFFFu && o->classIdx != expCls) {
+        const auto& bases = module.classes[o->classIdx].baseClassIndices;
+        if (std::find(bases.begin(), bases.end(), expCls) == bases.end()) {
+            outError = "TypeError: Prototype handler for '" + rm->name + "' expected '" + rm->returnTypeName +
+                       "', got '" + module.classes[o->classIdx].name + "'";
+            return false;
+        }
+    }
+    outRetRegs[0] = retBox.raw;
     return true;
 }
 
@@ -3298,31 +4001,12 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             return true;
         }
         case HostFuncId::ClassNewPrototype: {
-            if (!rt || (!rt->isContract && !rt->isAbstract) || rt->classIdx == 0xFFFFu || rt->classIdx >= module.classes.size()) {
+            if (!rt || rt->classIdx == 0xFFFFu || rt->classIdx >= module.classes.size()) {
                 baseRegs[0] = 0u;
                 return true;
             }
             ObjectHeader* handlerObj = asObjPtr(argRegs[0]);
-            if (!handlerObj || handlerObj->classIdx >= module.classes.size()) {
-                baseRegs[0] = 0u;
-                return true;
-            }
-            uint16_t invokeFnIdx = 0xFFFFu;
-            for (const auto& t : module.reflectTypes) {
-                if (t.name == "PrototypeHandler" || t.fqn == "feyrn.core.PrototypeHandler") {
-                    for (uint32_t mi : t.methodIndices) {
-                        if (mi < module.reflectMethods.size() && module.reflectMethods[mi].name == "invoke") {
-                            const uint16_t invSlot = module.reflectMethods[mi].vtableSlot;
-                            const auto& hvt = module.classes[handlerObj->classIdx].vtable;
-                            if (invSlot < hvt.size()) {
-                                invokeFnIdx = hvt[invSlot];
-                            }
-                            break;
-                        }
-                    }
-                    break;
-                }
-            }
+            const uint16_t invokeFnIdx = resolvePrototypeInvokeFn(module, handlerObj);
             if (invokeFnIdx == 0xFFFFu || invokeFnIdx >= module.functions.size()) {
                 baseRegs[0] = 0u;
                 return true;
@@ -3333,9 +4017,895 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 outError = "OutOfMemoryError in Class.newPrototype";
                 return false;
             }
+            protoObj->flags |= kHdrFlagPrototype;
             const uint32_t rtIdx = static_cast<uint32_t>(baseRegs[0] & kReflectIdxMask);
-            prototypeHandlers_[protoObj] = PrototypeEntry{handlerObj, rtIdx, invokeFnIdx};
+            ObjectHeader* targetObj = (rt->isContract || rt->isAbstract) ? nullptr : protoObj;
+            {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                prototypeHandlers_[protoObj] = PrototypeEntry{handlerObj, targetObj, rtIdx, invokeFnIdx, false};
+            }
             baseRegs[0] = fromObjPtr(protoObj);
+            return true;
+        }
+        case HostFuncId::ArgOfNull: {
+            ObjectHeader* o = allocArgBox(module, ArgBox{.kind = ArgBox::Kind::Null});
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ArgOfInt: {
+            ArgBox b{.kind = ArgBox::Kind::Int, .raw = baseRegs[0], .typeIdx = findReflectTypeIdxByName(module, "int")};
+            ObjectHeader* o = allocArgBox(module, std::move(b));
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ArgOfDouble: {
+            ArgBox b{.kind = ArgBox::Kind::Double, .raw = baseRegs[0], .typeIdx = findReflectTypeIdxByName(module, "double")};
+            ObjectHeader* o = allocArgBox(module, std::move(b));
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ArgOfBool: {
+            ArgBox b{.kind = ArgBox::Kind::Bool, .raw = baseRegs[0] ? 1u : 0u, .typeIdx = findReflectTypeIdxByName(module, "bool")};
+            ObjectHeader* o = allocArgBox(module, std::move(b));
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ArgOfString: {
+            StringFrame sf = StringFrame::loadFromSlots(baseRegs);
+            ArgBox b{.kind = ArgBox::Kind::String, .strVal = std::string(sf.view()), .typeIdx = findReflectTypeIdxByName(module, "string")};
+            sf.destroy();
+            ObjectHeader* o = allocArgBox(module, std::move(b));
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ArgOfClass: {
+            ArgBox b{.kind = ArgBox::Kind::ClassHandle, .raw = baseRegs[0], .typeIdx = findReflectTypeIdxByName(module, "Class")};
+            ObjectHeader* o = allocArgBox(module, std::move(b));
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ArgOfObject:
+        case HostFuncId::ArgOfAny: {
+            const uint64_t raw = baseRegs[0];
+            ArgBox b{};
+            if (raw == 0u) {
+                b.kind = ArgBox::Kind::Null;
+            } else if (ObjectHeader* inner = asObjPtr(raw); inner && inner->kind == static_cast<uint8_t>(HeapKind::Object) && inner->classIdx < module.classes.size()) {
+                {
+                    std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                    if (auto ait = argBoxes_.find(inner); ait != argBoxes_.end()) {
+                        baseRegs[0] = raw;
+                        return true;
+                    }
+                }
+                b.kind = ArgBox::Kind::Object;
+                b.raw = raw;
+                b.typeIdx = findReflectTypeIdxByName(module, module.classes[inner->classIdx].name);
+            } else {
+                b.kind = ArgBox::Kind::Int;
+                b.raw = raw;
+            }
+            ObjectHeader* o = allocArgBox(module, std::move(b));
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ArgType: {
+            uint32_t tIdx = 0u;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) tIdx = it->second.typeIdx;
+            }
+            baseRegs[0] = (tIdx > 0) ? static_cast<uint64_t>(tIdx) : 0u;
+            return true;
+        }
+        case HostFuncId::ArgIsNull: {
+            bool isN = true;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) isN = (it->second.kind == ArgBox::Kind::Null);
+            }
+            baseRegs[0] = isN ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ArgAsInt: {
+            uint64_t v = 0u;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) v = it->second.raw;
+            }
+            baseRegs[0] = v;
+            return true;
+        }
+        case HostFuncId::ArgAsDouble: {
+            uint64_t v = 0u;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) v = it->second.raw;
+            }
+            baseRegs[0] = v;
+            return true;
+        }
+        case HostFuncId::ArgAsBool: {
+            uint64_t v = 0u;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) v = it->second.raw ? 1u : 0u;
+            }
+            baseRegs[0] = v;
+            return true;
+        }
+        case HostFuncId::ArgAsString: {
+            std::string s;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) s = it->second.strVal;
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(s));
+            return true;
+        }
+        case HostFuncId::ArgAsObject: {
+            uint64_t v = 0u;
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end() && it->second.kind == ArgBox::Kind::Object) {
+                    v = it->second.raw;
+                }
+            }
+            baseRegs[0] = v;
+            return true;
+        }
+        case HostFuncId::ArgToString: {
+            std::string s = "null";
+            if (ObjectHeader* o = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(o); it != argBoxes_.end()) {
+                    const auto& b = it->second;
+                    switch (b.kind) {
+                        case ArgBox::Kind::Null: s = "null"; break;
+                        case ArgBox::Kind::Int: s = std::to_string(static_cast<int64_t>(b.raw)); break;
+                        case ArgBox::Kind::Double: {
+                            double d = 0.0;
+                            std::memcpy(&d, &b.raw, sizeof(double));
+                            s = std::to_string(d);
+                            break;
+                        }
+                        case ArgBox::Kind::Bool: s = b.raw ? "true" : "false"; break;
+                        case ArgBox::Kind::String: s = b.strVal; break;
+                        case ArgBox::Kind::ClassHandle: s = "<Class>"; break;
+                        case ArgBox::Kind::Object: {
+                            ObjectHeader* inner = asObjPtr(b.raw);
+                            s = (inner && inner->classIdx < module.classes.size()) ? module.classes[inner->classIdx].name : "<Object>";
+                            break;
+                        }
+                    }
+                }
+            }
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(s));
+            return true;
+        }
+        case HostFuncId::MethodCallMethod: {
+            uint64_t h = 0u;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) {
+                    h = kTagMethod | static_cast<uint64_t>(it->second.reflectMethodIdx + 1u);
+                }
+            }
+            baseRegs[0] = h;
+            return true;
+        }
+        case HostFuncId::MethodCallArgs: {
+            std::vector<ObjectHeader*> argsCopy;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) argsCopy = it->second.argObjs;
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(argsCopy.size()), 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in MethodCall.args"; return false; }
+            uint64_t* data = heap_.arrayData(arr);
+            for (size_t i = 0; i < argsCopy.size(); ++i) data[i] = fromObjPtr(argsCopy[i]);
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::MethodCallArgCount: {
+            uint64_t n = 0u;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) n = it->second.argObjs.size();
+            }
+            baseRegs[0] = n;
+            return true;
+        }
+        case HostFuncId::MethodCallArgAt: {
+            const int64_t idx = static_cast<int64_t>(argRegs[0]);
+            ObjectHeader* res = nullptr;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0]); mcObj && idx >= 0) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) {
+                    if (static_cast<size_t>(idx) < it->second.argObjs.size()) res = it->second.argObjs[static_cast<size_t>(idx)];
+                }
+            }
+            baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::MethodCallTarget: {
+            ObjectHeader* res = nullptr;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) res = it->second.targetObj;
+            }
+            baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::MethodCallProxy: {
+            ObjectHeader* res = nullptr;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) res = it->second.proxyObj;
+            }
+            baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::MethodCallProceed:
+        case HostFuncId::MethodCallProceedWith: {
+            MethodCallBox mc{};
+            bool found = false;
+            if (ObjectHeader* mcObj = asObjPtr(baseRegs[0])) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = methodCallBoxes_.find(mcObj); it != methodCallBoxes_.end()) {
+                    mc = it->second;
+                    found = true;
+                }
+            }
+            if (!found || mc.reflectMethodIdx >= module.reflectMethods.size()) {
+                outError = "IllegalStateException: invalid MethodCall";
+                return false;
+            }
+            std::vector<ObjectHeader*> useArgs = mc.argObjs;
+            if (static_cast<HostFuncId>(hostId) == HostFuncId::MethodCallProceedWith) {
+                auto* newArr = reinterpret_cast<ArrayHeader*>(asObjPtr(argRegs[0]));
+                useArgs.clear();
+                if (newArr) {
+                    const uint64_t* nd = heap_.arrayData(newArr);
+                    useArgs.reserve(newArr->length);
+                    for (uint32_t i = 0; i < newArr->length; ++i) {
+                        useArgs.push_back(asObjPtr(nd[i * newArr->elemSlots]));
+                    }
+                }
+            }
+            ObjectHeader* retArg = nullptr;
+            if (!invokeTargetMethodWithArgs(module, mc.proxyObj, mc.targetObj,
+                                            module.reflectMethods[mc.reflectMethodIdx],
+                                            mc.targetFnIdx, mc.selfIntercept,
+                                            useArgs, retArg, outError, outException)) {
+                return false;
+            }
+            baseRegs[0] = fromObjPtr(retArg);
+            return true;
+        }
+        case HostFuncId::PrototypeWrap: {
+            ObjectHeader* targetObj = asObjPtr(baseRegs[0]);
+            ObjectHeader* handlerObj = asObjPtr(baseRegs[1]);
+            const uint64_t pFlags = baseRegs[2];
+            const bool selfIntercept = (pFlags & 1u) != 0u;
+            const HeapColor pColor = ((pFlags & 2u) != 0u) ? HeapColor::Owned : HeapColor::Safe;
+            if (!targetObj || targetObj->classIdx >= module.classes.size()) {
+                outError = "NullPointerException in Prototype.wrap";
+                return false;
+            }
+            const uint16_t invokeFnIdx = resolvePrototypeInvokeFn(module, handlerObj);
+            if (invokeFnIdx == 0xFFFFu || invokeFnIdx >= module.functions.size()) {
+                outError = "IllegalArgumentException: handler does not implement PrototypeHandler.invoke or Prototype.onCallMethod";
+                return false;
+            }
+            const auto& meta = module.classes[targetObj->classIdx];
+            ObjectHeader* protoObj = heap_.allocObject(targetObj->classIdx, meta.totalSlots, pColor, &module);
+            if (!protoObj) { outError = "OutOfMemoryError in Prototype.wrap"; return false; }
+            protoObj->flags |= kHdrFlagPrototype;
+            uint32_t rtIdx = findReflectTypeIdxByName(module, meta.name);
+            {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                prototypeHandlers_[protoObj] = PrototypeEntry{handlerObj, targetObj, rtIdx, invokeFnIdx, selfIntercept};
+            }
+            baseRegs[0] = fromObjPtr(protoObj);
+            return true;
+        }
+        case HostFuncId::PrototypeOf: {
+            const uint64_t classH = baseRegs[0];
+            ObjectHeader* handlerObj = asObjPtr(baseRegs[1]);
+            const uint64_t pFlags = baseRegs[2];
+            const bool selfIntercept = (pFlags & 1u) != 0u;
+            const HeapColor pColor = ((pFlags & 2u) != 0u) ? HeapColor::Owned : HeapColor::Safe;
+            const ir::ReflectTypeEntry* targetRt = resolveReflectType(module, classH);
+            if (!targetRt || targetRt->classIdx == 0xFFFFu || targetRt->classIdx >= module.classes.size()) {
+                outError = "IllegalArgumentException: invalid target type in Prototype.of";
+                return false;
+            }
+            const uint16_t invokeFnIdx = resolvePrototypeInvokeFn(module, handlerObj);
+            if (invokeFnIdx == 0xFFFFu || invokeFnIdx >= module.functions.size()) {
+                outError = "IllegalArgumentException: handler does not implement PrototypeHandler.invoke or Prototype.onCallMethod";
+                return false;
+            }
+            const auto& meta = module.classes[targetRt->classIdx];
+            ObjectHeader* protoObj = heap_.allocObject(targetRt->classIdx, meta.totalSlots, pColor, &module);
+            if (!protoObj) { outError = "OutOfMemoryError in Prototype.of"; return false; }
+            protoObj->flags |= kHdrFlagPrototype;
+            const uint32_t rtIdx = static_cast<uint32_t>(classH & kReflectIdxMask);
+            ObjectHeader* targetObj = (targetRt->isContract || targetRt->isAbstract) ? nullptr : protoObj;
+            {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                prototypeHandlers_[protoObj] = PrototypeEntry{handlerObj, targetObj, rtIdx, invokeFnIdx, selfIntercept};
+            }
+            baseRegs[0] = fromObjPtr(protoObj);
+            return true;
+        }
+        case HostFuncId::PrototypeOfClass: {
+            ObjectHeader* targetObj = asObjPtr(baseRegs[0]);
+            const uint64_t protoClsH = baseRegs[1];
+            const uint64_t pFlags = baseRegs[2];
+            const bool selfIntercept = (pFlags & 1u) != 0u;
+            const HeapColor pColor = ((pFlags & 2u) != 0u) ? HeapColor::Owned : HeapColor::Safe;
+            if (!targetObj || targetObj->classIdx >= module.classes.size()) {
+                outError = "NullPointerException in Prototype.of";
+                return false;
+            }
+            const ir::ReflectTypeEntry* protoRt = resolveReflectType(module, protoClsH);
+            if (!protoRt || protoRt->classIdx == 0xFFFFu || protoRt->classIdx >= module.classes.size()) {
+                outError = "IllegalArgumentException: invalid prototype handler class";
+                return false;
+            }
+            const auto& hmeta = module.classes[protoRt->classIdx];
+            ObjectHeader* handlerObj = heap_.allocObject(protoRt->classIdx, hmeta.totalSlots, pColor, &module);
+            if (!handlerObj) { outError = "OutOfMemoryError in Prototype.of"; return false; }
+            if (hmeta.zeroArgCtorFuncIdx != 0xFFFFu && hmeta.zeroArgCtorFuncIdx < module.functions.size()) {
+                auto nCtx = std::make_unique<ExecContext>();
+                nCtx->stack.assign(kWorkerStackSlots, 0u);
+                nCtx->isWorker = true;
+                nCtx->stack[0] = fromObjPtr(handlerObj);
+                heap_.enterArena(4096, &nCtx->arena);
+                const size_t ad = heap_.arenaDepth(&nCtx->arena);
+                nCtx->frames[0] = CallFrame{.fn = &module.functions[hmeta.zeroArgCtorFuncIdx], .fnIdx = hmeta.zeroArgCtorFuncIdx, .base = 0, .ip = 0, .arenaBaseDepth = ad};
+                nCtx->frameCount = 1;
+                (void)runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+                heap_.exitArena(module, &nCtx->arena);
+            }
+            const uint16_t invokeFnIdx = resolvePrototypeInvokeFn(module, handlerObj);
+            if (invokeFnIdx == 0xFFFFu || invokeFnIdx >= module.functions.size()) {
+                outError = "IllegalArgumentException: handler class does not override onCallMethod or invoke";
+                return false;
+            }
+            const auto& meta = module.classes[targetObj->classIdx];
+            ObjectHeader* protoObj = heap_.allocObject(targetObj->classIdx, meta.totalSlots, pColor, &module);
+            if (!protoObj) { outError = "OutOfMemoryError in Prototype.of"; return false; }
+            protoObj->flags |= kHdrFlagPrototype;
+            uint32_t rtIdx = findReflectTypeIdxByName(module, meta.name);
+            {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                prototypeHandlers_[protoObj] = PrototypeEntry{handlerObj, targetObj, rtIdx, invokeFnIdx, selfIntercept};
+            }
+            baseRegs[0] = fromObjPtr(protoObj);
+            return true;
+        }
+        case HostFuncId::PrototypeAsHandler: {
+            ObjectHeader* o = asObjPtr(baseRegs[0]);
+            const uint32_t wantCls = static_cast<uint32_t>(baseRegs[1]);
+            ObjectHeader* res = o;
+            if (o && (o->flags & kHdrFlagPrototype) != 0) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = prototypeHandlers_.find(o); it != prototypeHandlers_.end() && it->second.handlerObj) {
+                    ObjectHeader* h = it->second.handlerObj;
+                    if (wantCls == 0xFFFFu || h->classIdx == wantCls) {
+                        res = h;
+                    } else if (h->classIdx < module.classes.size()) {
+                        const auto& hb = module.classes[h->classIdx].baseClassIndices;
+                        if (std::find(hb.begin(), hb.end(), wantCls) != hb.end()) res = h;
+                    }
+                }
+            }
+            baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::ClassDestructor: {
+            uint64_t h = 0u;
+            if (rt) {
+                for (uint32_t mi : rt->methodIndices) {
+                    if (mi < module.reflectMethods.size() && module.reflectMethods[mi].isDestructor) {
+                        h = kTagMethod | static_cast<uint64_t>(mi + 1u);
+                        break;
+                    }
+                }
+            }
+            baseRegs[0] = h;
+            return true;
+        }
+        case HostFuncId::ClassHasDestructor: {
+            bool has = false;
+            if (rt) {
+                for (uint32_t mi : rt->methodIndices) {
+                    if (mi < module.reflectMethods.size() && module.reflectMethods[mi].isDestructor) { has = true; break; }
+                }
+                if (!has && rt->classIdx != 0xFFFFu && rt->classIdx < module.classes.size()) {
+                    has = (module.classes[rt->classIdx].destroyFuncIdx != 0xFFFFu);
+                }
+            }
+            baseRegs[0] = has ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ClassIsAssignableFrom: {
+            const ir::ReflectTypeEntry* other = resolveReflectType(module, argRegs[0]);
+            bool ok = false;
+            if (rt && other) {
+                if (rt == other) ok = true;
+                else if (rt->classIdx != 0xFFFFu && other->classIdx != 0xFFFFu && other->classIdx < module.classes.size()) {
+                    const auto& bases = module.classes[other->classIdx].baseClassIndices;
+                    ok = std::find(bases.begin(), bases.end(), rt->classIdx) != bases.end();
+                }
+            }
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ClassIsInstance: {
+            ObjectHeader* o = asObjPtr(argRegs[0]);
+            bool ok = false;
+            if (rt && o && o->kind == static_cast<uint8_t>(HeapKind::Object) && o->classIdx < module.classes.size() && rt->classIdx != 0xFFFFu) {
+                if (o->classIdx == rt->classIdx) ok = true;
+                else {
+                    const auto& bases = module.classes[o->classIdx].baseClassIndices;
+                    ok = std::find(bases.begin(), bases.end(), rt->classIdx) != bases.end();
+                }
+                if (!ok && (o->flags & kHdrFlagPrototype) != 0) {
+                    std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                    if (auto pit = prototypeHandlers_.find(o); pit != prototypeHandlers_.end() && pit->second.handlerObj) {
+                        const uint32_t hc = pit->second.handlerObj->classIdx;
+                        if (hc == rt->classIdx) ok = true;
+                        else if (hc < module.classes.size()) {
+                            const auto& hb = module.classes[hc].baseClassIndices;
+                            ok = std::find(hb.begin(), hb.end(), rt->classIdx) != hb.end();
+                        }
+                    }
+                }
+            }
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ClassIsPrototype: {
+            bool isP = false;
+            if (rt) {
+                for (uint32_t pi : rt->parentTypeIndices) {
+                    if (pi > 0 && pi <= module.reflectTypes.size()) {
+                        const auto& prt = module.reflectTypes[pi - 1];
+                        if (prt.name == "Prototype" || prt.name.starts_with("Prototype<") || prt.fqn.starts_with("feyrn.core.Prototype")) {
+                            isP = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            baseRegs[0] = isP ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ClassEnumConstants: {
+            std::vector<std::string> names;
+            if (rt && rt->isEnum) {
+                for (uint32_t fi : rt->fieldIndices) {
+                    if (fi < module.reflectFields.size()) {
+                        const auto& ef = module.reflectFields[fi];
+                        if (ef.isClassManage || ef.typeName == rt->name || ef.typeName == rt->fqn) {
+                            names.push_back(ef.name);
+                        }
+                    }
+                }
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(names.size()), ir::kStringSlots, true, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Class.enumConstants"; return false; }
+            uint64_t* d = heap_.arrayData(arr);
+            for (size_t i = 0; i < names.size(); ++i) {
+                StringFrame::storeToSlots(d + i * ir::kStringSlots, StringFrame::makeFromView(names[i]));
+            }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::ClassPermittedSubclasses: {
+            std::vector<uint64_t> subs;
+            if (rt && rt->isSealed && rt->classIdx != 0xFFFFu) {
+                std::unordered_set<uint16_t> seenCls;
+                for (uint32_t i = 0; i < module.reflectTypes.size(); ++i) {
+                    const auto& cand = module.reflectTypes[i];
+                    if (cand.kind != 0 || cand.classIdx == 0xFFFFu || cand.classIdx >= module.classes.size() || cand.classIdx == rt->classIdx) continue;
+                    if (cand.name.starts_with("Class<") || cand.name == "Class") continue;
+                    const auto& bases = module.classes[cand.classIdx].baseClassIndices;
+                    if (std::find(bases.begin(), bases.end(), rt->classIdx) != bases.end() &&
+                        seenCls.insert(cand.classIdx).second) {
+                        subs.push_back(static_cast<uint64_t>(i + 1u));
+                    }
+                }
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(subs.size()), 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Class.permittedSubclasses"; return false; }
+            uint64_t* d = heap_.arrayData(arr);
+            for (size_t i = 0; i < subs.size(); ++i) d[i] = subs[i];
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::ClassTypeArguments: {
+            std::vector<uint64_t> targs;
+            if (rt) {
+                for (uint32_t ei : rt->elementTypeIndices) targs.push_back(ei);
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(targs.size()), 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Class.typeArguments"; return false; }
+            uint64_t* d = heap_.arrayData(arr);
+            for (size_t i = 0; i < targs.size(); ++i) d[i] = targs[i];
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::ClassRawType: {
+            if (rt && rt->innerTypeIdx != 0) baseRegs[0] = rt->innerTypeIdx;
+            return true;
+        }
+        case HostFuncId::ClassDeclaredFields: {
+            std::vector<uint64_t> out;
+            if (rt) {
+                for (uint32_t fi : rt->fieldIndices) out.push_back(kTagField | static_cast<uint64_t>(fi + 1u));
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(out.size()), 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Class.declaredFields"; return false; }
+            uint64_t* d = heap_.arrayData(arr);
+            for (size_t i = 0; i < out.size(); ++i) d[i] = out[i];
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::ClassDeclaredMethods: {
+            std::vector<uint64_t> out;
+            if (rt) {
+                for (uint32_t mi : rt->methodIndices) out.push_back(kTagMethod | static_cast<uint64_t>(mi + 1u));
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(out.size()), 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Class.declaredMethods"; return false; }
+            uint64_t* d = heap_.arrayData(arr);
+            for (size_t i = 0; i < out.size(); ++i) d[i] = out[i];
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::ClassDeclaredConstructors: {
+            std::vector<uint64_t> out;
+            if (rt) {
+                for (uint32_t ci : rt->constructorIndices) out.push_back(kTagMethod | static_cast<uint64_t>(ci + 1u));
+            }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint32_t>(out.size()), 1, false, HeapColor::Safe, false);
+            if (!arr) { outError = "OutOfMemoryError in Class.declaredConstructors"; return false; }
+            uint64_t* d = heap_.arrayData(arr);
+            for (size_t i = 0; i < out.size(); ++i) d[i] = out[i];
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::FieldIsEnumConstant: {
+            bool isE = false;
+            if (rf && rf->isClassManage) {
+                const ir::ReflectTypeEntry* ow = resolveReflectType(module, rf->ownerTypeIdx);
+                if (ow && ow->isEnum) isE = true;
+            }
+            baseRegs[0] = isE ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::FieldGetArg: {
+            ArgBox ab{.kind = ArgBox::Kind::Null};
+            ObjectHeader* targetObj = asObjPtr(argRegs[0]);
+            if (rf) {
+                if (targetObj && (targetObj->flags & kHdrFlagPrototype) != 0) {
+                    std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                    if (auto pit = prototypeHandlers_.find(targetObj); pit != prototypeHandlers_.end() && pit->second.targetObj) {
+                        targetObj = pit->second.targetObj;
+                    }
+                }
+                const uint64_t* slotPtr = nullptr;
+                if (rf->isClassManage && rf->slotOffset < globals_.size()) slotPtr = &globals_[rf->slotOffset];
+                else if (targetObj && targetObj->classIdx < module.classes.size() &&
+                         rf->slotOffset < module.classes[targetObj->classIdx].totalSlots) {
+                    slotPtr = &heap_.objectSlots(targetObj)[rf->slotOffset];
+                }
+                if (slotPtr) {
+                    if (rf->typeName == "string" || rf->typeName == "string?") {
+                        StringFrame sf = StringFrame::loadFromSlots(slotPtr);
+                        ab.kind = ArgBox::Kind::String;
+                        ab.strVal.assign(sf.view());
+                        ab.typeIdx = findReflectTypeIdxByName(module, "string");
+                    } else if (isIntTypeName(rf->typeName)) {
+                        ab.kind = ArgBox::Kind::Int;
+                        ab.raw = *slotPtr;
+                        ab.typeIdx = findReflectTypeIdxByName(module, "int");
+                    } else if (isFloatTypeName(rf->typeName)) {
+                        ab.kind = ArgBox::Kind::Double;
+                        ab.raw = *slotPtr;
+                        ab.typeIdx = findReflectTypeIdxByName(module, "double");
+                    } else if (rf->typeName == "bool") {
+                        ab.kind = ArgBox::Kind::Bool;
+                        ab.raw = *slotPtr ? 1u : 0u;
+                        ab.typeIdx = findReflectTypeIdxByName(module, "bool");
+                    } else if (*slotPtr != 0u) {
+                        ab.kind = ArgBox::Kind::Object;
+                        ab.raw = *slotPtr;
+                    }
+                }
+            }
+            ObjectHeader* out = allocArgBox(module, std::move(ab));
+            baseRegs[0] = fromObjPtr(out);
+            return out != nullptr;
+        }
+        case HostFuncId::FieldSetArg: {
+            bool ok = false;
+            ObjectHeader* targetObj = asObjPtr(argRegs[0]);
+            ObjectHeader* argObj = asObjPtr(argRegs[1]);
+            ArgBox ab{};
+            bool hasArg = false;
+            if (argObj) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(argObj); it != argBoxes_.end()) { ab = it->second; hasArg = true; }
+            }
+            if (rf && hasArg) {
+                if (targetObj && (targetObj->flags & kHdrFlagPrototype) != 0) {
+                    std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                    if (auto pit = prototypeHandlers_.find(targetObj); pit != prototypeHandlers_.end() && pit->second.targetObj) {
+                        targetObj = pit->second.targetObj;
+                    }
+                }
+                uint64_t* slotPtr = nullptr;
+                if (rf->isClassManage && rf->slotOffset < globals_.size()) slotPtr = &globals_[rf->slotOffset];
+                else if (targetObj && targetObj->classIdx < module.classes.size() &&
+                         rf->slotOffset < module.classes[targetObj->classIdx].totalSlots) {
+                    slotPtr = &heap_.objectSlots(targetObj)[rf->slotOffset];
+                }
+                if (slotPtr) {
+                    if (rf->typeName == "string" || rf->typeName == "string?") {
+                        StringFrame oldSf = StringFrame::loadFromSlots(slotPtr);
+                        oldSf.destroy();
+                        StringFrame::storeToSlots(slotPtr, StringFrame::makeFromView(ab.strVal));
+                    } else {
+                        *slotPtr = ab.raw;
+                    }
+                    ok = true;
+                }
+            }
+            baseRegs[0] = ok ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ReflectArrayNew: {
+            const ir::ReflectTypeEntry* elemRt = resolveReflectType(module, argRegs[0]);
+            const int64_t len = static_cast<int64_t>(argRegs[1]);
+            if (len < 0) { outError = "NegativeArraySizeException"; return false; }
+            const bool isStr = elemRt && (elemRt->name == "string" || elemRt->fqn == "string");
+            const bool isRef = elemRt && !elemRt->isPrimitive && !isStr;
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint64_t>(len), isStr ? ir::kStringSlots : 1u, isStr, HeapColor::Safe, isRef);
+            if (!arr) { outError = "OutOfMemoryError in ReflectArray.newArray"; return false; }
+            baseRegs[0] = fromObjPtr(reinterpret_cast<ObjectHeader*>(arr));
+            return true;
+        }
+        case HostFuncId::ReflectArrayLen: {
+            auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(argRegs[0]));
+            baseRegs[0] = arr ? arr->length : 0u;
+            return true;
+        }
+        case HostFuncId::ReflectArrayGet: {
+            auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(argRegs[0]));
+            const int64_t idx = static_cast<int64_t>(argRegs[1]);
+            if (!arr || idx < 0 || static_cast<uint64_t>(idx) >= arr->length) {
+                outError = "IndexOutOfBoundsException in ReflectArray.get";
+                return false;
+            }
+            uint64_t* slot = heap_.arrayData(arr) + static_cast<uint64_t>(idx) * arr->elemSlots;
+            ArgBox ab{.kind = ArgBox::Kind::Null};
+            if ((arr->header.flags & kHdrFlagStringElem) != 0) {
+                ab.kind = ArgBox::Kind::String;
+                ab.strVal.assign(StringFrame::loadFromSlots(slot).view());
+                ab.typeIdx = findReflectTypeIdxByName(module, "string");
+            } else if ((arr->header.flags & kHdrFlagRefElem) != 0) {
+                if (*slot != 0u) { ab.kind = ArgBox::Kind::Object; ab.raw = *slot; }
+            } else {
+                ab.kind = ArgBox::Kind::Int;
+                ab.raw = *slot;
+            }
+            ObjectHeader* o = allocArgBox(module, std::move(ab));
+            baseRegs[0] = fromObjPtr(o);
+            return o != nullptr;
+        }
+        case HostFuncId::ReflectArraySet: {
+            auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(argRegs[0]));
+            const int64_t idx = static_cast<int64_t>(argRegs[1]);
+            ObjectHeader* argObj = asObjPtr(argRegs[2]);
+            if (!arr || idx < 0 || static_cast<uint64_t>(idx) >= arr->length) {
+                outError = "IndexOutOfBoundsException in ReflectArray.set";
+                return false;
+            }
+            ArgBox ab{};
+            if (argObj) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = argBoxes_.find(argObj); it != argBoxes_.end()) ab = it->second;
+            }
+            uint64_t* slot = heap_.arrayData(arr) + static_cast<uint64_t>(idx) * arr->elemSlots;
+            if ((arr->header.flags & kHdrFlagStringElem) != 0) {
+                StringFrame::loadFromSlots(slot).destroy();
+                StringFrame::storeToSlots(slot, StringFrame::makeFromView(ab.strVal));
+            } else {
+                *slot = ab.raw;
+            }
+            baseRegs[0] = 1u;
+            return true;
+        }
+        case HostFuncId::PrototypeIsPrototype: {
+            ObjectHeader* o = asObjPtr(baseRegs[0]);
+            bool isP = false;
+            if (o) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                isP = prototypeHandlers_.contains(o);
+            }
+            baseRegs[0] = isP ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::PrototypeUnwrap: {
+            ObjectHeader* o = asObjPtr(baseRegs[0]);
+            ObjectHeader* res = o;
+            if (o) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                if (auto it = prototypeHandlers_.find(o); it != prototypeHandlers_.end() && it->second.targetObj) {
+                    res = it->second.targetObj;
+                }
+            }
+            baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::PrototypeUnwrapAll: {
+            ObjectHeader* res = asObjPtr(baseRegs[0]);
+            if (res) {
+                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                for (int guard = 0; guard < 64 && res; ++guard) {
+                    auto it = prototypeHandlers_.find(res);
+                    if (it == prototypeHandlers_.end() || !it->second.targetObj || it->second.targetObj == res) break;
+                    res = it->second.targetObj;
+                }
+            }
+            baseRegs[0] = fromObjPtr(res);
+            return true;
+        }
+        case HostFuncId::ClassHasDefaultConstructor: {
+            bool has = false;
+            if (rt && rt->classIdx != 0xFFFFu && rt->classIdx < module.classes.size()) {
+                has = (module.classes[rt->classIdx].zeroArgCtorFuncIdx != 0xFFFFu);
+            }
+            baseRegs[0] = has ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::ClassAllocateInstance: {
+            if (!rt || rt->classIdx == 0xFFFFu || rt->classIdx >= module.classes.size() || rt->isPrimitive) {
+                baseRegs[0] = 0u;
+                return true;
+            }
+            const auto& meta = module.classes[rt->classIdx];
+            ObjectHeader* obj = heap_.allocObject(rt->classIdx, meta.totalSlots, HeapColor::Safe, &module);
+            baseRegs[0] = fromObjPtr(obj);
+            return obj != nullptr;
+        }
+        case HostFuncId::ClassGetConstructor: {
+            auto* typesArr = reinterpret_cast<ArrayHeader*>(asObjPtr(argRegs[0]));
+            const uint32_t wantCount = typesArr ? typesArr->length : 0u;
+            const uint64_t* tData = typesArr ? heap_.arrayData(typesArr) : nullptr;
+            uint64_t foundH = 0u;
+            if (rt) {
+                for (uint32_t ci : rt->constructorIndices) {
+                    if (ci >= module.reflectMethods.size()) continue;
+                    const auto& cm = module.reflectMethods[ci];
+                    if (cm.paramIndices.size() != wantCount) continue;
+                    bool match = true;
+                    for (uint32_t i = 0; i < wantCount; ++i) {
+                        const ir::ReflectTypeEntry* wantT = resolveReflectType(module, tData[i * typesArr->elemSlots]);
+                        const auto& rp = module.reflectParams[cm.paramIndices[i]];
+                        if (!wantT || (rp.typeName != wantT->name && rp.typeName != wantT->fqn)) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        foundH = kTagMethod | static_cast<uint64_t>(ci + 1u);
+                        break;
+                    }
+                }
+            }
+            baseRegs[0] = foundH;
+            return true;
+        }
+        case HostFuncId::ClassNewInstanceWith:
+        case HostFuncId::ReifiedNew: {
+            const uint64_t clsH = baseRegs[0];
+            auto* argsArr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[1]));
+            const ir::ReflectTypeEntry* targetRt = resolveReflectType(module, clsH);
+            if (!targetRt || targetRt->classIdx == 0xFFFFu || targetRt->classIdx >= module.classes.size() ||
+                targetRt->isAbstract || targetRt->isContract || targetRt->isEnum || targetRt->isPrimitive) {
+                outError = "NoSuchConstructorError: cannot instantiate type with 'new'";
+                return false;
+            }
+            const uint32_t argc = argsArr ? argsArr->length : 0u;
+            const uint64_t* aData = argsArr ? heap_.arrayData(argsArr) : nullptr;
+            const auto& meta = module.classes[targetRt->classIdx];
+            uint16_t ctorFnIdx = 0xFFFFu;
+            const ir::ReflectMethodEntry* ctorRm = nullptr;
+            if (argc == 0 && meta.zeroArgCtorFuncIdx != 0xFFFFu) {
+                ctorFnIdx = meta.zeroArgCtorFuncIdx;
+            } else {
+                for (uint32_t ci : targetRt->constructorIndices) {
+                    if (ci < module.reflectMethods.size() && module.reflectMethods[ci].paramIndices.size() == argc) {
+                        ctorRm = &module.reflectMethods[ci];
+                        ctorFnIdx = ctorRm->funcIdx;
+                        break;
+                    }
+                }
+            }
+            if (argc > 0 && ctorFnIdx == 0xFFFFu) {
+                outError = "NoSuchConstructorError: no constructor of '" + targetRt->name + "' accepts " + std::to_string(argc) + " argument(s)";
+                return false;
+            }
+            const HeapColor allocCol =
+                (static_cast<HostFuncId>(hostId) == HostFuncId::ReifiedNew && baseRegs[2] != 0u)
+                    ? HeapColor::Owned : HeapColor::Safe;
+            ObjectHeader* obj = heap_.allocObject(targetRt->classIdx, meta.totalSlots, allocCol, &module);
+            if (!obj) { outError = "OutOfMemoryError in newInstanceWith/ReifiedNew"; return false; }
+            if (ctorFnIdx != 0xFFFFu && ctorFnIdx < module.functions.size()) {
+                std::vector<ObjectHeader*> argObjs;
+                for (uint32_t i = 0; i < argc; ++i) argObjs.push_back(asObjPtr(aData[i * argsArr->elemSlots]));
+                auto nCtx = std::make_unique<ExecContext>();
+                nCtx->stack.assign(kWorkerStackSlots, 0u);
+                nCtx->isWorker = true;
+                nCtx->stack[0] = fromObjPtr(obj);
+                uint32_t cursor = 1;
+                std::vector<uint32_t> strSlots;
+                for (uint32_t i = 0; i < argc; ++i) {
+                    ArgBox ab{};
+                    if (argObjs[i]) {
+                        std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                        if (auto it = argBoxes_.find(argObjs[i]); it != argBoxes_.end()) ab = it->second;
+                    }
+                    const std::string& pType = (ctorRm && i < ctorRm->paramIndices.size() && ctorRm->paramIndices[i] < module.reflectParams.size())
+                        ? module.reflectParams[ctorRm->paramIndices[i]].typeName : std::string{};
+                    if (pType == "string" || pType == "string?" || ab.kind == ArgBox::Kind::String) {
+                        StringFrame::storeToSlots(nCtx->stack.data() + cursor, StringFrame::makeFromView(ab.strVal));
+                        strSlots.push_back(cursor);
+                        cursor += ir::kStringSlots;
+                    } else {
+                        nCtx->stack[cursor++] = ab.raw;
+                    }
+                }
+                heap_.enterArena(4096, &nCtx->arena);
+                const size_t ad = heap_.arenaDepth(&nCtx->arena);
+                nCtx->frames[0] = CallFrame{.fn = &module.functions[ctorFnIdx], .fnIdx = ctorFnIdx, .base = 0, .ip = 0, .arenaBaseDepth = ad};
+                nCtx->frameCount = 1;
+                const bool ok = runLoop<false>(module, *nCtx, activeConfig_, activeOutput_);
+                for (uint32_t sOff : strSlots) StringFrame::loadFromSlots(nCtx->stack.data() + sOff).destroy();
+                heap_.exitArena(module, &nCtx->arena);
+                if (!ok) {
+                    outError = nCtx->error.empty() ? "Constructor failed" : nCtx->error;
+                    return false;
+                }
+            }
+            baseRegs[0] = fromObjPtr(obj);
+            return true;
+        }
+        case HostFuncId::MethodInvokeArgs: {
+            ObjectHeader* targetObj = asObjPtr(argRegs[0]);
+            auto* argsArr = reinterpret_cast<ArrayHeader*>(asObjPtr(argRegs[1]));
+            if (!rm) {
+                ObjectHeader* n = allocArgBox(module, ArgBox{.kind = ArgBox::Kind::Null});
+                baseRegs[0] = fromObjPtr(n);
+                return n != nullptr;
+            }
+            std::vector<ObjectHeader*> argObjs;
+            if (argsArr) {
+                const uint64_t* nd = heap_.arrayData(argsArr);
+                argObjs.reserve(argsArr->length);
+                for (uint32_t i = 0; i < argsArr->length; ++i) argObjs.push_back(asObjPtr(nd[i * argsArr->elemSlots]));
+            }
+            ObjectHeader* retArg = nullptr;
+            if (!invokeTargetMethodWithArgs(module, targetObj, targetObj, *rm, rm->funcIdx, false, argObjs, retArg, outError)) {
+                return false;
+            }
+            baseRegs[0] = fromObjPtr(retArg);
             return true;
         }
         case HostFuncId::FieldGetValue: {
@@ -5077,7 +6647,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     activeCtxs_.push_back(&cCtx);
                 }
-                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                const bool ok = runLoop<false>(module, cCtx, activeConfig_, activeOutput_);
                 {
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
@@ -5156,7 +6726,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     activeCtxs_.push_back(&cCtx);
                 }
-                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                const bool ok = runLoop<false>(module, cCtx, activeConfig_, activeOutput_);
                 {
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
@@ -5237,7 +6807,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     activeCtxs_.push_back(&cCtx);
                 }
-                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                const bool ok = runLoop<false>(module, cCtx, activeConfig_, activeOutput_);
                 {
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
@@ -5317,7 +6887,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     activeCtxs_.push_back(&cCtx);
                 }
-                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                const bool ok = runLoop<false>(module, cCtx, activeConfig_, activeOutput_);
                 {
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
@@ -5629,7 +7199,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     activeCtxs_.push_back(&cCtx);
                 }
-                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                const bool ok = runLoop<false>(module, cCtx, activeConfig_, activeOutput_);
                 {
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
@@ -5726,7 +7296,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                         std::lock_guard<std::mutex> lk(activeCtxMutex_);
                         activeCtxs_.push_back(&cCtx);
                     }
-                    const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                    const bool ok = runLoop<false>(module, cCtx, activeConfig_, activeOutput_);
                     {
                         std::lock_guard<std::mutex> lk(activeCtxMutex_);
                         auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
@@ -5799,7 +7369,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     activeCtxs_.push_back(&cCtx);
                 }
-                const bool ok = runLoop<false>(module, cCtx, nullptr, activeOutput_);
+                const bool ok = runLoop<false>(module, cCtx, activeConfig_, activeOutput_);
                 {
                     std::lock_guard<std::mutex> lk(activeCtxMutex_);
                     auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), &cCtx);
@@ -6526,7 +8096,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                                 std::lock_guard<std::mutex> lk(activeCtxMutex_);
                                 activeCtxs_.push_back(wCtx.get());
                             }
-                            (void)runLoop<false>(module, *wCtx, nullptr, activeOutput_);
+                            (void)runLoop<false>(module, *wCtx, activeConfig_, activeOutput_);
                             {
                                 std::lock_guard<std::mutex> lk(activeCtxMutex_);
                                 auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), wCtx.get());
@@ -6536,6 +8106,55 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     } else {
                         fnIdx = matched.fnIdx;
                         if (fnIdx < module.functions.size()) {
+                            bool isCtrlProto = false;
+                            {
+                                std::lock_guard<std::recursive_mutex> plk(protoMutex_);
+                                isCtrlProto = matched.handlerOrController && prototypeHandlers_.contains(matched.handlerOrController);
+                            }
+                            if (isCtrlProto) {
+                                std::vector<uint64_t> rawArgs;
+                                std::vector<uint32_t> strOffs;
+                                for (const auto& bind : matched.binds) {
+                                    if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Context) {
+                                        rawArgs.push_back(fromObjPtr(ctxObj));
+                                    } else if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Path) {
+                                        const std::string_view val = reqWithParams.getParam(bind.name);
+                                        if (bind.isInt) {
+                                            int64_t iv = 0;
+                                            std::from_chars(val.data(), val.data() + val.size(), iv);
+                                            rawArgs.push_back(fromI64(iv));
+                                        } else {
+                                            const size_t base = rawArgs.size();
+                                            rawArgs.resize(base + ir::kStringSlots, 0u);
+                                            StringFrame::storeToSlots(rawArgs.data() + base, StringFrame::makeFromView(val));
+                                            strOffs.push_back(static_cast<uint32_t>(base));
+                                        }
+                                    } else if (bind.kind == ConcurrencyRuntime::HttpRouteEntry::ParamBind::Kind::Body) {
+                                        const size_t base = rawArgs.size();
+                                        rawArgs.resize(base + ir::kStringSlots, 0u);
+                                        StringFrame::storeToSlots(rawArgs.data() + base, StringFrame::makeFromView(reqWithParams.body));
+                                        strOffs.push_back(static_cast<uint32_t>(base));
+                                    }
+                                }
+                                uint32_t rmIdx = UINT32_MAX;
+                                for (uint32_t mi = 0; mi < module.reflectMethods.size(); ++mi) {
+                                    if (module.reflectMethods[mi].funcIdx == fnIdx) { rmIdx = mi; break; }
+                                }
+                                std::vector<uint64_t> retBuf(std::max<size_t>(1, matched.returnsString ? ir::kStringSlots : 1), 0u);
+                                std::string pErr;
+                                const bool pOk = dispatchPrototypeCall(module, matched.handlerOrController, rmIdx,
+                                                                       0xFFFFu, rawArgs.data(), retBuf.data(), pErr);
+                                for (uint32_t sOff : strOffs) StringFrame::loadFromSlots(rawArgs.data() + sOff).destroy();
+                                if (pOk && matched.returnsString && !resp.bodyExplicitlySet) {
+                                    StringFrame retSf = StringFrame::loadFromSlots(retBuf.data());
+                                    resp.body.assign(retSf.view());
+                                    retSf.destroy();
+                                } else if (!pOk) {
+                                    wCtx->ok = false;
+                                    resp.statusCode = 500;
+                                    resp.body = pErr;
+                                }
+                            } else {
                             wCtx->stack[0] = fromObjPtr(matched.handlerOrController);
                             uint32_t regOff = 1;
                             std::vector<uint32_t> strParamSlots;
@@ -6567,7 +8186,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                                 std::lock_guard<std::mutex> lk(activeCtxMutex_);
                                 activeCtxs_.push_back(wCtx.get());
                             }
-                            const bool hOk = runLoop<false>(module, *wCtx, nullptr, activeOutput_);
+                            const bool hOk = runLoop<false>(module, *wCtx, activeConfig_, activeOutput_);
                             {
                                 std::lock_guard<std::mutex> lk(activeCtxMutex_);
                                 auto it = std::find(activeCtxs_.begin(), activeCtxs_.end(), wCtx.get());
@@ -6583,6 +8202,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                             for (const uint32_t sOff : strParamSlots) {
                                 StringFrame psf = StringFrame::loadFromSlots(&wCtx->stack[sOff]);
                                 psf.destroy();
+                            }
                             }
                         }
                     }
@@ -9011,6 +10631,12 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             StringFrame extSf = StringFrame::loadFromSlots(baseRegs + kStringSlots * 3);
             std::string op(opSf.view()), archPath(archSf.view()), tgtPath(tgtSf.view()), extra(extSf.view());
             opSf.destroy(); archSf.destroy(); tgtSf.destroy(); extSf.destroy();
+            auto isSafeCliArg = [](const std::string& s) noexcept -> bool {
+                return s.empty() || s.front() != '-';
+            };
+            if (!isSafeCliArg(archPath) || !isSafeCliArg(tgtPath) || !isSafeCliArg(extra)) {
+                return makeStrArr({"-1", "", "Archive path arguments cannot start with '-'"});
+            }
 #ifndef _WIN32
             std::vector<std::string> argv;
             if (op == "zip_create") {
@@ -9296,12 +10922,15 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             auto it = farHandles_.find(h);
             if (it == farHandles_.end()) { baseRegs[0] = 0u; return true; }
             std::error_code ec;
+            std::filesystem::create_directories(dest, ec);
             const std::filesystem::path base = std::filesystem::weakly_canonical(dest, ec);
-            if (ec) { std::filesystem::create_directories(dest, ec); }
-            const std::filesystem::path root = std::filesystem::path(dest);
-            std::filesystem::create_directories(root, ec);
+            if (ec) { baseRegs[0] = 0u; return true; }
             bool ok = true;
             for (const auto& e : it->second.entries) {
+                if (e.path.empty() || e.path.find('\\') != std::string::npos ||
+                    (e.path.size() >= 2 && e.path[1] == ':')) {
+                    ok = false; break;
+                }
                 const std::filesystem::path rel(e.path);
                 if (rel.is_absolute()) { ok = false; break; }
                 bool bad = false;
@@ -9309,7 +10938,10 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                     if (part == "..") { bad = true; break; }
                 }
                 if (bad) { ok = false; break; }
-                const std::filesystem::path full = root / rel;
+                const std::filesystem::path full = std::filesystem::weakly_canonical(base / rel, ec);
+                if (ec) { ok = false; break; }
+                auto [bit, fit] = std::mismatch(base.begin(), base.end(), full.begin(), full.end());
+                if (bit != base.end()) { ok = false; break; }
                 if (full.has_parent_path()) std::filesystem::create_directories(full.parent_path(), ec);
                 std::ofstream out(full, std::ios::binary);
                 if (!out) { ok = false; break; }
@@ -9342,6 +10974,11 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             std::string derr;
             auto modOpt = ir::FbcSerializer::deserialize(fbcEntry->data, &derr);
             if (!modOpt) return makeEmpty();
+            std::string valErr;
+            if (!validateModule(*modOpt, valErr)) {
+                outError = "Invalid plugin bytecode: " + valErr;
+                return false;
+            }
             std::vector<std::string> loadedClasses;
             std::string linkErr;
             if (!linkDynamicModule(module, *modOpt, loadedClasses, linkErr)) {

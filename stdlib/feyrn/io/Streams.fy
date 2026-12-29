@@ -1,6 +1,7 @@
 namespace feyrn.io;
 
 /// Polymorphic text input source (files, in-memory buffers, stdin, etc.).
+*no-gc
 public contract InputChannel {
     contract this public Closeable;
 
@@ -10,6 +11,7 @@ public contract InputChannel {
 }
 
 /// Polymorphic text output destination (files, in-memory buffers, stdout, etc.).
+*no-gc
 public contract OutputChannel {
     contract this public Closeable, Flushable;
 
@@ -19,6 +21,7 @@ public contract OutputChannel {
 }
 
 /// In-memory `InputChannel` backed by a `string` buffer.
+*no-gc
 public class TextBufferIn {
     contract this public InputChannel;
 
@@ -44,6 +47,7 @@ public class TextBufferIn {
 }
 
 /// In-memory `OutputChannel` that captures all written text for inspection or testing.
+*no-gc
 public class TextBufferOut {
     contract this public OutputChannel;
 
@@ -64,6 +68,7 @@ public class TextBufferOut {
 }
 
 /// `InputChannel` that reads UTF-8 text from a file path or `File`.
+*no-gc
 public class FileInput {
     contract this public InputChannel;
 
@@ -97,6 +102,7 @@ public class FileInput {
 
 /// `OutputChannel` that writes UTF-8 text to a file path or `File`.
 /// When `append` is `false`, only the first write truncates the file; subsequent writes append seamlessly.
+*no-gc
 public class FileOutput {
     contract this public OutputChannel;
 
@@ -139,6 +145,7 @@ public class FileOutput {
 }
 
 /// `InputChannel` backed by standard input (`stdin`).
+*no-gc
 public class StdInput {
     contract this public InputChannel;
 
@@ -156,6 +163,7 @@ public class StdInput {
 }
 
 /// `OutputChannel` backed by standard output (`stdout`).
+*no-gc
 public class StdOutput {
     contract this public OutputChannel;
 
@@ -171,12 +179,14 @@ public class StdOutput {
 }
 
 /// Convenience accessors for standard I/O channels (`StdIO.input`, `StdIO.output`).
+*no-gc
 public class StdIO {
     public class-manage input (StdInput) => new StdInput;
     public class-manage output (StdOutput) => new StdOutput;
 }
 
 /// High-level `Console`-style writer targeting any `OutputChannel`, `File`, or file path.
+*no-gc
 public class StreamWriter {
     contract this public Closeable, Flushable;
 

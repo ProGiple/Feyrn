@@ -91,6 +91,7 @@ private:
         uint32_t base = 0;
         size_t ip = 0;
         size_t arenaBaseDepth = 0;
+        ObjectHeader* activeSelfProxy = nullptr;
     };
 
     struct ExecContext {
@@ -146,18 +147,67 @@ private:
                                std::string& outError,
                                ObjectHeader** outException = nullptr);
 
+    struct ArgBox {
+        enum class Kind : uint8_t { Null, Int, Double, Bool, String, Object, ClassHandle };
+        Kind kind = Kind::Null;
+        uint64_t raw = 0;
+        std::string strVal{};
+        uint32_t typeIdx = 0;
+    };
+
+    struct MethodCallBox {
+        ObjectHeader* proxyObj = nullptr;
+        ObjectHeader* targetObj = nullptr;
+        uint32_t reflectMethodIdx = 0;
+        uint16_t vslot = 0xFFFFu;
+        uint16_t targetFnIdx = 0xFFFFu;
+        bool selfIntercept = false;
+        std::vector<ObjectHeader*> argObjs{};
+    };
+
     struct PrototypeEntry {
         ObjectHeader* handlerObj = nullptr;
+        ObjectHeader* targetObj = nullptr;
         uint32_t targetTypeIdx = 0; // 1-based reflectTypes index
         uint16_t invokeFnIdx = 0xFFFFu;
+        bool selfIntercept = false;
     };
+
+    ObjectHeader* allocArgBox(const ir::BytecodeModule& module, ArgBox box);
+    bool invokeTargetMethodWithArgs(ir::BytecodeModule& module,
+                                    ObjectHeader* proxyObj,
+                                    ObjectHeader* targetObj,
+                                    const ir::ReflectMethodEntry& rm,
+                                    uint16_t targetFnIdx,
+                                    bool selfIntercept,
+                                    const std::vector<ObjectHeader*>& argObjs,
+                                    ObjectHeader*& outArgObj,
+                                    std::string& outError,
+                                    ObjectHeader** outException = nullptr);
+    bool dispatchPrototypeCall(ir::BytecodeModule& module,
+                               ObjectHeader* proxyObj,
+                               uint32_t reflectMethodIdx,
+                               uint16_t vslot,
+                               const uint64_t* rawArgRegs,
+                               uint64_t* outRetRegs,
+                               std::string& outError,
+                               ObjectHeader** outException = nullptr);
+    void runObjectDestroyWrapper(ir::BytecodeModule& module, ObjectHeader* obj, uint16_t destroyFnIdx);
+    uint16_t resolvePrototypeInvokeFn(const ir::BytecodeModule& module, ObjectHeader* handlerObj) const noexcept;
+    const ir::ReflectMethodEntry* findReflectMethodForVslot(const ir::BytecodeModule& module,
+                                                            uint32_t targetTypeIdx1Based,
+                                                            uint16_t vslot,
+                                                            uint32_t* outIdx = nullptr) const noexcept;
 
     ExecContext mainCtx_{};
     std::vector<uint64_t> globals_;
     VmHeap heap_;
     HostCallHandler hostHandler_{};
     std::vector<ir::ReflectTypeEntry> dynReflectTypes_{};
+    mutable std::recursive_mutex protoMutex_{};
     std::unordered_map<ObjectHeader*, PrototypeEntry> prototypeHandlers_{};
+    std::unordered_map<ObjectHeader*, ArgBox> argBoxes_{};
+    std::unordered_map<ObjectHeader*, MethodCallBox> methodCallBoxes_{};
     std::unique_ptr<ConcurrencyRuntime> rt_{};
     std::unordered_map<std::string, void*> dlHandles_{};
     std::unordered_map<int64_t, core::FarArchive> farHandles_{};

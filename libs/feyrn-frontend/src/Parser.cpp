@@ -1742,6 +1742,7 @@ std::vector<WhenBranch> Parser::parseWhenBranches() {
     }
 
     while (!check(TokenKind::RBrace) && !isAtEnd()) {
+        const uint32_t beforeIter = current_;
         const core::Span brStart = peek().span;
         WhenBranch br;
 
@@ -1793,6 +1794,10 @@ std::vector<WhenBranch> Parser::parseWhenBranches() {
 
         br.span = mergeSpan(brStart, previous().span);
         branches.push_back(std::move(br));
+        if (current_ == beforeIter && !isAtEnd()) {
+            synchronize();
+            if (current_ == beforeIter && !isAtEnd()) advance();
+        }
     }
 
     expect(TokenKind::RBrace, "Expected '}' after 'when' branches");
@@ -2564,7 +2569,8 @@ ExprPtr Parser::parseInfix(ExprPtr left, Precedence prec) {
                             }
                             return callExpr;
                         }
-                        return makeExpr(mergeSpan(left->span, endSpan), CallExpr{
+                        const core::Span leftSpan = left->span;
+                        return makeExpr(mergeSpan(leftSpan, endSpan), CallExpr{
                             .callee = std::move(left),
                             .genericArgs = std::move(gArgs),
                             .args = {},
@@ -2796,6 +2802,7 @@ ExprPtr Parser::parseBuiltinOp(const Token& nameTok) {
     if (!check(TokenKind::RParen) && !isAtEnd()) {
         if (nameTok.lexeme == "classOf") {
             const uint32_t savedPos = current_;
+            const bool savedPendingGreater = pendingGreater_;
             const size_t savedErrCount = errors_.size();
             TypeRef tr = parseTypeRef(true);
             if (errors_.size() == savedErrCount && check(TokenKind::RParen)) {
@@ -2803,6 +2810,7 @@ ExprPtr Parser::parseBuiltinOp(const Token& nameTok) {
                 targetType = std::move(tr);
             } else {
                 current_ = savedPos;
+                pendingGreater_ = savedPendingGreater;
                 errors_.resize(savedErrCount);
                 argExpr = parseExpression();
             }

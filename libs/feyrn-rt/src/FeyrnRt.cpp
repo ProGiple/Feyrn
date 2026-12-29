@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <locale>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -19,9 +20,15 @@ fy_rt_output_fn g_outputSink = nullptr;
 void* g_outputUserData = nullptr;
 
 void emitLine(const char* line) {
-    std::lock_guard<std::mutex> lk(g_rtOutMutex);
-    if (g_outputSink) {
-        g_outputSink(line ? line : "", g_outputUserData);
+    fy_rt_output_fn sink = nullptr;
+    void* ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_rtOutMutex);
+        sink = g_outputSink;
+        ud = g_outputUserData;
+    }
+    if (sink) {
+        sink(line ? line : "", ud);
     } else {
         std::puts(line ? line : "");
         std::fflush(stdout);
@@ -46,6 +53,7 @@ void fy_rt_print_i64(int64_t value) {
 
 void fy_rt_print_f64(double value) {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << value;
     const std::string s = oss.str();
     emitLine(s.c_str());

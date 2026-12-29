@@ -3361,14 +3361,14 @@ class Account {
 
 class ReflectApp {
     main {
-        ci: Class = classOf(int);
-        cs: Class = classOf(string);
-        cb: Class = classOf(bool);
+        ci: Class<any> = classOf(int);
+        cs: Class<any> = classOf(string);
+        cb: Class<any> = classOf(bool);
         Console.log <- ci.name + ":" + ci.isPrimitive + ":" + ci.sizeOf;
         Console.log <- cs.name + ":" + cs.isPrimitive + ":" + cs.sizeOf;
         Console.log <- cb.name + ":" + cb.isPrimitive + ":" + cb.sizeOf;
 
-        ca: Class = classOf(Account);
+        ca: Class<any> = classOf(Account);
         Console.log <- ca.fqn + ":" + ca.isNoGc + ":" + (ca.access == Access.PUBLIC);
         Console.log <- (ca.hasMark <- classOf(Info));
 
@@ -3407,16 +3407,16 @@ class Conn {
 
 class CombinatorApp {
     main {
-        ci: Class = classOf(int);
-        cNull: Class = ci.nullable;
-        cArr: Class = ci.array;
-        cExc: Class = ci.exceptional;
-        cEx: Class = classOf(Conn).exact;
-        cUnion: Class = ci.or <- classOf(string);
-        cPh: Class = classOf(Conn).atPhase <- ["Open"];
-        cTup: Class = Types.tuple <- ci, classOf(bool);
-        cBit: Class = Types.bit <- 5;
-        cSbit: Class = Types.sbit <- 12;
+        ci: Class<any> = classOf(int);
+        cNull: Class<any> = ci.nullable;
+        cArr: Class<any> = ci.array;
+        cExc: Class<any> = ci.exceptional;
+        cEx: Class<any> = classOf(Conn).exact;
+        cUnion: Class<any> = ci.or <- classOf(string);
+        cPh: Class<any> = classOf(Conn).atPhase <- ["Open"];
+        cTup: Class<any> = Types.tuple <- ci, classOf(bool);
+        cBit: Class<any> = Types.bit <- 5;
+        cSbit: Class<any> = Types.sbit <- 12;
 
         Console.log <- cNull.isNullable + ":" + (cNull.innerType?equals <- ci ?? false);
         Console.log <- cArr.isArray + ":" + cExc.isExceptional + ":" + cEx.isExact;
@@ -3775,7 +3775,7 @@ class PolyReflectApp {
     }
 
     main {
-        c: Class = classOf(Sample);
+        c: Class<any> = classOf(Sample);
         Console.log <- (describe <- c);
         fOpt: RuntimeField? = c.getField <- "x";
         if fOpt as RuntimeField rf { Console.log <- (describe <- rf); }
@@ -3934,7 +3934,7 @@ class HandleArgDemo {
     }
 
     main {
-        c: Class = classOf(Item);
+        c: Class<any> = classOf(Item);
         Console.log <- describe <- c;
         f: RuntimeField? = c.getField <- "price";
         if f != null {
@@ -4375,7 +4375,7 @@ class TargetObj {}
 
 class RetentionApp {
     main {
-        c: Class = classOf(TargetObj);
+        c: Class<any> = classOf(TargetObj);
         Console.log <- (c.hasMark <- classOf(RtTag));
         Console.log <- (c.hasMark <- classOf(CompileTag));
 
@@ -4409,7 +4409,7 @@ public mark-processor SecondRtProc {
 public mark-processor FirstRtProc {
     runtimeExecute {
         -arg m: TraceRt;
-        -arg cls: Class;
+        -arg cls: Class<any>;
         Console.log <- "p1:class:" + cls.name + ":" + m.tag;
     }
 
@@ -4470,7 +4470,7 @@ public mark PlainMark {
 public mark-processor BadRtProc {
     runtimeExecute {
         -arg m: PlainMark;
-        -arg cls: Class;
+        -arg cls: Class<any>;
     }
 }
 
@@ -4516,7 +4516,7 @@ class EchoCmd {
 
 class RegistryApp {
     main {
-        cmds: Class[] = Types.classesWithMark <- classOf(Command);
+        cmds: Class<any>[] = Types.classesWithMark <- classOf(Command);
         Console.log <- cmds.len;
         for c in cmds {
             if (c.getMark <- classOf(Command)) as Command cmd {
@@ -4526,18 +4526,22 @@ class RegistryApp {
                 }
             }
         }
-        pCls: Class = classOf(PingCmd);
+        pCls: Class<any> = classOf(PingCmd);
         Console.log <- (pCls.fieldsWithMark <- classOf(Flag)).len;
         Console.log <- (pCls.methodsWithMark <- classOf(Flag)).len;
     }
 }
 )fy", "RegistryApp::main", {"2", "ping=pong:3", "echo=echo-ok", "1", "1"});
 
-    t.expectSema("166. Sema 6.3a: Class.newInstance without explicit nullable target type is rejected", R"fy(
+    t.expectSema("166. Sema 6.3a: untyped Class<any>.newInstance without explicit nullable target type is rejected", R"fy(
+import feyrn.core.Reflect;
 class Box {}
 class App {
     main {
-        x = classOf(Box).newInstance;
+        c: Class<any>? = Types.forName <- "Box";
+        if c != null {
+            x = c.newInstance;
+        }
     }
 }
 )fy", true);
@@ -8075,7 +8079,7 @@ import feyrn.core.Mark;
 public mark Tag { field b: string = "B"; }
 public class LibBHelper {
     public class-manage readB (string) {
-        -arg c: Class;
+        -arg c: Class<any>;
         m: Mark? = c.getMark <- classOf(Tag);
         if m as Tag t { return t.b; }
         return "NONE";
@@ -8791,7 +8795,7 @@ class Server {
         mod: LoadedModule? = PluginLoader.loadFar <- "build/test_papi_plugin.far";
         if mod != null {
             Console.log <- mod.name;
-            cls: Class? = mod.findClass <- "myplugin.PlayerExpansion";
+            cls: Class<any>? = mod.findClass <- "myplugin.PlayerExpansion";
             if cls == null => cls = mod.findClass <- "PlayerExpansion";
             if cls != null {
                 inst: PlaceholderExpansion? = cls.newInstance;
@@ -12539,6 +12543,674 @@ class Base {
 class Child {
     extend this public Base;
     chain field alias = Base.secret;
+}
+)fy", true);
+
+    // ------------------------------------------------------------------
+    // Redesigned Prototype<T>, Arg, MethodCall, selfIntercept & Reified T
+    // ------------------------------------------------------------------
+    t.expectVmOutput("Prototype: wrap concrete class + unified Arg + invoke + invokeWith + as/classOf", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Greeter {
+    public greet (string) {
+        -arg name: string;
+        return "Hello, $[name]!";
+    }
+    public add (int) {
+        -arg a: int;
+        -arg b: int;
+        return a + b;
+    }
+}
+
+class App {
+    main {
+        raw = new Greeter;
+        g = Prototype.wrap <- raw, [call] => {
+            Console.log <- "call:$[call.method.name]:$[call.argCount]";
+            if call.method.name == "add" {
+                a0 = call.arg <- 0;
+                if a0 != null {
+                    return call.invokeWith <- [(Arg.of <- (a0.asInt + 10)), (Arg.of <- 5)];
+                }
+            }
+            return call.invoke;
+        };
+        Console.log <- g.greet <- "Feyrn";
+        Console.log <- g.add <- 1, 2;
+        Console.log <- (g as Greeter).greet <- "Ok";
+        Console.log <- Prototype.isPrototype <- g;
+        Console.log <- Prototype.isPrototype <- raw;
+        Console.log <- classOf(g).equals <- classOf(Greeter);
+    }
+}
+)fy", "App::main", {"call:greet:1", "Hello, Feyrn!", "call:add:2", "16", "call:greet:1", "Hello, Ok!", "true", "false", "true"});
+
+    t.expectVmOutput("Prototype: blank contract proxy via Prototype.of<Contract>", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+contract Echo {
+    embody say (string) {
+        -arg msg: string;
+    }
+}
+
+class App {
+    main {
+        e = Prototype.of<Echo> <- [call] => {
+            a0 = call.arg <- 0;
+            if a0 != null {
+                return "proto:$[a0.asString]";
+            }
+            return "empty";
+        };
+        Console.log <- e.say <- "hi";
+        Console.log <- Prototype.isPrototype <- e;
+    }
+}
+)fy", "App::main", {"proto:hi", "true"});
+
+    t.expectVmOutput("Prototype: class-based extend this public Prototype<T> + Prototype.of(obj, classOf)", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Calc {
+    public doubleIt (int) {
+        -arg x: int;
+        return x * 2;
+    }
+}
+
+class LogProto {
+    extend this public Prototype<Calc>;
+
+    public override onCallMethod (any?) {
+        -arg call: MethodCall;
+        Console.log <- "log:$[call.method.name]";
+        return call.invoke;
+    }
+}
+
+class App {
+    main {
+        c = Prototype.of <- new Calc, classOf(LogProto);
+        Console.log <- c.doubleIt <- 7;
+    }
+}
+)fy", "App::main", {"log:doubleIt", "14"});
+
+    t.expectVmOutput("Prototype: chained wrap + unwrap + unwrapAll", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Ping {
+    public ping (string) => "pong";
+}
+
+class App {
+    main {
+        base = new Ping;
+        p1 = Prototype.wrap <- base, [call] => {
+            Console.log <- "p1";
+            return call.invoke;
+        };
+        p2 = Prototype.wrap <- p1, [call] => {
+            Console.log <- "p2";
+            return call.invoke;
+        };
+        Console.log <- p2.ping;
+        u1 = Prototype.unwrap <- p2;
+        uAll = Prototype.unwrapAll <- p2;
+        Console.log <- Prototype.isPrototype <- u1;
+        Console.log <- Prototype.isPrototype <- uAll;
+    }
+}
+)fy", "App::main", {"p2", "p1", "pong", "true", "false"});
+
+    t.expectVmOutput("Prototype: wrapDeep selfIntercept intercepts public this calls, skips private", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Worker {
+    public outer (string) {
+        return "$[this.inner]:$[this.priv]";
+    }
+    public inner (string) => "in";
+    private priv (string) => "pr";
+}
+
+class App {
+    main {
+        w = Prototype.wrapDeep <- new Worker, [call] => {
+            Console.log <- "hit:$[call.method.name]";
+            return call.invoke;
+        };
+        Console.log <- w.outer;
+    }
+}
+)fy", "App::main", {"hit:outer", "hit:inner", "in:pr"});
+
+    t.expectSema("Prototype: reject primitive target type int", R"fy(
+import feyrn.core.Reflect;
+class App {
+    main {
+        x = Prototype.of<int> <- [call] => 1;
+    }
+}
+)fy", true);
+
+    t.expectVmError("Prototype: strict TypeError on wrong handler return type", R"fy(
+import feyrn.core.Reflect;
+class NumSvc {
+    public getNum (int) => 1;
+}
+class App {
+    main {
+        s = Prototype.of<NumSvc> <- [call] => "not-an-int";
+        v = s.getNum;
+    }
+}
+)fy", "App::main", "TypeError");
+
+    t.expectVmError("Prototype: AbstractMethodError on call.invoke for abstract contract method", R"fy(
+import feyrn.core.Reflect;
+contract AbstractSvc {
+    embody run (int);
+}
+class App {
+    main {
+        s = Prototype.of<AbstractSvc> <- [call] => call.invoke;
+        v = s.run;
+    }
+}
+)fy", "App::main", "AbstractMethodError");
+
+    t.expectVmOutput("Reified generic: new T + classOf(T) + Class reflection ctor helpers", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Box {
+    public field label: string = "default";
+    public constructor {}
+    public constructor {
+        -arg label: string;
+        this.label = label;
+    }
+}
+
+class Factory {
+    public build<T> (T) {
+        return new T;
+    }
+    public typeName<T> (string) {
+        return classOf(T).name;
+    }
+}
+
+class App {
+    main {
+        f = new Factory;
+        b = f.build<Box>;
+        Console.log <- b.label;
+        Console.log <- f.typeName<Box>;
+        cls = classOf(Box);
+        Console.log <- cls.hasDefaultConstructor;
+        ctor = cls.getConstructor <- [classOf(string)];
+        Console.log <- ctor != null;
+        b2 = cls.newInstanceWith <- [Arg.of <- "custom"];
+        if b2 as Box {
+            Console.log <- b2.label;
+        }
+    }
+}
+)fy", "App::main", {"default", "Box", "true", "true", "custom"});
+
+    t.expectVmOutput("Prototype: TestController with private constructor + HttpServer + HttpClient (*no-gc scoped)", R"fy(
+import feyrn.net.http.*;
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+*controller <- "/api"
+class TestController {
+    private constructor {}
+
+    *get <- "/hello/:name"
+    hello (string) {
+        *path <- "name"
+        -arg name: string;
+        return "Hello, $[name]!";
+    }
+
+    public class-manage build (TestController) {
+        return Prototype.of<TestController> <- [call] => {
+            Console.log <- "method $[call.method.name] use!";
+            return call.invoke;
+        };
+    }
+}
+
+*no-gc
+class App {
+    main {
+        srv: HttpServer = new HttpServer <- 18091, "127.0.0.1";
+        ctrl = TestController.build;
+        srv.registerController <- ctrl;
+        defer always srv.stop;
+        srv.listen;
+
+        client = new HttpClient;
+        resp: HttpResponse~ = client.get <- "http://127.0.0.1:18091/api/hello/Feyrn";
+        Console.log <- resp.body;
+        delete client;
+        delete srv;
+    }
+}
+)fy", "App::main", {"method hello use!", "Hello, Feyrn!"});
+
+    t.expectVmOutput("Prototype: wrapper + target destructors, fields, proto as MyProto, copy, try-catch, GC", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Resource {
+    public field x: int = 10;
+    public constructor {}
+    public getX (int) => this.x;
+    public boom (int~) {
+        ex: IllegalStateException = new IllegalStateException <- "proto-boom";
+        ex.throw;
+    }
+    destructor {
+        Console.log <- "dtor:Resource";
+    }
+}
+
+class WrapperProto {
+    extend this public Prototype<Resource>;
+    public field calls: int = 0;
+
+    public override onCallMethod (any?) {
+        -arg call: MethodCall;
+        this.calls += 1;
+        return call.invoke;
+    }
+
+    public getCalls (int) => this.calls;
+
+    destructor {
+        Console.log <- "dtor:WrapperProto";
+    }
+}
+
+*no-gc
+class App {
+    main {
+        r = new Resource;
+        p = Prototype.of <- r, classOf(WrapperProto);
+        p.x = 42;
+        Console.log <- p.getX;
+        Console.log <- r.x;
+
+        w = p as WrapperProto;
+        Console.log <- w.getCalls;
+
+        err: Exception? = null;
+        try err {
+            res: int~ = p.boom;
+            if res.hasException { res.suppress; }
+        } else {
+            Console.log <- "caught";
+        }
+
+        delete p;
+    }
+}
+)fy", "App::main", {"42", "42", "1", "caught", "dtor:WrapperProto", "dtor:Resource"});
+
+    t.expectVmOutput("Prototype: copy preserves interception + weak GC collects dead prototypes", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Svc {
+    public val (int) => 7;
+}
+
+class App {
+    main {
+        s = Prototype.wrap <- new Svc, [call] => {
+            Console.log <- "hit";
+            return call.invoke;
+        };
+        c = copy s;
+        Console.log <- c.val;
+
+        for i in 0 ..< 100 {
+            tmp = Prototype.wrap <- new Svc, [call] => call.invoke;
+            _ = tmp.val;
+        }
+        Feyrn.gc;
+        Console.log <- "gc-ok";
+    }
+}
+)fy", "App::main", {"hit", "7", "gc-ok"});
+
+    t.expectVmOutput("Reflect: Java-21 parity APIs (destructor, isAssignableFrom, isInstance, enumConstants, permittedSubclasses, declared*, getArg/setArg, ReflectArray)", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+enum Color { RED; GREEN; }
+sealed class Base {}
+class Sub {
+    parent this public Base;
+    public field count: int = 5;
+    public constructor {}
+    destructor {}
+}
+
+class App {
+    main {
+        cSub = classOf(Sub);
+        cBase = classOf(Base);
+        Console.log <- cSub.hasDestructor;
+        Console.log <- cSub.destructorMethod != null;
+        Console.log <- cBase.isAssignableFrom <- cSub;
+        s = new Sub;
+        Console.log <- cBase.isInstance <- s;
+        Console.log <- (classOf(Color).enumConstants).len;
+        Console.log <- (cBase.permittedSubclasses).len;
+        Console.log <- (cSub.declaredFields).len;
+        Console.log <- (cSub.declaredConstructors).len;
+
+        f = cSub.getField <- "count";
+        if f != null {
+            Console.log <- (f.getArg <- s).asInt;
+            f.setArg <- s, (Arg.of <- 99);
+            Console.log <- s.count;
+        }
+
+        arr = ReflectArray.newArray <- classOf(string), 2;
+        Console.log <- ReflectArray.length <- arr;
+        ReflectArray.set <- arr, 0, (Arg.of <- "alpha");
+        Console.log <- (ReflectArray.get <- arr, 0).asString;
+    }
+}
+)fy", "App::main", {"true", "true", "true", "true", "2", "1", "1", "1", "5", "99", "2", "alpha"});
+
+    // Forward declaration order + implicit `new Alias` + transitive generic-to-generic forwarding (T != I)
+    t.expectVmOutput("Reified generic: forward order + implicit new Alias + transitive testUse2<I> -> testUse1<I>", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Alias<V> {
+    public field tag: string = "alias-ok";
+    public constructor {}
+}
+
+class Widget {
+    public field name: string = "widget-ok";
+    public constructor {}
+}
+
+class App {
+    main {
+        w = make2<Widget>;
+        Console.log <- w.name;
+        a = testUse2<Widget>;
+        Console.log <- a.tag;
+    }
+
+    make1<T> (T) {
+        return new T;
+    }
+
+    make2<I> (I) {
+        return make1<I>;
+    }
+
+    testUse1<T> (Alias<T>) {
+        return new Alias;
+    }
+
+    testUse2<I> (Alias<I>) {
+        return testUse1<I>;
+    }
+}
+)fy", "App::main", {"widget-ok", "alias-ok"});
+
+    t.expectSema("Reified generic negative: reject missing 0-arg constructor on call site", R"fy(
+class NeedsArg {
+    public field x: int;
+    public constructor { -arg x: int; this.x = x; }
+}
+class App {
+    main {
+        _ = build<NeedsArg>;
+    }
+    build<T> (T) {
+        return new T;
+    }
+}
+)fy", true);
+
+    t.expectSema("Reified generic negative: reject private constructor on call site", R"fy(
+class Secret {
+    private constructor {}
+}
+class App {
+    main {
+        _ = build<Secret>;
+    }
+    build<T> (T) {
+        return new T;
+    }
+}
+)fy", true);
+
+    t.expectSema("Override negative: reject override adding generic parameter", R"fy(
+class Base {
+    public foo (int) => 1;
+}
+class Child {
+    parent this public Base;
+    public override foo<T> (int) => 2;
+}
+)fy", true);
+
+    t.expectVmOutput("Class<T>: typed classOf, newInstanceWith, allocateInstance, ReflectArray.newArray, covariance", R"fy(
+import feyrn.core.Console;
+import feyrn.core.Reflect;
+
+class Item {
+    public field label: string = "init";
+    public constructor {}
+    public constructor {
+        -arg label: string;
+        this.label = label;
+    }
+}
+
+class App {
+    takeAny (string) {
+        -arg c: Class<any>;
+        return c.name;
+    }
+    main {
+        cls = classOf(Item);
+        it = cls.newInstanceWith <- [(Arg.of <- "typed")];
+        if it != null {
+            Console.log <- it.label;
+        }
+
+        alloc = cls.allocateInstance;
+        Console.log <- alloc != null;
+
+        arr = ReflectArray.newArray <- classOf(string), 2;
+        arr[0] = "ok";
+        Console.log <- arr[0];
+
+        Console.log <- takeAny <- cls;
+        list: Class<any>[] = [classOf(int), classOf(string)];
+        Console.log <- list.len;
+    }
+}
+)fy", "App::main", {"typed", "true", "ok", "Item", "2"});
+
+    // Generic constraints: mutual (extend T public U;), F-bounded, parent vs contract kind, multiple intersection, transitive
+    t.expectVmOutput("Constraints: mutual extend T public U + valid Dog/Animal + multiple bounds", R"fy(
+import feyrn.core.Console;
+
+class Animal {
+    public speak (string) => "sound";
+}
+contract Named {
+    embody label (string);
+}
+class Dog {
+    parent this public Animal;
+    contract this public Named;
+    public override speak (string) => "woof";
+    public override label (string) => "rex";
+}
+
+class Pair<T, U> {
+    extend T public U;
+    public field first: T;
+    public field second: U;
+    public constructor {
+        -arg first: T;
+        -arg second: U;
+        this.first = first;
+        this.second = second;
+    }
+}
+
+class App {
+    describe<T> (string) {
+        -arg x: T;
+        parent T public Animal;
+        contract T public Named;
+        return "$[x.label]:$[x.speak]";
+    }
+    passThrough<I> (string) {
+        -arg d: I;
+        parent I public Dog;
+        return describe<I> <- d;
+    }
+    main {
+        d = new Dog;
+        a = new Animal;
+        p = new Pair<Dog, Animal> <- d, a;
+        Console.log <- p.first.speak;
+        Console.log <- p.second.speak;
+        Console.log <- describe<Dog> <- d;
+        Console.log <- passThrough<Dog> <- d;
+    }
+}
+)fy", "App::main", {"woof", "sound", "rex:woof", "rex:woof"});
+
+    t.expectSema("Constraints negative: mutual extend T public U rejects unrelated types", R"fy(
+class Animal {}
+class Dog { parent this public Animal; }
+class Cat { parent this public Animal; }
+class Pair<T, U> {
+    extend T public U;
+}
+class App {
+    main {
+        p = new Pair<Cat, Dog>;
+    }
+}
+)fy", true);
+
+    t.expectSema("Constraints negative: parent T rejects contract", R"fy(
+contract Runnable { embody run (none); }
+class App {
+    go<T> (int) {
+        parent T public Runnable;
+        return 1;
+    }
+    main {
+        x = go<Runnable>;
+    }
+}
+)fy", true);
+
+    t.expectSema("Constraints negative: contract T rejects class", R"fy(
+class Animal {}
+class App {
+    go<T> (int) {
+        contract T public Animal;
+        return 1;
+    }
+    main {
+        x = go<Animal>;
+    }
+}
+)fy", true);
+
+    t.expectSema("Constraints negative: F-bounded Comparable<T> rejects non-comparable", R"fy(
+contract Comparable<S> {
+    embody cmp (int) { -arg other: S; }
+}
+class Plain {}
+class App {
+    check<T> (int) {
+        contract T public Comparable<T>;
+        return 1;
+    }
+    main {
+        x = check<Plain>;
+    }
+}
+)fy", true);
+
+    // Security & soundness regressions from full-codebase audit
+    t.expectSema("Audit regression: standalone prefix 'as int' rejected without segfault", R"fy(
+class App {
+    main {
+        x = as int;
+    }
+}
+)fy", true);
+
+    t.expectParseError("Audit regression: malformed 'when x { ) }' fails cleanly without infinite loop", R"fy(
+class App {
+    main {
+        x = 1;
+        when x { ) }
+    }
+}
+)fy");
+
+    t.expectSema("Audit regression: null-safe call with args returns nullable, rejected by int!", R"fy(
+class Calc {
+    public inc (int) { -arg n: int; return n + 1; }
+}
+class App {
+    main {
+        c: Calc? = null;
+        r: int! = c?inc <- 1;
+    }
+}
+)fy", true);
+
+    t.expectSema("Audit regression: '(lockedVar) = 5' rejected by lock", R"fy(
+class App {
+    main {
+        lock x = 1;
+        (x) = 5;
+    }
+}
+)fy", true);
+
+    t.expectSema("Audit regression: 'y! = nullableVar' rejected", R"fy(
+class App {
+    main {
+        a: string? = null;
+        b! = a;
+    }
 }
 )fy", true);
 

@@ -22,6 +22,7 @@ void fy_rt_trap_div0(void);
 void fy_rt_trap_stack_overflow(void);
 
 int32_t fy_rt_exec_fbc(const uint8_t* fbc_bytes, size_t fbc_len, const char* entry_name);
+int32_t fy_rt_exec_fbc_args(const uint8_t* fbc_bytes, size_t fbc_len, const char* entry_name, int argc, char** argv);
 
 #ifdef __cplusplus
 }

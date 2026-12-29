@@ -120,9 +120,13 @@ private:
                         decodeC(nextInst) == litReg && decodeB(nextInst) != litReg) {
                         bool litDead = (decodeA(nextInst) == litReg);
                         if (!litDead && i + 2 < n && !isTarget[i + 2]) {
-                            const OpCode n2 = decodeOp(fn.code[i + 2]);
-                            if (n2 == OpCode::Ret || n2 == OpCode::Jmp) litDead = true;
-                            else if ((n2 == OpCode::JmpIfFalse || n2 == OpCode::JmpIfTrue) && decodeA(fn.code[i + 2]) != litReg) litDead = true;
+                            const uint32_t n2Inst = fn.code[i + 2];
+                            const OpCode n2 = decodeOp(n2Inst);
+                            if (n2 == OpCode::Ret) {
+                                const uint8_t retBase = decodeA(n2Inst);
+                                const uint8_t retSlots = decodeB(n2Inst);
+                                if (litReg < retBase || litReg >= retBase + retSlots) litDead = true;
+                            }
                         }
                         if (litDead) {
                             OpCode immOp = OpCode::AddI64Imm;

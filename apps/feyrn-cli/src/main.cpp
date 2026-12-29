@@ -2746,7 +2746,7 @@ static int runLspServer(const std::vector<LoadedUnit>& coreUnits) {
         if (method == "initialize") {
             const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
                 ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
-                "\"serverInfo\":{\"name\":\"feyrn-lsp\",\"version\":\"1.7.1\"}}}";
+                "\"serverInfo\":{\"name\":\"feyrn-lsp\",\"version\":\"1.8.0\"}}}";
             lspSendMessage(resp);
         } else if (method == "shutdown") {
             shutdownRequested = true;
@@ -3450,7 +3450,31 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             return true;
         };
 
-        auto runBuildHooks = [](const std::vector<std::string>& hooks,
+        auto shellQuote = [](const std::string& s) -> std::string {
+#ifdef _WIN32
+            std::string out = "\"";
+            for (char c : s) {
+                if (c == '"') out += "\\\"";
+                else out.push_back(c);
+            }
+            out.push_back('"');
+            return out;
+#else
+            std::string out = "'";
+            for (char c : s) {
+                if (c == '\'') out += "'\\''";
+                else out.push_back(c);
+            }
+            out.push_back('\'');
+            return out;
+#endif
+        };
+        auto isSafePkgToken = [](const std::string& s) noexcept -> bool {
+            if (s.empty() || s.find("..") != std::string::npos ||
+                s.find('/') != std::string::npos || s.find('\\') != std::string::npos) return false;
+            return true;
+        };
+        auto runBuildHooks = [&](const std::vector<std::string>& hooks,
                                 const std::filesystem::path& projRoot,
                                 const char* phaseLabel,
                                 bool quiet) -> bool {
@@ -3458,9 +3482,9 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
                 if (h.empty()) continue;
                 if (!quiet) std::cout << "[feyrn] " << phaseLabel << " hook: " << h << "\n";
 #ifdef _WIN32
-                const std::string cmdLine = "cd /d \"" + projRoot.string() + "\" && " + h;
+                const std::string cmdLine = "cd /d " + shellQuote(projRoot.string()) + " && " + h;
 #else
-                const std::string cmdLine = "cd \"" + projRoot.string() + "\" && " + h;
+                const std::string cmdLine = "cd " + shellQuote(projRoot.string()) + " && " + h;
 #endif
                 if (std::system(cmdLine.c_str()) != 0) {
                     std::cerr << "[feyrn] " << phaseLabel << " hook failed: " << h << "\n";
@@ -3714,7 +3738,7 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
                 for (const auto& mod : pr.modules) {
                     std::filesystem::path modDir(mod);
                     if (modDir.is_relative()) modDir = projRoot / modDir;
-                    std::string subCmd = std::string("\"") + argv[0] + "\" pack \"" + modDir.string() + "\"";
+                    std::string subCmd = shellQuote(argv[0]) + " pack " + shellQuote(modDir.string());
                     if (installToRepo) subCmd += " --install";
                     if (quiet) subCmd += " -q";
                     if (std::system(subCmd.c_str()) != 0) {
@@ -4052,12 +4076,20 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             }
             const std::string pkgName = pr.name.empty() ? projRoot.filename().string() : pr.name;
             const std::string pkgVer = pr.version.empty() ? "0.1.0" : pr.version;
+            if (!isSafePkgToken(pkgName) || !isSafePkgToken(pkgVer)) {
+                std::cerr << "fy publish: invalid package name or version\n";
+                return EXIT_FAILURE;
+            }
             const std::string farName = pkgName + "-" + pkgVer + ".far";
             const std::filesystem::path builtFar = projRoot / "build" / farName;
             const std::string groupRel = groupIdToRelPath(pr.groupId);
+            if (!groupRel.empty() && groupRel.find("..") != std::string::npos) {
+                std::cerr << "fy publish: invalid groupId\n";
+                return EXIT_FAILURE;
+            }
             const std::string relPath = (groupRel.empty() ? "" : groupRel + "/") + pkgName + "/" + pkgVer + "/" + farName;
 
-            std::string packCmd = std::string("\"") + argv[0] + "\" pack \"" + projRoot.string() + "\" -o \"" + builtFar.string() + "\"";
+            std::string packCmd = shellQuote(argv[0]) + " pack " + shellQuote(projRoot.string()) + " -o " + shellQuote(builtFar.string());
             if (quiet) packCmd += " -q";
             if (std::system(packCmd.c_str()) != 0) {
                 std::cerr << "fy publish: pack step failed\n";
@@ -4073,11 +4105,11 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
                 std::string url = dest;
                 if (!url.empty() && url.back() != '/') url.push_back('/');
                 url += relPath;
-                std::string curlCmd = "curl -fsS -T \"" + builtFar.string() + "\"";
+                std::string curlCmd = "curl -fsS -T " + shellQuote(builtFar.string());
                 if (const char* tok = std::getenv("FEYRN_PUBLISH_TOKEN"); tok && *tok) {
-                    curlCmd += " -H \"Authorization: Bearer " + std::string(tok) + "\"";
+                    curlCmd += " -H " + shellQuote("Authorization: Bearer " + std::string(tok));
                 }
-                curlCmd += " \"" + url + "\"";
+                curlCmd += " " + shellQuote(url);
                 if (std::system(curlCmd.c_str()) != 0) {
                     std::cerr << "fy publish: HTTP upload failed to " << url << "\n";
                     return EXIT_FAILURE;

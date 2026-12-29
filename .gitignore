@@ -1,9 +1,10 @@
 build/
-build-release/
+build-*/
 cmake-build-*/
 src/build/
 .idea/
 .vscode/
+.~lock.*
 project.tar
 *.fbc
 *.o

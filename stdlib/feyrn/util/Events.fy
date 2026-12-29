@@ -178,7 +178,7 @@ public class EventBus {
 
     /// Subscribe with a lambda `EventHandler` and full options.
     public on (EventSubscription) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         -arg handler: EventHandler;
         -arg priority: EventPriority = EventPriority.NORMAL;
         -arg ignoreCancelled: bool = false;
@@ -189,7 +189,7 @@ public class EventBus {
 
     /// Subscribe for a single invocation; automatically unregisters after firing once.
     public once (EventSubscription) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         -arg handler: EventHandler;
         -arg priority: EventPriority = EventPriority.NORMAL;
         -arg ignoreCancelled: bool = false;
@@ -200,7 +200,7 @@ public class EventBus {
 
     /// Subscribe an `EventListener` implementation.
     public register (EventSubscription) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         -arg listener: EventListener;
         -arg priority: EventPriority = EventPriority.NORMAL;
         -arg ignoreCancelled: bool = false;
@@ -276,7 +276,7 @@ public class EventBus {
 
     /// Unsubscribe all listeners for a given event `Class` in O(1).
     public unregisterAll (int) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
 
         fqn: string = eventType.fqn;
 
@@ -312,7 +312,7 @@ public class EventBus {
 
     /// Number of listeners registered for a specific event `Class` in O(1).
     public listenerCount (int) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
 
         fqn: string = eventType.fqn;
 
@@ -333,7 +333,7 @@ public class EventBus {
     }
 
     public hasListeners (bool) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
 
         return listenerCount <- eventType .. > 0;
     }
@@ -358,7 +358,7 @@ public class EventBus {
     /// Dispatch an event to matching listeners in priority order (O(1) event-class lookup).
     /// Returns `true` if not cancelled (or not cancellable), `false` if cancelled.
     public dispatch (bool) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         link -arg event: Event;
 
         snapshot: EventSubscription[] = snapshotListeners <- eventType.fqn;
@@ -389,7 +389,7 @@ public class EventBus {
 
     /// Alias for `dispatch`.
     public fire (bool) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         link -arg event: Event;
 
         return dispatch <- eventType, event;
@@ -415,7 +415,7 @@ public class EventManager {
     }
 
     public class-manage on (EventSubscription) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         -arg handler: EventHandler;
         -arg priority: EventPriority = EventPriority.NORMAL;
         -arg ignoreCancelled: bool = false;
@@ -429,7 +429,7 @@ public class EventManager {
     }
 
     public class-manage once (EventSubscription) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         -arg handler: EventHandler;
         -arg priority: EventPriority = EventPriority.NORMAL;
         -arg ignoreCancelled: bool = false;
@@ -443,7 +443,7 @@ public class EventManager {
     }
 
     public class-manage register (EventSubscription) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         -arg listener: EventListener;
         -arg priority: EventPriority = EventPriority.NORMAL;
         -arg ignoreCancelled: bool = false;
@@ -475,7 +475,7 @@ public class EventManager {
     }
 
     public class-manage unregisterAll (int) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
 
         link b: EventBus? = bus;
         if b == null => return 0;
@@ -483,7 +483,7 @@ public class EventManager {
     }
 
     public class-manage listenerCount (int) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
 
         link b: EventBus? = bus;
         if b == null => return 0;
@@ -491,7 +491,7 @@ public class EventManager {
     }
 
     public class-manage hasListeners (bool) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
 
         link b: EventBus? = bus;
         if b == null => return false;
@@ -499,7 +499,7 @@ public class EventManager {
     }
 
     public class-manage dispatch (bool) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         link -arg event: Event;
 
         link b: EventBus? = bus;
@@ -512,7 +512,7 @@ public class EventManager {
     }
 
     public class-manage fire (bool) {
-        -arg eventType: Class;
+        -arg eventType: Class<any>;
         link -arg event: Event;
 
         return dispatch <- eventType, event;

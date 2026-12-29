@@ -1,2 +1,0 @@
-/usr/bin/ar qc libfeyrn-ir.a "CMakeFiles/feyrn-ir.dir/libs/feyrn-ir/src/Compiler.cpp.o"
-/usr/bin/ranlib libfeyrn-ir.a
