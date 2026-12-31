@@ -253,6 +253,9 @@ struct SemaContext {
     std::unordered_map<std::string, ClassSymbol, TransparentStringHash, std::equal_to<>> classes;
     std::unordered_map<TypeID, std::string> typeIdToFqn;
     std::unordered_map<const frontend::ClassDecl*, std::string> declToFqn;
+    std::vector<ClassSymbol*> typeIdToClass;
+    std::unordered_map<const frontend::ClassDecl*, ClassSymbol*> declToClass;
+    std::unordered_map<std::string_view, std::vector<const ClassSymbol*>> classesBySimpleName;
 
     std::unordered_map<const frontend::Expr*, TypeID> exprTypes;
     struct ResolvedVarInfo {
@@ -338,6 +341,17 @@ struct SemaContext {
         return ownedStrings.back();
     }
 
+    void registerClassIndex(ClassSymbol& sym) {
+        if (typeIdToClass.size() <= sym.typeId) {
+            typeIdToClass.resize(static_cast<size_t>(sym.typeId) + 1, nullptr);
+        }
+        typeIdToClass[sym.typeId] = &sym;
+        if (sym.decl) {
+            declToClass[sym.decl] = &sym;
+            classesBySimpleName[sym.decl->name].push_back(&sym);
+        }
+    }
+
     const ClassSymbol* findClassByType(TypeID id) const noexcept {
         TypeID base = types.unwrapExact(id);
         while (base != kErrorType) {
@@ -348,6 +362,9 @@ struct SemaContext {
                 break;
             }
         }
+        if (base < typeIdToClass.size() && typeIdToClass[base]) {
+            return typeIdToClass[base];
+        }
         if (auto it = typeIdToFqn.find(base); it != typeIdToFqn.end()) {
             if (auto cit = classes.find(it->second); cit != classes.end()) {
                 return &cit->second;
@@ -357,6 +374,9 @@ struct SemaContext {
     }
 
     ClassSymbol* findClassByDecl(const frontend::ClassDecl* decl) noexcept {
+        if (auto it = declToClass.find(decl); it != declToClass.end()) {
+            return it->second;
+        }
         if (auto it = declToFqn.find(decl); it != declToFqn.end()) {
             if (auto cit = classes.find(it->second); cit != classes.end()) {
                 return &cit->second;
@@ -366,6 +386,9 @@ struct SemaContext {
     }
 
     const ClassSymbol* findClassByDecl(const frontend::ClassDecl* decl) const noexcept {
+        if (auto it = declToClass.find(decl); it != declToClass.end()) {
+            return it->second;
+        }
         if (auto it = declToFqn.find(decl); it != declToFqn.end()) {
             if (auto cit = classes.find(it->second); cit != classes.end()) {
                 return &cit->second;

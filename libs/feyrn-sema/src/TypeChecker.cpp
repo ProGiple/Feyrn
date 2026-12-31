@@ -701,21 +701,21 @@ TypeID TypeChecker::resolveNamedType(std::string_view name, core::Span span) {
                 }
             }
         }
-        for (const auto& rns : sc.recursiveWildcardNamespaces) {
-            for (const auto& [fqn, sym] : ctx_.classes) {
-                if (!sym.decl || sym.decl->name != name) continue;
-                if (sym.namespaceName == rns || sym.namespaceName.starts_with(rns + ".")) {
-                    if (std::find(matches.begin(), matches.end(), sym.typeId) == matches.end()) {
-                        matches.push_back(sym.typeId);
+        if (!sc.recursiveWildcardNamespaces.empty() || sc.globalWildcard) {
+            if (auto byName = ctx_.classesBySimpleName.find(name); byName != ctx_.classesBySimpleName.end()) {
+                for (const ClassSymbol* sym : byName->second) {
+                    if (!sym) continue;
+                    bool matched = sc.globalWildcard;
+                    if (!matched) {
+                        for (const auto& rns : sc.recursiveWildcardNamespaces) {
+                            if (sym->namespaceName == rns || sym->namespaceName.starts_with(rns + ".")) {
+                                matched = true;
+                                break;
+                            }
+                        }
                     }
-                }
-            }
-        }
-        if (sc.globalWildcard) {
-            for (const auto& [fqn, sym] : ctx_.classes) {
-                if (sym.decl && sym.decl->name == name) {
-                    if (std::find(matches.begin(), matches.end(), sym.typeId) == matches.end()) {
-                        matches.push_back(sym.typeId);
+                    if (matched && std::find(matches.begin(), matches.end(), sym->typeId) == matches.end()) {
+                        matches.push_back(sym->typeId);
                     }
                 }
             }
@@ -2874,7 +2874,7 @@ void TypeChecker::collectDeclarations(const std::vector<const frontend::Program*
             const TypeID id = ctx_.types.registerNominal(cls->name, kind, cls, fqn);
             ctx_.typeIdToFqn.emplace(id, fqn);
             ctx_.declToFqn.emplace(cls, fqn);
-            ctx_.classes.emplace(fqn, ClassSymbol{
+            auto [it, inserted] = ctx_.classes.emplace(fqn, ClassSymbol{
                 .typeId = id,
                 .decl = cls,
                 .program = program,
@@ -2900,6 +2900,9 @@ void TypeChecker::collectDeclarations(const std::vector<const frontend::Program*
                 .isSharedPhase = cls->isSharedPhase,
                 .phases = cls->phases
             });
+            if (inserted) {
+                ctx_.registerClassIndex(it->second);
+            }
         }
     }
 
@@ -3798,7 +3801,9 @@ TypeID TypeChecker::instantiateGenericClass(const ClassSymbol* baseSym,
     ctx_.typeIdToFqn[specTid] = specFqn;
     ctx_.declToFqn[clonedPtr] = specFqn;
     auto [it, inserted] = ctx_.classes.emplace(specFqn, std::move(specSym));
-    (void)inserted;
+    if (inserted) {
+        ctx_.registerClassIndex(it->second);
+    }
 
     const frontend::Program* savedProg = currentProgram_;
     currentProgram_ = baseSym->program;

@@ -783,6 +783,36 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             p = std::filesystem::weakly_canonical(p, ec);
             if (p.empty() || !std::filesystem::exists(p, ec)) return true;
 
+            auto loadFilesParallel = [&](const std::vector<std::filesystem::path>& candidates) {
+                std::vector<std::filesystem::path> toLoad;
+                toLoad.reserve(candidates.size());
+                std::unordered_set<std::string> seenBatch;
+                std::error_code lec;
+                for (const auto& fp : candidates) {
+                    const auto cf = std::filesystem::weakly_canonical(fp, lec);
+                    if (cf.empty() || loadedCanonFiles.contains(cf)) continue;
+                    if (!canonStdlibDir.empty() && cf.string().starts_with(canonStdlibDir.string())) continue;
+                    if (!seenBatch.insert(cf.string()).second) continue;
+                    toLoad.push_back(cf);
+                }
+                if (toLoad.empty()) return;
+                const uint16_t baseFileId = static_cast<uint16_t>(units.size());
+                std::vector<LoadedUnit> parsed(toLoad.size());
+                parallelFor(toLoad.size(), [&](size_t i) {
+                    parsed[i] = loadFile(toLoad[i], static_cast<uint16_t>(baseFileId + i));
+                }, 4);
+                for (size_t i = 0; i < toLoad.size(); ++i) {
+                    if (!parsed[i].ok) continue;
+                    totalLexMs += parsed[i].lexMs;
+                    totalParseMs += parsed[i].parseMs;
+                    totalTokens += parsed[i].tokenCount;
+                    totalDecls += parsed[i].program.declarations.size();
+                    loadedCanonFiles.insert(toLoad[i]);
+                    unitDirs.push_back(toLoad[i].parent_path());
+                    units.push_back(std::move(parsed[i]));
+                }
+            };
+
             auto tryAddFile = [&](const std::filesystem::path& fp) {
                 const auto cf = std::filesystem::weakly_canonical(fp, ec);
                 if (cf.empty() || loadedCanonFiles.contains(cf)) return;
@@ -803,13 +833,25 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                 std::string kerr;
                 const auto arch = FarArchive::readFromFile(farPath, &kerr);
                 if (!arch) return false;
+                std::vector<const FarEntry*> fyEntries;
                 for (const FarEntry* e : arch->entriesWithPrefix("sources/")) {
-                    if (!e->path.ends_with(".fy")) continue;
+                    if (e->path.ends_with(".fy")) fyEntries.push_back(e);
+                }
+                if (fyEntries.empty()) return true;
+                const uint16_t baseFileId = static_cast<uint16_t>(units.size());
+                std::vector<LoadedUnit> parsed(fyEntries.size());
+                parallelFor(fyEntries.size(), [&](size_t i) {
+                    const FarEntry* e = fyEntries[i];
                     std::string src(e->data.begin(), e->data.end());
-                    const uint16_t fileId = static_cast<uint16_t>(units.size());
-                    LoadedUnit dep = loadSource(std::filesystem::path(e->path).filename().string(), std::move(src), fileId);
+                    parsed[i] = loadSource(std::filesystem::path(e->path).filename().string(),
+                                           std::move(src),
+                                           static_cast<uint16_t>(baseFileId + i));
+                    if (parsed[i].ok) {
+                        parsed[i].program.sourcePath = farPath.string() + "!" + e->path;
+                    }
+                }, 4);
+                for (auto& dep : parsed) {
                     if (!dep.ok) continue;
-                    dep.program.sourcePath = farPath.string() + "!" + e->path;
                     totalLexMs += dep.lexMs;
                     totalParseMs += dep.parseMs;
                     totalTokens += dep.tokenCount;
@@ -848,6 +890,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                     }
                 }
 
+                std::vector<std::filesystem::path> pkgFiles;
                 for (auto it = std::filesystem::recursive_directory_iterator(p, ec);
                      it != std::filesystem::recursive_directory_iterator();
                      ++it) {
@@ -858,9 +901,11 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                     if (it->is_regular_file(ec) &&
                         it->path().extension() == ".fy" &&
                         it->path().filename() != "props.fy") {
-                        tryAddFile(it->path());
+                        pkgFiles.push_back(it->path());
                     }
                 }
+                std::sort(pkgFiles.begin(), pkgFiles.end());
+                loadFilesParallel(pkgFiles);
             }
             return true;
         };
@@ -880,23 +925,6 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         const bool isRunCmd = (command == "run");
         const bool isCompileCmd = (command == "check" || command == "build" || command == "fix");
 
-        auto tryAddLocalKnFile = [&](const std::filesystem::path& fp) {
-            std::error_code ec;
-            const auto cf = std::filesystem::weakly_canonical(fp, ec);
-            if (cf.empty() || loadedCanonFiles.contains(cf)) return;
-            if (!canonStdlibDir.empty() && cf.string().starts_with(canonStdlibDir.string())) return;
-            const uint16_t fileId = static_cast<uint16_t>(units.size());
-            LoadedUnit dep = loadFile(cf, fileId);
-            if (!dep.ok) return;
-            totalLexMs += dep.lexMs;
-            totalParseMs += dep.parseMs;
-            totalTokens += dep.tokenCount;
-            totalDecls += dep.program.declarations.size();
-            loadedCanonFiles.insert(cf);
-            unitDirs.push_back(cf.parent_path());
-            units.push_back(std::move(dep));
-        };
-
         // Auto-load project's own `src/*.fy` when props.fy is present so `fy run examples/Demo.fy` works directly.
         if (!propsDir.empty()) {
             std::error_code ec;
@@ -911,7 +939,33 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                     }
                 }
                 std::sort(selfSrcFiles.begin(), selfSrcFiles.end());
-                for (const auto& sf : selfSrcFiles) tryAddLocalKnFile(sf);
+                std::vector<std::filesystem::path> toLoad;
+                toLoad.reserve(selfSrcFiles.size());
+                std::unordered_set<std::string> seenBatch;
+                for (const auto& sf : selfSrcFiles) {
+                    const auto cf = std::filesystem::weakly_canonical(sf, ec);
+                    if (cf.empty() || loadedCanonFiles.contains(cf)) continue;
+                    if (!canonStdlibDir.empty() && cf.string().starts_with(canonStdlibDir.string())) continue;
+                    if (!seenBatch.insert(cf.string()).second) continue;
+                    toLoad.push_back(cf);
+                }
+                if (!toLoad.empty()) {
+                    const uint16_t baseFileId = static_cast<uint16_t>(units.size());
+                    std::vector<LoadedUnit> parsed(toLoad.size());
+                    parallelFor(toLoad.size(), [&](size_t i) {
+                        parsed[i] = loadFile(toLoad[i], static_cast<uint16_t>(baseFileId + i));
+                    }, 4);
+                    for (size_t i = 0; i < toLoad.size(); ++i) {
+                        if (!parsed[i].ok) continue;
+                        totalLexMs += parsed[i].lexMs;
+                        totalParseMs += parsed[i].parseMs;
+                        totalTokens += parsed[i].tokenCount;
+                        totalDecls += parsed[i].program.declarations.size();
+                        loadedCanonFiles.insert(toLoad[i]);
+                        unitDirs.push_back(toLoad[i].parent_path());
+                        units.push_back(std::move(parsed[i]));
+                    }
+                }
             }
         }
 
@@ -1143,6 +1197,42 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         sema.props = dynamicProps;
     }
     const double semaMs = msSince(tSema);
+
+    // Persist incremental ABI/body manifest on disk for clean compiles
+    if (!sema.hasErrors() && !files.empty()) {
+        std::error_code mec;
+        const std::filesystem::path home = platform::homeDir();
+        const std::filesystem::path mCacheDir = home.empty()
+            ? (std::filesystem::current_path() / "build" / ".feyrn-cache")
+            : (home / ".feyrn" / "cache");
+        const auto entryCanon = std::filesystem::weakly_canonical(files.front(), mec);
+        Sha256 projSha;
+        projSha.update("feyrn-inc-v1\0");
+        projSha.update(entryCanon.empty() ? files.front().string() : entryCanon.string());
+        const std::filesystem::path manifestPath = mCacheDir / (projSha.finalizeHex().substr(0, 16) + ".inc");
+
+        IncrementalManifest curManifest;
+        for (const auto& u : units) {
+            if (u.program.sourcePath.empty() || u.program.sourcePath.find('!') != std::string::npos) continue;
+            std::filesystem::path up(u.program.sourcePath);
+            if (!std::filesystem::is_regular_file(up, mec)) continue;
+            const uint64_t sz = static_cast<uint64_t>(std::filesystem::file_size(up, mec));
+            const int64_t mt = static_cast<int64_t>(std::filesystem::last_write_time(up, mec).time_since_epoch().count());
+            UnitFingerprint fp;
+            fp.path = u.program.sourcePath;
+            fp.size = sz;
+            fp.mtime = mt;
+            fp.abiHash = computeAbiHash(u.program);
+            fp.bodyHash = computeBodyHash(u.source);
+            fp.ns = joinNamespace(u.program);
+            fp.imports = extractUnitImports(u.program);
+            curManifest.units.insert_or_assign(fp.path, std::move(fp));
+        }
+        if (!curManifest.units.empty()) {
+            (void)curManifest.save(manifestPath);
+            if (!home.empty()) ::chmod(mCacheDir.c_str(), 0700);
+        }
+    }
 
     const std::string_view primarySrc = units[primaryUnitIdx].source;
     const std::string& primaryName = units[primaryUnitIdx].filename;

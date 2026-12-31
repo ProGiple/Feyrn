@@ -3,6 +3,9 @@
 #include "feyrn/frontend/Ast.hpp"
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -184,5 +187,132 @@ inline std::unordered_set<std::string> computeDirtySet(
     }
     return dirty;
 }
+
+inline std::string joinNamespace(const frontend::Program& prog) {
+    std::string ns;
+    for (size_t i = 0; i < prog.namespacePath.size(); ++i) {
+        if (i > 0) ns.push_back('.');
+        ns.append(prog.namespacePath[i]);
+    }
+    return ns;
+}
+
+inline std::vector<std::string> extractUnitImports(const frontend::Program& prog) {
+    std::vector<std::string> out;
+    out.reserve(prog.imports.size());
+    for (const auto& imp : prog.imports) {
+        if (imp.isForeign || imp.path.empty()) continue;
+        const size_t nsCount = imp.isWildcard ? imp.path.size() : (imp.path.size() > 1 ? imp.path.size() - 1 : imp.path.size());
+        std::string ns;
+        for (size_t i = 0; i < nsCount; ++i) {
+            if (i > 0) ns.push_back('.');
+            ns.append(imp.path[i]);
+        }
+        if (!ns.empty()) out.push_back(std::move(ns));
+    }
+    return out;
+}
+
+struct UnitFingerprint {
+    std::string path{};
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    uint64_t abiHash = 0;
+    uint64_t bodyHash = 0;
+    std::string ns{};
+    std::vector<std::string> imports{};
+};
+
+/// Persistent on-disk ABI/body manifest (`FEYRN_INC_V1`) for incremental cold builds.
+class IncrementalManifest {
+public:
+    std::unordered_map<std::string, UnitFingerprint> units;
+
+    static IncrementalManifest load(const std::filesystem::path& file) {
+        IncrementalManifest m;
+        std::ifstream in(file);
+        if (!in) return m;
+        std::string line;
+        if (!std::getline(in, line) || line != "FEYRN_INC_V1") return m;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            std::vector<std::string> cols;
+            size_t pos = 0;
+            while (pos <= line.size()) {
+                const size_t tab = line.find('\t', pos);
+                if (tab == std::string::npos) {
+                    cols.push_back(line.substr(pos));
+                    break;
+                }
+                cols.push_back(line.substr(pos, tab - pos));
+                pos = tab + 1;
+            }
+            if (cols.size() < 7) continue;
+            UnitFingerprint fp;
+            fp.path = std::move(cols[0]);
+            try {
+                fp.size = std::stoull(cols[1]);
+                fp.mtime = std::stoll(cols[2]);
+                fp.abiHash = std::stoull(cols[3]);
+                fp.bodyHash = std::stoull(cols[4]);
+            } catch (...) {
+                continue;
+            }
+            fp.ns = std::move(cols[5]);
+            if (!cols[6].empty()) {
+                size_t ip = 0;
+                while (ip <= cols[6].size()) {
+                    const size_t comma = cols[6].find(',', ip);
+                    if (comma == std::string::npos) {
+                        const std::string s = cols[6].substr(ip);
+                        if (!s.empty()) fp.imports.push_back(s);
+                        break;
+                    }
+                    const std::string s = cols[6].substr(ip, comma - ip);
+                    if (!s.empty()) fp.imports.push_back(s);
+                    ip = comma + 1;
+                }
+            }
+            const std::string key = fp.path;
+            m.units.insert_or_assign(key, std::move(fp));
+        }
+        return m;
+    }
+
+    bool save(const std::filesystem::path& file) const {
+        std::error_code ec;
+        std::filesystem::create_directories(file.parent_path(), ec);
+        const std::filesystem::path tmp = file.string() + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::trunc);
+            if (!out) return false;
+            out << "FEYRN_INC_V1\n";
+            for (const auto& [_, fp] : units) {
+                if (fp.path.find('\t') != std::string::npos || fp.path.find('\n') != std::string::npos) continue;
+                out << fp.path << '\t'
+                    << fp.size << '\t'
+                    << fp.mtime << '\t'
+                    << fp.abiHash << '\t'
+                    << fp.bodyHash << '\t'
+                    << fp.ns << '\t';
+                for (size_t i = 0; i < fp.imports.size(); ++i) {
+                    if (i > 0) out << ',';
+                    out << fp.imports[i];
+                }
+                out << '\n';
+            }
+            if (!out.good()) {
+                std::filesystem::remove(tmp, ec);
+                return false;
+            }
+        }
+        std::filesystem::rename(tmp, file, ec);
+        if (ec) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        return true;
+    }
+};
 
 } // namespace feyrn::core
