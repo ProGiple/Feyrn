@@ -335,6 +335,9 @@ struct SemaContext {
     std::vector<std::unique_ptr<frontend::Expr>> ownedExprs;
     std::vector<std::unique_ptr<frontend::Mark>> ownedMarks;
     std::vector<ClassSymbol*> generatedClasses;
+    std::unordered_set<const MethodSig*> usedStdlibGenericMethods;
+    std::unordered_set<const MethodSig*> skippedStdlibGenericMethods;
+    std::unordered_set<TypeID> instantiatedTypes;
     uint64_t nextMethodUid = 1;
     uint32_t dynamicMarkDepth = 0;
     std::function<void(const frontend::Mark&, MarkTarget, ClassSymbol*, FieldSig*, MethodSig*, ParamSig*)> applyDynamicMark;

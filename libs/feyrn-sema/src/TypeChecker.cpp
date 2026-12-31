@@ -1718,28 +1718,89 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
     currentClass_ = nullptr;
     currentProgram_ = nullptr;
     const auto tGen0 = profNow();
-    for (size_t gi = 0; gi < ctx_.generatedClasses.size(); ++gi) {
-        ClassSymbol* genCls = ctx_.generatedClasses[gi];
-        if (!genCls) continue;
-        if (hasUserProgram && isStdlibNs(genCls->namespaceName) &&
-            activeStdlibNs.insert(genCls->namespaceName).second) {
-            const std::string genNs = genCls->namespaceName;
-            for (const frontend::Program* program : programs) {
-                if (!program || joinPath(program->namespacePath) != genNs) continue;
-                currentProgram_ = program;
-                for (const auto& decl : program->declarations) {
-                    const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node);
-                    if (!cls || cls->isMark || cls->isMarkProcessor || cls->isProps || !cls->genericParams.empty()) continue;
-                    if (ClassSymbol* sym = ctx_.findClassByDecl(cls)) {
-                        inferClassMethods(*sym);
-                        checkClass(*sym);
+    std::unordered_set<const ClassSymbol*> checkedUserGen;
+    std::unordered_set<const ClassSymbol*> checkedStdGenFields;
+    size_t checkedGenMethods = 0;
+    size_t skippedGenMethods = 0;
+    auto checkStdlibGenFieldsOnce = [&](ClassSymbol& sym) {
+        if (!checkedStdGenFields.insert(&sym).second) return;
+        currentClass_ = &sym;
+        currentProgram_ = sym.program;
+        for (auto& [fname, field] : sym.fields) {
+            if (!field.decl || !field.decl->initializer) continue;
+            const TypeID initType = checkExpr(*field.decl->initializer, field.type);
+            if (initType != kErrorType && field.type == kErrorType) field.type = initType;
+        }
+        currentClass_ = nullptr;
+        currentProgram_ = nullptr;
+    };
+    std::unordered_set<std::string_view> usedStdlibMethodNames;
+    auto syncUsedMethodNames = [&]() {
+        usedStdlibMethodNames.clear();
+        for (const MethodSig* ms : ctx_.usedStdlibGenericMethods) {
+            if (ms) usedStdlibMethodNames.insert(ms->name);
+        }
+    };
+    bool genProgress = true;
+    while (genProgress) {
+        genProgress = false;
+        syncUsedMethodNames();
+        for (size_t gi = 0; gi < ctx_.generatedClasses.size(); ++gi) {
+            ClassSymbol* genCls = ctx_.generatedClasses[gi];
+            if (!genCls) continue;
+            if (!hasUserProgram || !isStdlibNs(genCls->namespaceName)) {
+                if (!checkedUserGen.insert(genCls).second) continue;
+                genProgress = true;
+                currentProgram_ = genCls->program;
+                inferClassMethods(*genCls);
+                checkClass(*genCls);
+                continue;
+            }
+            if (activeStdlibNs.insert(genCls->namespaceName).second) {
+                const std::string genNs = genCls->namespaceName;
+                for (const frontend::Program* program : programs) {
+                    if (!program || joinPath(program->namespacePath) != genNs) continue;
+                    currentProgram_ = program;
+                    for (const auto& decl : program->declarations) {
+                        const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node);
+                        if (!cls || cls->isMark || cls->isMarkProcessor || cls->isProps || !cls->genericParams.empty()) continue;
+                        if (ClassSymbol* sym = ctx_.findClassByDecl(cls)) {
+                            inferClassMethods(*sym);
+                            checkClass(*sym);
+                        }
                     }
                 }
             }
+            const bool isInst = ctx_.instantiatedTypes.contains(genCls->typeId);
+            if (isInst) checkStdlibGenFieldsOnce(*genCls);
+            currentProgram_ = genCls->program;
+            currentClass_ = genCls;
+            for (auto& sig : genCls->methods) {
+                if (!sig.decl || checkedMethods_.contains(&sig)) continue;
+                if (!sig.decl->genericParams.empty() && !sig.isGenericInstance) continue;
+                const bool isLifecycleOrOverride = sig.decl->isConstructor || sig.decl->isDestructor || sig.decl->isOverride ||
+                    sig.name == "iterator" || sig.name == "hasNext" || sig.name == "next";
+                const bool needed = ctx_.usedStdlibGenericMethods.contains(&sig) ||
+                                    (isInst && (isLifecycleOrOverride || ctx_.userUsesReflection ||
+                                                usedStdlibMethodNames.contains(sig.name)));
+                if (!needed) continue;
+                checkedMethods_.insert(&sig);
+                ++checkedGenMethods;
+                genProgress = true;
+                checkMethod(*genCls, sig);
+            }
+            currentClass_ = nullptr;
+            currentProgram_ = nullptr;
         }
-        currentProgram_ = genCls->program;
-        inferClassMethods(*genCls);
-        checkClass(*genCls);
+    }
+    for (ClassSymbol* genCls : ctx_.generatedClasses) {
+        if (!genCls || !isStdlibNs(genCls->namespaceName)) continue;
+        for (auto& sig : genCls->methods) {
+            if (sig.decl && !checkedMethods_.contains(&sig)) {
+                ctx_.skippedStdlibGenericMethods.insert(&sig);
+                if (prof) ++skippedGenMethods;
+            }
+        }
     }
     const double tGenMs = prof ? profMs(tGen0) : 0.0;
     currentProgram_ = nullptr;
@@ -1755,7 +1816,7 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
                   << " | infer=" << tInferMs << "ms"
                   << " | autoProv=" << tAutoProvMs << "ms"
                   << " | checkClass=" << tCheckClsMs << "ms"
-                  << " | generated(" << ctx_.generatedClasses.size() << ")=" << tGenMs << "ms"
+                  << " | generated(" << ctx_.generatedClasses.size() << " cls, " << checkedGenMethods << " chk/" << skippedGenMethods << " skip)=" << tGenMs << "ms"
                   << " | flow=" << tFlowMs << "ms\n";
     }
     return std::move(ctx_);
@@ -4980,6 +5041,9 @@ void TypeChecker::checkForInStmt(const frontend::Stmt& stmtNode, const frontend:
                     plan.elemType = directNext->returnType;
                     plan.iterObjType = iterType;
                     ctx_.resolvedIterators.emplace(&stmt, plan);
+                    if (plan.iteratorMethod) ctx_.usedStdlibGenericMethods.insert(plan.iteratorMethod);
+                    if (plan.hasNextMethod) ctx_.usedStdlibGenericMethods.insert(plan.hasNextMethod);
+                    if (plan.nextMethod) ctx_.usedStdlibGenericMethods.insert(plan.nextMethod);
                     elemType = plan.elemType;
                     elemColor = ctx_.types.isValueType(elemType) ? MemoryColor::Value : MemoryColor::BorrowLink;
                 } else {
@@ -4994,6 +5058,9 @@ void TypeChecker::checkForInStmt(const frontend::Stmt& stmtNode, const frontend:
                         plan.elemType = itNext->returnType;
                         plan.iterObjType = itMethod->returnType;
                         ctx_.resolvedIterators.emplace(&stmt, plan);
+                    if (plan.iteratorMethod) ctx_.usedStdlibGenericMethods.insert(plan.iteratorMethod);
+                    if (plan.hasNextMethod) ctx_.usedStdlibGenericMethods.insert(plan.hasNextMethod);
+                    if (plan.nextMethod) ctx_.usedStdlibGenericMethods.insert(plan.nextMethod);
                         elemType = plan.elemType;
                         elemColor = ctx_.types.isValueType(elemType) ? MemoryColor::Value : MemoryColor::BorrowLink;
                     } else {
@@ -5940,6 +6007,7 @@ TypeID TypeChecker::checkUnaryExpr(const frontend::Expr& exprNode, const fronten
         for (const MethodSig* cand : cands) {
             if (cand->params.empty()) {
                 ctx_.resolvedCalls[&exprNode] = cand;
+                ctx_.usedStdlibGenericMethods.insert(cand);
                 return substituteSelf(cand->returnType, opType);
             }
         }
@@ -6175,6 +6243,7 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                             if (isAssignableWithHierarchy(p0, idxType) &&
                                 isAssignableWithHierarchy(p1, rhsType)) {
                                 ctx_.resolvedCalls[&exprNode] = cand;
+                                ctx_.usedStdlibGenericMethods.insert(cand);
                                 return substituteSelf(cand->returnType, objType);
                             }
                         }
@@ -6367,6 +6436,7 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                         if (isAssignableWithHierarchy(pType, rhsType) &&
                             isAssignableWithHierarchy(lhsType, rType)) {
                             ctx_.resolvedCalls[&exprNode] = cand;
+                            ctx_.usedStdlibGenericMethods.insert(cand);
                             return lhsType;
                         }
                     }
@@ -6420,6 +6490,7 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                     const TypeID pType = substituteSelf(cand->params[0].type, lhsType);
                     if (isAssignableWithHierarchy(pType, rhsType)) {
                         ctx_.resolvedCalls[&exprNode] = cand;
+                        ctx_.usedStdlibGenericMethods.insert(cand);
                         return substituteSelf(cand->returnType, lhsType);
                     }
                 }
@@ -6640,6 +6711,7 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
         }
         if (allHave && firstSig) {
             ctx_.resolvedCalls[&exprNode] = firstSig;
+            ctx_.usedStdlibGenericMethods.insert(firstSig);
             return firstSig->returnType;
         }
         reportError("Member '" + std::string(expr.member) + "' is not common to all members of union '" +
@@ -6712,6 +6784,7 @@ TypeID TypeChecker::checkMemberExpr(const frontend::Expr& exprNode,
                     if (m.overrideQualifier && *m.overrideQualifier == innerMem->member &&
                         m.name == expr.member && m.params.empty()) {
                         ctx_.resolvedCalls[&exprNode] = &m;
+                        ctx_.usedStdlibGenericMethods.insert(&m);
                         return substituteSelf(m.returnType, outerObjType);
                     }
                 }
@@ -6789,6 +6862,7 @@ TypeID TypeChecker::checkIndexExpr(const frontend::Expr& exprNode, const fronten
                 const TypeID pType = substituteSelf(cand->params[0].type, objType);
                 if (isAssignableWithHierarchy(pType, idxType)) {
                     ctx_.resolvedCalls[&exprNode] = cand;
+                    ctx_.usedStdlibGenericMethods.insert(cand);
                     return substituteSelf(cand->returnType, objType);
                 }
             }
@@ -7323,6 +7397,7 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
     if (const auto* nw = std::get_if<frontend::NewExpr>(&target->node)) {
         const TypeID clsType = resolveNewType(*nw, expectedType, span);
         if (clsType == kErrorType) return kErrorType;
+        ctx_.instantiatedTypes.insert(ctx_.types.unwrapExact(clsType));
         ctx_.exprTypes[expr.callee.get()] = clsType;
         const TypeInfo& cInfo = ctx_.types.get(clsType);
         if (cInfo.kind == TypeKind::Channel) {
@@ -7762,6 +7837,7 @@ TypeID TypeChecker::resolveNewType(const frontend::NewExpr& nw, TypeID expectedT
 TypeID TypeChecker::checkNewExpr(const frontend::Expr& exprNode, const frontend::NewExpr& expr, TypeID expectedType) {
     const TypeID tid = resolveNewType(expr, expectedType, exprNode.span);
     if (tid == kErrorType) return kErrorType;
+    ctx_.instantiatedTypes.insert(ctx_.types.unwrapExact(tid));
     ctx_.exprTypes[&exprNode] = tid;
     if (expr.arraySize) {
         const TypeID szType = checkExpr(*expr.arraySize);
@@ -9873,6 +9949,7 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
     checkMemberVisibility(ownerTid,
                           !method->ownerClass.empty() ? method->ownerClass : ctx_.types.get(receiverType).name,
                           method->accessModifier, method->name, span);
+    if (method) ctx_.usedStdlibGenericMethods.insert(method);
     if (callSite) {
         ctx_.resolvedCalls[callSite] = method;
         if (chosen.packTrailingVararg) ctx_.varargCallSites[callSite] = true;

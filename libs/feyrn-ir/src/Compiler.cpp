@@ -878,6 +878,13 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
         }
         for (const auto& sig : cls->methods) {
             if (auto fit = sigToFuncIdx_.find(&sig); fit != sigToFuncIdx_.end()) {
+                if (sema_->skippedStdlibGenericMethods.contains(&sig)) {
+                    auto& stubFn = module_.functions[fit->second];
+                    stubFn.code = {encodeABC(OpCode::Ret, 0, 0)};
+                    stubFn.lines = {0};
+                    stubFn.maxRegs = std::max<uint8_t>(1, stubFn.paramSlots);
+                    continue;
+                }
                 compileMethod(*cls, sig, fit->second);
             }
         }
