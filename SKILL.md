@@ -206,13 +206,36 @@ class MathTests {
 
 ---
 
-## 5. Memory Model & Resource Phases
+## 5. Memory Model, Strict `manual` Ownership & Resource Phases
 
-- `safe` (default): GC-managed reference.
-- `scoped`: RAII deterministic cleanup (default inside `*no-gc`).
-- `manual`: explicit heap allocation/free.
+- `safe` (default): GC-managed reference. Explicit `delete` on `safe` is a compile error.
+- `scoped`: RAII deterministic cleanup (default inside `*no-gc`). Runs `destructor` on scope exit.
+- `manual`: explicit heap allocation/free via `delete` — **strictly enforced at compile time (v2.1.0)**:
+  - Methods returning a colored object MUST declare the return color in parentheses: `(manual T)`, `(scoped T)`, or `(safe T)`.
+  - Implicit declarations (`t = make;`, including zero-arg calls) inherit the method's `returnColor`.
+  - Returning a `manual` object without `(manual T)` is a compile error.
+  - Discarding a `(manual T)` call result is a compile error.
+  - Every local `manual` variable must be freed on **all control-flow paths** (`delete m;` or `defer { delete m; }`), returned via `(manual ...)`, or moved into a field/collection (e.g., `ArrayList`).
+  - Partial-branch `delete` is a compile error — prefer `defer { delete m; }` or free in every branch.
+  - Overwriting a live `manual` variable without `delete` is a compile error.
+  - Moves prevent double-delete and use-after-move.
+  ```feyrn
+  make (manual Resource) {
+      manual r = new Resource <- 10;
+      return r;
+  }
+
+  run {
+      t = make;              // inferred as manual Resource
+      defer { delete t; }    // guaranteed free on all exit paths
+      Console.log <- t.id;
+  }
+  ```
 - `link`: borrow without copying across colors.
 - `copy`: explicit clone across memory colors.
+- **Parallel Compilation & Tooling (v2.1.0):**
+  - Parsing, checking, IR generation, and builds are parallelized across threads via a persistent chunked thread pool (`Parallel.hpp`), paired with demand-driven stdlib generic checking/IR compilation (~90% fewer dead stdlib generic methods compiled) and `.fbc`/`.inc` incremental caching.
+  - Use `FEYRN_PROFILE=1 fy run --clean <file>` to inspect phase timings (`SEMA` / `IR`).
 - Resource phases prevent calling methods on closed handles:
   ```feyrn
   when conn {

@@ -2,7 +2,7 @@
 
 A statically typed programming language with flow-call syntax (`<-`), tri-color memory management (`safe`, `scoped`, `manual`, `arena`), bit-packed frames (`*packed`, `bit[N]`, `sbit[N]`), and three execution backends (**VM**, **JIT**, and **LLVM AOT**).
 
-> **Version:** `2.0.0` · **Docs:** Official documentation coming soon (see [Specification.md](Specification.md) in the meantime).
+> **Version:** `2.1.0` · **Docs:** Official documentation coming soon (see [Specification.md](Specification.md) in the meantime).
 
 ## Quick Example
 
@@ -122,6 +122,13 @@ fy doc Console         # inspect stdlib API docs
 fy lsp                 # start the built-in LSP server
 fy keywords            # print lexer keywords & primitive types
 ```
+
+## Compilation & Performance (v2.1.0)
+
+- **Multi-threaded parallel compilation & build:** parsing, semantic indexing, IR generation, and builds are parallelized across CPU threads via a persistent chunked thread pool (`Parallel.hpp`).
+- **Demand-driven stdlib generics:** only actually used stdlib generic methods (plus constructors/destructors/overrides/iterators) are type-checked and compiled to IR — skipping ~90% of dead generic code and cutting cold build times roughly in half.
+- **Strict `manual` ownership:** colored return annotations `(manual T)` / `(scoped T)` / `(safe T)`, branch-sensitive leak checking, `defer { delete m; }`, overwrite protection, and move/use-after-move checks.
+- **Incremental caching & profiling:** atomic `.fbc` bytecode cache + `.inc` ABI/body manifest; pass `FEYRN_PROFILE=1` to print per-phase `SEMA`/`IR` timings.
 
 ## Dependencies & Git Repositories (`props.fy`)
 
