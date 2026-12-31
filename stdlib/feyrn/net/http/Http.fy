@@ -111,6 +111,17 @@ public scoped class HttpClient {
         return new HttpResponse;
     }
 
+    public setHeader {
+        -arg name: string;
+        -arg value: string;
+    }
+
+    public clearHeaders {}
+
+    public setBlockPrivateNetworks {
+        -arg enabled: bool;
+    }
+
     public close {}
     destructor {}
 }

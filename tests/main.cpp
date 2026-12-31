@@ -427,13 +427,14 @@ class Flow {
 
     t.expectVmError("05. VM: require prologue traps at runtime", R"fy(
 class Guard {
+    neg (int) => -5;
     check {
         -arg n: int;
         require n > 0;
         Console.log <- n;
     }
     main {
-        check <- -5;
+        check <- neg;
     }
 }
 )fy", "Guard::main", "RequireMaskThrownException");
@@ -13770,6 +13771,211 @@ class App {
     }
 }
 )fy", "App::main", {"0", "true", "true", "false", "true", "true", "ok", "caught-npe"});
+
+    t.expectVmOutput("519: *no-intercept bypasses Prototype.wrap and Prototype.wrapDeep", R"fy(
+import feyrn.core.*;
+
+class Worker {
+    public greet (string) {
+        return "greet:" + helper;
+    }
+
+    *no-intercept
+    public helper (string) {
+        return "raw";
+    }
+}
+
+class App {
+    main {
+        w = new Worker;
+        log = 0;
+        p = Prototype.wrapDeep<Worker> <- w, ([call] => {
+            log = log + 1;
+            return call.invoke;
+        });
+        Console.log <- p.greet;
+        Console.log <- p.helper;
+        Console.log <- log;
+    }
+}
+)fy", "App::main", {"greet:raw", "raw", "1"});
+
+    t.expectVmOutput("520: Prototype.of<Contract> default method routes abstract self-call to handler", R"fy(
+import feyrn.core.*;
+
+contract Greeter {
+    embody name (string);
+    public hello (string) => "hi $[name]";
+}
+
+class App {
+    main {
+        g = Prototype.of<Greeter> <- ([call] => {
+            if call.method.name == "name" => return Arg.of <- "Feyrn";
+            return call.invoke;
+        });
+        Console.log <- g.hello;
+    }
+}
+)fy", "App::main", {"hi Feyrn"});
+
+    t.expectVmOutput("521: ByteBuffer BE/LE, Uri parse/encode/decode, Logger", R"fy(
+import feyrn.core.*;
+import feyrn.io.ByteBuffer;
+import feyrn.net.Uri;
+import feyrn.util.Logger;
+import feyrn.util.LogLevel;
+
+class App {
+    main {
+        bb = ByteBuffer.allocate <- 16;
+        bb.writeInt <- 0x01020304;
+        bb.orderLittleEndian;
+        bb.writeShort <- 0x0506;
+        bb.writeUtf8 <- "ok";
+        bb.flip;
+        bb.orderBigEndian;
+        Console.log <- bb.readInt;
+        bb.orderLittleEndian;
+        Console.log <- bb.readShort;
+        Console.log <- bb.readUtf8 <- 2;
+
+        u = Uri.parse <- "https://example.com:8443/api/v1?name=hello%20world&n=42#top";
+        Console.log <- u.scheme;
+        Console.log <- u.host;
+        Console.log <- u.port;
+        Console.log <- u.path;
+        Console.log <- (u.queryParam <- "name") ?? "";
+        Console.log <- Uri.encode <- "a b";
+
+        lg = Logger.get <- "test";
+        lg.setLevel <- LogLevel.WARN;
+        lg.info <- "hidden";
+        lg.warn <- "shown";
+    }
+}
+)fy", "App::main", {"16909060", "1286", "ok", "https", "example.com", "8443", "/api/v1", "hello world", "a%20b", "[WARN] [test] shown"});
+
+    t.expectVmOutput("522: TcpServer + TcpSocket loopback and UdpSocket loopback", R"fy(
+import feyrn.core.*;
+import feyrn.net.*;
+
+class App {
+    run {
+        srv = TcpServer.bind <- "127.0.0.1", 0;
+        if srv.hasException { Console.log <- "srv err"; return; }
+        port = srv.port;
+        cli = TcpSocket.connect <- "127.0.0.1", port, 2000;
+        if !cli.hasException {
+            peer = srv.accept <- 2000;
+            if !peer.hasException {
+                s1 = cli.send <- "ping";
+                s1.suppress;
+                m1 = peer.recv <- 16;
+                if !m1.hasException => Console.log <- m1;
+                s2 = peer.send <- "pong";
+                s2.suppress;
+                m2 = cli.recv <- 16;
+                if !m2.hasException => Console.log <- m2;
+                peer.close;
+            }
+            cli.close;
+        }
+        srv.close;
+
+        u1 = UdpSocket.bind <- "127.0.0.1", 0;
+        if u1.hasException { return; }
+        u2 = UdpSocket.bind <- "127.0.0.1", 0;
+        if !u2.hasException {
+            su = u1.sendTo <- "127.0.0.1", u2.port, "udp-ok";
+            su.suppress;
+            pkt = u2.recvFrom <- 64, 2000;
+            if !pkt.hasException => Console.log <- pkt.text;
+            u2.close;
+        }
+        u1.close;
+    }
+    main { run; }
+}
+)fy", "App::main", {"ping", "pong", "udp-ok"});
+
+    t.expectVmOutput("523: chained Prototype.wrap over Prototype.of<Contract>", R"fy(
+import feyrn.core.*;
+
+contract Ownerable {
+    embody pick (bool) { -arg item: string; }
+    embody unpick (bool) { -arg item: string; }
+}
+
+class App {
+    main {
+        prototype = Prototype.of<Ownerable> <- ([call] => {
+            return when call.method.name {
+                "pick" {
+                    Console.log <- "picked!";
+                    that Arg.of <- true;
+                }
+                "unpick" {
+                    Console.log <- "$[(call.arg <- 0)?name] unpicked!";
+                    that Arg.of <- true;
+                }
+                other {
+                    that Arg.of <- false;
+                }
+            };
+        });
+
+        prototype = Prototype.wrap<Ownerable> <- prototype, ([call] => {
+            res = call.invoke;
+            Console.log <- "result of $[call.method.name] invoke: $[res.asBool]";
+            return res;
+        });
+
+        str: string = "header1";
+        prototype.pick <- str;
+        prototype.unpick <- str;
+    }
+}
+)fy", "App::main", {"picked!", "result of pick invoke: true", "item unpicked!", "result of unpick invoke: true"});
+
+    t.expectVmOutput("524: Prototype handler returning ArrayList<any> and typed ArrayList<User>", R"fy(
+import feyrn.core.*;
+import feyrn.util.ArrayList;
+
+class User {
+    public field name: string = "";
+    constructor {
+        -arg name: string = "";
+        this.name = name;
+    }
+}
+
+contract Repo {
+    embody names (ArrayList<any>);
+    embody users (ArrayList<User>);
+}
+
+class App {
+    main {
+        repo = Prototype.of<Repo> <- ([call] => {
+            if call.method.name == "names" {
+                l = new ArrayList<any>;
+                l.add <- "alpha";
+                return Arg.of <- l;
+            }
+            ul = new ArrayList<any>;
+            ul.add <- new User <- "Alice";
+            return Arg.of <- ul;
+        });
+        ns = repo.names;
+        us = repo.users;
+        Console.log <- ns.size;
+        Console.log <- us.size;
+        Console.log <- (us.get <- 0).name;
+    }
+}
+)fy", "App::main", {"1", "1", "Alice"});
 
     return t.summary();
 }

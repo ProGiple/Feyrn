@@ -118,3 +118,44 @@ public mark AllowInfinite {}
 public mark Target {
     field os: TargetOS[];
 }
+
+/// Capability effect categories used with `*effects` for static effect checking.
+public enum Effect {
+    IO;
+    NET;
+    DB;
+    THREAD;
+    NATIVE;
+    STATE;
+}
+
+/// Marks a zero-argument method as an executable unit test discovered by `fy test`.
+*applicate <- Application.METHOD
+*runtime
+public mark Test {
+    field name: string = "";
+}
+
+/// Marks a parameterized method as a property-based test executed with edge-case inputs by `fy test`.
+*applicate <- Application.METHOD
+*runtime
+public mark Property {
+    field trials: int = 25;
+}
+
+/// Statically forbids side effects (IO, NET, DB, THREAD, and global `class-manage` mutation).
+*applicate <- Application.METHOD
+*runtime
+public mark Pure {}
+
+/// Declares the exact set of side effects (`Effect[]`) that a method is permitted to perform.
+*applicate <- Application.METHOD
+*runtime
+public mark Effects {
+    field allow: Effect[];
+}
+
+/// Bypasses `Prototype` interception for this concrete method, even inside `Prototype.wrapDeep`.
+*applicate <- Application.METHOD
+*runtime
+public mark NoIntercept {}

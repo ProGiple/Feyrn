@@ -1,5 +1,6 @@
 #pragma once
 
+#include "feyrn/core/Parallel.hpp"
 #include "feyrn/ir/Bytecode.hpp"
 
 #include <cstdint>
@@ -19,11 +20,21 @@ struct OptimizationStats {
 class BytecodeOptimizer {
 public:
     static OptimizationStats optimize(BytecodeModule& mod) {
-        OptimizationStats stats;
-        for (auto& fn : mod.functions) {
-            optimizeChunk(fn, stats);
+        const size_t n = mod.functions.size();
+        if (n == 0) return {};
+        std::vector<OptimizationStats> perFn(n);
+        core::parallelFor(n, [&](size_t i) {
+            optimizeChunk(mod.functions[i], perFn[i]);
+        }, 16);
+        OptimizationStats total;
+        for (const auto& s : perFn) {
+            total.removedSelfMoves += s.removedSelfMoves;
+            total.removedZeroJumps += s.removedZeroJumps;
+            total.foldedNops += s.foldedNops;
+            total.threadedJumps += s.threadedJumps;
+            total.removedDeadCode += s.removedDeadCode;
         }
-        return stats;
+        return total;
     }
 
 private:

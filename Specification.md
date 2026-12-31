@@ -1669,6 +1669,14 @@ class App {
 
 ## Глава 39. История изменений (Changelog)
 
+### v2.1.0 — AI-Agent Ready Toolchain: `--json`, `fy test`, `fy fix`, Interprocedural `require`, `*pure`/`*effects` & `SKILL.md`
+* **Машиночитаемый CLI (`--json`):** `fy check --json`, `fy doc --json`, `fy test --json` и `fy fix --dry-run --json` возвращают чистый JSON со структурой диагностик (`severity`, `code`, `file`, `line`, `column`, `endColumn`, `message`, `hint`, `explanation`, `context`, `edits`).
+* **Структурированные авто-фиксы (`QuickFixEdit` и `fy fix`):** в `Diagnostics.hpp` добавлена генерация точечных замен для опечаток (`did you mean`), неиспользуемых локалов (`_var`), отсутствующего `copy` и `override`; команда `fy fix` применяет их автоматически (или показывает план с `--dry-run`).
+* **Встроенный тест-раннер (`fy test`) и метки `*test` / `*property`:** добавлены `enum Effect`, `*test`, `*property`, `*pure`, `*effects` в `stdlib/feyrn/core/Marks.fy`; `fy test` автоматически находит тесты в `tests/`, запускает каждый `*test` в изолированной VM и гоняет `*property`-методы по матрице граничных значений (`0`, `-1`, `INT64_MIN/MAX`, пустая строка, Unicode, экранированные символы) с выводом контрпримера.
+* **Межпроцедурная проверка `require` и статические эффекты `*pure` / `*effects`:** `FlowAnalyzer` регистрирует простые `require`-предусловия параметров и статически отклоняет доказуемо нарушающие их вызовы (`IntInterval` / `NullState`); проверяет отсутствие запрещённых эффектов (`IO`, `NET`, `DB`, `THREAD`, `STATE`) в `*pure`- и `*effects`-методах.
+* **Анти-артефакт линт для `*Util`-классов:** предупреждение `W2001`, если класс заканчивается на `Util` и состоит только из `class-manage` методов с `return when` по enum (рекомендация использовать Java-style `enum` с полями и методами).
+* **Официальный [`SKILL.md`](SKILL.md):** подробное руководство для ИИ-агентов со всеми правилами синтаксиса, анти-артефактами, контрактами, эффектами, тестами и паттернами `Dimidium` / `DimidiumData` / `RenvaGram`.
+
 ### v2.0.0 — Bytecode Verifier, VM Sandbox, Strict Null-Safety, Nested Generic Reflection, AEAD/TLS & Smart `*no-gc`
 * **Bytecode Verifier и формат `.fbc` v9:** добавлен статический CFG dataflow-верификатор байткода (`validateBytecodeModule`) с проверкой стековых слотов, типов регистров и терминаторов; обновлён формат сериализации `.fbc` до версии `9` с жёсткими лимитами размера и проверкой хвоста файла.
 * **VM Sandbox и `fy trust`:** добавлена политика изоляции `VmSandboxPolicy` (лимиты инструкций, памяти `maxHeapBytes`, запрет записи на ФС в `strictProps`), атомарный `.fbc`-кэш, защита от path traversal при распаковке `zip`/`tar`, отказ от shell-вызовов в `LlvmAotEmitter` и `CrossToolchain`.

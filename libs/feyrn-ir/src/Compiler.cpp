@@ -489,6 +489,7 @@ void Compiler::buildClassLayouts(const std::vector<const frontend::Program*>& pr
         meta.totalSlots = layout.totalSlots;
         if ((sym->namespaceName == "feyrn.core" && (clsDecl->name == "AtomicInt" || clsDecl->name == "AtomicBool" || clsDecl->name == "MutexLock")) ||
             (sym->namespaceName == "feyrn.io" && (clsDecl->name == "File" || clsDecl->name == "FileReader" || clsDecl->name == "FileWriter" || clsDecl->name == "PrintWriter" || clsDecl->name == "Scanner")) ||
+            (sym->namespaceName == "feyrn.net" && (clsDecl->name == "TcpSocket" || clsDecl->name == "TcpServer" || clsDecl->name == "TlsSocket" || clsDecl->name == "UdpSocket")) ||
             (sym->namespaceName == "feyrn.net.http" && (clsDecl->name == "HttpClient" || clsDecl->name == "HttpResponse" || clsDecl->name == "HttpServer" || clsDecl->name == "HttpContext"))) {
             if (meta.totalSlots == 0) meta.totalSlots = 1;
             layout.totalSlots = meta.totalSlots;
@@ -1462,6 +1463,14 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
                             }
                             fv.strVal = std::move(joined);
                             rme.fields.push_back(std::move(fv));
+                        } else if (const auto* memExpr = std::get_if<frontend::MemberExpr>(&valExpr->node)) {
+                            if (const ClassLayout* eLay = findLayout(ft)) {
+                                if (auto eit = eLay->enumEntrySlots.find(memExpr->member); eit != eLay->enumEntrySlots.end()) {
+                                    fv.kind = 3;
+                                    fv.rawVal = static_cast<uint64_t>(eit->second);
+                                    rme.fields.push_back(std::move(fv));
+                                }
+                            }
                         }
                     }
                 }
@@ -1576,6 +1585,7 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
                 rm.vtableSlot = module_.getOrCreateVtableSlot(vtableKey(m));
             }
             rm.marks = buildMarks(m.appliedMarks, m.appliedMarkAsts);
+            rm.isNoIntercept = m.isNoIntercept;
 
             for (const auto& p : m.params) {
                 ReflectParamEntry rp;
@@ -1760,11 +1770,21 @@ void Compiler::populateVtables(const std::vector<const frontend::Program*>& prog
             };
             const std::string baseKey = vtableKey(sig);
             putKey(baseKey);
-            const std::string selfKey = vtableKeyWithParamSubst(sig, cls->typeId, sema::kSelfType);
-            if (selfKey != baseKey) putKey(selfKey);
-            const std::string concreteKey = vtableKeyWithParamSubst(sig, sema::kSelfType, cls->typeId);
-            if (concreteKey != baseKey) putKey(concreteKey);
-            if (ownerTid != sema::kErrorType && ownerTid != cls->typeId) {
+            bool hasClsType = false, hasSelfType = false, hasOwnerType = false;
+            for (const auto& pr : sig.params) {
+                if (pr.type == cls->typeId) hasClsType = true;
+                if (pr.type == sema::kSelfType) hasSelfType = true;
+                if (ownerTid != sema::kErrorType && ownerTid != cls->typeId && pr.type == ownerTid) hasOwnerType = true;
+            }
+            if (hasClsType) {
+                const std::string selfKey = vtableKeyWithParamSubst(sig, cls->typeId, sema::kSelfType);
+                if (selfKey != baseKey) putKey(selfKey);
+            }
+            if (hasSelfType) {
+                const std::string concreteKey = vtableKeyWithParamSubst(sig, sema::kSelfType, cls->typeId);
+                if (concreteKey != baseKey) putKey(concreteKey);
+            }
+            if (hasOwnerType) {
                 const std::string ownerSelfKey = vtableKeyWithParamSubst(sig, ownerTid, sema::kSelfType);
                 if (ownerSelfKey != baseKey) putKey(ownerSelfKey);
             }
@@ -2029,6 +2049,21 @@ void Compiler::compileDestroyWrapper(const sema::ClassSymbol& cls,
             const uint8_t cBase = allocRegs(1);
             emit(encodeABC(OpCode::Mov, cBase, 0), 0);
             emit(encodeABx(OpCode::HostCall, cBase, static_cast<uint16_t>(*dbFree)), 0);
+            regTop_ = savedTop;
+        }
+    }
+
+    if (cls.namespaceName == "feyrn.net" && cls.decl) {
+        std::optional<HostFuncId> netFree;
+        if (cls.decl->name == "TcpSocket") netFree = HostFuncId::TcpClose;
+        else if (cls.decl->name == "TcpServer") netFree = HostFuncId::TcpServerClose;
+        else if (cls.decl->name == "TlsSocket") netFree = HostFuncId::TlsClose;
+        else if (cls.decl->name == "UdpSocket") netFree = HostFuncId::UdpClose;
+        if (netFree) {
+            const uint8_t savedTop = regTop_;
+            const uint8_t cBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, cBase, 0), 0);
+            emit(encodeABx(OpCode::HostCall, cBase, static_cast<uint16_t>(*netFree)), 0);
             regTop_ = savedTop;
         }
     }
@@ -5088,7 +5123,7 @@ uint8_t Compiler::compileMethodRef(const frontend::Expr& expr,
         } else {
             emit(encodeABC(OpCode::Ret, callBase, retW), expr.span.line);
         }
-        chunk_->maxRegs = std::max<uint8_t>(maxTempReg_, regTop_);
+        chunk_->maxRegs = std::max<uint8_t>(chunk_->maxRegs, std::max<uint8_t>(maxTempReg_, regTop_));
 
         currentClass_ = savedCls;
         currentMethod_ = savedMethod;
@@ -9432,6 +9467,12 @@ uint8_t Compiler::compileHostCall(const sema::MethodSig& sig,
         else if (fn == "isAsyncThreadApplicate") hostId = HostFuncId::MethodIsAsyncThreadApplicate;
         else if (fn == "isAutoProviding")        hostId = HostFuncId::MethodIsAutoProviding;
         else if (fn == "setNoGc")                hostId = HostFuncId::MethodSetNoGc;
+        else if (fn == "setNoIntercept")         hostId = HostFuncId::MethodSetNoIntercept;
+        else if (fn == "isNoIntercept")          hostId = HostFuncId::MethodIsNoIntercept;
+        else if (fn == "setPure")                hostId = HostFuncId::MethodSetPure;
+        else if (fn == "setEffectsMask")         hostId = HostFuncId::MethodSetEffectsMask;
+        else if (fn == "setTest")                hostId = HostFuncId::MethodSetTest;
+        else if (fn == "setPropertyTest")        hostId = HostFuncId::MethodSetPropertyTest;
         else if (fn == "setLock")                hostId = HostFuncId::MethodSetLock;
         else if (fn == "setClassManage")         hostId = HostFuncId::MethodSetClassManage;
         else if (fn == "setAsyncThreadApplicate")hostId = HostFuncId::MethodSetAsyncThreadApplicate;
@@ -10546,8 +10587,388 @@ std::optional<uint8_t> Compiler::tryCompileConcurrencyIntrinsic(const sema::Meth
         }
     }
 
+    if (cls == "TcpServer") {
+        const uint8_t savedTop = regTop_;
+        int64_t exClsIdx = 0xFFFF;
+        if (auto exTid = sema_->types.lookupByFqn("feyrn.net.SocketException")) {
+            if (const ClassLayout* exLay = findLayout(*exTid)) exClsIdx = static_cast<int64_t>(exLay->classIdx);
+        }
+        if (fn == "bind") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(4 + kStringSlots));
+            int64_t srvClsIdx = 0xFFFF;
+            if (auto sTid = sema_->types.lookupByFqn("feyrn.net.TcpServer")) {
+                if (const ClassLayout* sLay = findLayout(*sTid)) srvClsIdx = static_cast<int64_t>(sLay->classIdx);
+            }
+            emitIntConst(callBase, srvClsIdx, span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, static_cast<uint8_t>(callBase + 2), module_.constants.addString("0.0.0.0")), span.line);
+            }
+            const uint8_t portReg = static_cast<uint8_t>(callBase + 2 + kStringSlots);
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, portReg, sema::kIntType);
+                if (r != portReg) emit(encodeABC(OpCode::Mov, portReg, r), span.line);
+            } else {
+                emitIntConst(portReg, 0, span.line);
+            }
+            const uint8_t blReg = static_cast<uint8_t>(portReg + 1);
+            if (args && args->size() >= 3) {
+                const uint8_t r = compileExpr(*(*args)[2].value, blReg, sema::kIntType);
+                if (r != blReg) emit(encodeABC(OpCode::Mov, blReg, r), span.line);
+            } else {
+                emitIntConst(blReg, 128, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TcpServerBind)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "port") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TcpServerPort)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "isOpen") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TcpServerIsOpen)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "close") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TcpServerClose)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "accept") {
+            int64_t sockClsIdx = 0xFFFF;
+            if (auto sTid = sema_->types.lookupByFqn("feyrn.net.TcpSocket")) {
+                if (const ClassLayout* sLay = findLayout(*sTid)) sockClsIdx = static_cast<int64_t>(sLay->classIdx);
+            }
+            const uint8_t callBase = allocRegs(4);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 2), sockClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 3), sema::kIntType);
+                if (r != static_cast<uint8_t>(callBase + 3)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 3), r), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 3), 0, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TcpServerAccept)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "TlsSocket") {
+        const uint8_t savedTop = regTop_;
+        int64_t exClsIdx = 0xFFFF;
+        if (auto exTid = sema_->types.lookupByFqn("feyrn.net.SocketException")) {
+            if (const ClassLayout* exLay = findLayout(*exTid)) exClsIdx = static_cast<int64_t>(exLay->classIdx);
+        }
+        if (fn == "connect") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(5 + kStringSlots));
+            int64_t sockClsIdx = 0xFFFF;
+            if (auto sTid = sema_->types.lookupByFqn("feyrn.net.TlsSocket")) {
+                if (const ClassLayout* sLay = findLayout(*sTid)) sockClsIdx = static_cast<int64_t>(sLay->classIdx);
+            }
+            emitIntConst(callBase, sockClsIdx, span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, static_cast<uint8_t>(callBase + 2), module_.constants.addString("")), span.line);
+            }
+            const uint8_t portReg = static_cast<uint8_t>(callBase + 2 + kStringSlots);
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, portReg, sema::kIntType);
+                if (r != portReg) emit(encodeABC(OpCode::Mov, portReg, r), span.line);
+            } else {
+                emitIntConst(portReg, 443, span.line);
+            }
+            const uint8_t toReg = static_cast<uint8_t>(portReg + 1);
+            if (args && args->size() >= 3) {
+                const uint8_t r = compileExpr(*(*args)[2].value, toReg, sema::kIntType);
+                if (r != toReg) emit(encodeABC(OpCode::Mov, toReg, r), span.line);
+            } else {
+                emitIntConst(toReg, 5000, span.line);
+            }
+            const uint8_t vpReg = static_cast<uint8_t>(portReg + 2);
+            if (args && args->size() >= 4) {
+                const uint8_t r = compileExpr(*(*args)[3].value, vpReg, sema::kBoolType);
+                if (r != vpReg) emit(encodeABC(OpCode::Mov, vpReg, r), span.line);
+            } else {
+                emitIntConst(vpReg, 1, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TlsConnect)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "isOpen") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TlsIsOpen)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "close") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TlsClose)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "send") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(2 + kStringSlots));
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TlsSend)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "sendBytes") {
+            const uint8_t callBase = allocRegs(3);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2));
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2), r), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadNull, static_cast<uint8_t>(callBase + 2)), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TlsSendBytes)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "recv") {
+            const uint8_t callBase = allocRegs(std::max<uint8_t>(static_cast<uint8_t>(kStringSlots + 1), 3));
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kIntType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2), r), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 2), 4096, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TlsRecv)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, static_cast<uint8_t>(kStringSlots + 1)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "recvBytes") {
+            const uint8_t callBase = allocRegs(3);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kIntType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 2), r), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 2), 4096, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::TlsRecvBytes)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
+    if (cls == "UdpSocket") {
+        const uint8_t savedTop = regTop_;
+        int64_t exClsIdx = 0xFFFF;
+        if (auto exTid = sema_->types.lookupByFqn("feyrn.net.SocketException")) {
+            if (const ClassLayout* exLay = findLayout(*exTid)) exClsIdx = static_cast<int64_t>(exLay->classIdx);
+        }
+        if (fn == "bind") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(3 + kStringSlots));
+            int64_t udpClsIdx = 0xFFFF;
+            if (auto sTid = sema_->types.lookupByFqn("feyrn.net.UdpSocket")) {
+                if (const ClassLayout* sLay = findLayout(*sTid)) udpClsIdx = static_cast<int64_t>(sLay->classIdx);
+            }
+            emitIntConst(callBase, udpClsIdx, span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, static_cast<uint8_t>(callBase + 2), module_.constants.addString("0.0.0.0")), span.line);
+            }
+            const uint8_t portReg = static_cast<uint8_t>(callBase + 2 + kStringSlots);
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, portReg, sema::kIntType);
+                if (r != portReg) emit(encodeABC(OpCode::Mov, portReg, r), span.line);
+            } else {
+                emitIntConst(portReg, 0, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::UdpBind)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "port") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::UdpPort)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "isOpen") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::UdpIsOpen)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::Mov, dst, callBase), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "close") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::UdpClose)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "sendTo") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(3 + 2 * kStringSlots));
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+            }
+            const uint8_t portReg = static_cast<uint8_t>(callBase + 2 + kStringSlots);
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, portReg, sema::kIntType);
+                if (r != portReg) emit(encodeABC(OpCode::Mov, portReg, r), span.line);
+            } else {
+                emitIntConst(portReg, 0, span.line);
+            }
+            const uint8_t dataReg = static_cast<uint8_t>(portReg + 1);
+            if (args && args->size() >= 3) {
+                const uint8_t r = compileExpr(*(*args)[2].value, dataReg, sema::kStringType);
+                if (r != dataReg) emit(encodeABC(OpCode::StrClone, dataReg, r), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::UdpSendTo)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "sendBytesTo") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(4 + kStringSlots));
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 2), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 2)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 2), r), span.line);
+            }
+            const uint8_t portReg = static_cast<uint8_t>(callBase + 2 + kStringSlots);
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, portReg, sema::kIntType);
+                if (r != portReg) emit(encodeABC(OpCode::Mov, portReg, r), span.line);
+            } else {
+                emitIntConst(portReg, 0, span.line);
+            }
+            const uint8_t dataReg = static_cast<uint8_t>(portReg + 1);
+            if (args && args->size() >= 3) {
+                const uint8_t r = compileExpr(*(*args)[2].value, dataReg);
+                if (r != dataReg) emit(encodeABC(OpCode::Mov, dataReg, r), span.line);
+            } else {
+                emit(encodeABC(OpCode::LoadNull, dataReg), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::UdpSendBytesTo)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "recvFrom") {
+            int64_t pktClsIdx = 0xFFFF;
+            if (auto pTid = sema_->types.lookupByFqn("feyrn.net.UdpPacket")) {
+                if (const ClassLayout* pLay = findLayout(*pTid)) pktClsIdx = static_cast<int64_t>(pLay->classIdx);
+            }
+            const uint8_t callBase = allocRegs(5);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 1), exClsIdx, span.line);
+            emitIntConst(static_cast<uint8_t>(callBase + 2), pktClsIdx, span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 3), sema::kIntType);
+                if (r != static_cast<uint8_t>(callBase + 3)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 3), r), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 3), 4096, span.line);
+            }
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, static_cast<uint8_t>(callBase + 4), sema::kIntType);
+                if (r != static_cast<uint8_t>(callBase + 4)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 4), r), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 4), 5000, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::UdpRecvFrom)), span.line);
+            if (dst != callBase) emit(encodeABC(OpCode::MovN, dst, callBase, 2), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+    }
+
     if (cls == "HttpClient") {
         const uint8_t savedTop = regTop_;
+        if (fn == "setHeader") {
+            const uint8_t callBase = allocRegs(static_cast<uint8_t>(1 + 2 * kStringSlots));
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 1), sema::kStringType);
+                if (r != static_cast<uint8_t>(callBase + 1)) emit(encodeABC(OpCode::StrClone, static_cast<uint8_t>(callBase + 1), r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, static_cast<uint8_t>(callBase + 1), module_.constants.addString("")), span.line);
+            }
+            const uint8_t vReg = static_cast<uint8_t>(callBase + 1 + kStringSlots);
+            if (args && args->size() >= 2) {
+                const uint8_t r = compileExpr(*(*args)[1].value, vReg, sema::kStringType);
+                if (r != vReg) emit(encodeABC(OpCode::StrClone, vReg, r), span.line);
+            } else {
+                emit(encodeABx(OpCode::LoadKStr, vReg, module_.constants.addString("")), span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::HttpClientSetHeader)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "clearHeaders") {
+            const uint8_t callBase = allocRegs(1);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::HttpClientClearHeaders)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
+        if (fn == "setBlockPrivateNetworks") {
+            const uint8_t callBase = allocRegs(2);
+            emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
+            if (args && !args->empty()) {
+                const uint8_t r = compileExpr(*(*args)[0].value, static_cast<uint8_t>(callBase + 1), sema::kBoolType);
+                if (r != static_cast<uint8_t>(callBase + 1)) emit(encodeABC(OpCode::Mov, static_cast<uint8_t>(callBase + 1), r), span.line);
+            } else {
+                emitIntConst(static_cast<uint8_t>(callBase + 1), 0, span.line);
+            }
+            emit(encodeABx(OpCode::HostCall, callBase, static_cast<uint16_t>(HostFuncId::HttpClientSetBlockPrivate)), span.line);
+            regTop_ = savedTop;
+            return dst;
+        }
         if (fn == "close") {
             const uint8_t callBase = allocRegs(1);
             emit(encodeABC(OpCode::Mov, callBase, receiverReg.value_or(0)), span.line);
@@ -12133,10 +12554,11 @@ uint8_t Compiler::compileZeroArgCall(const sema::MethodSig& sig,
         regTop_ = savedTop;
         return dst;
     }
-    const bool useVirtual = !forceDirect && !sig.isClassManage &&
+    auto fit = sigToFuncIdx_.find(&sig);
+    const bool useVirtual = (!forceDirect || (sig.isEmbody && fit == sigToFuncIdx_.end())) &&
+                            !sig.isClassManage &&
                             !(sig.decl && (sig.decl->isConstructor || sig.decl->isDestructor)) &&
                             !sig.overrideQualifier.has_value();
-    auto fit = sigToFuncIdx_.find(&sig);
     if (!useVirtual && fit == sigToFuncIdx_.end()) {
         reportError("Method '" + std::string(sig.name) + "' has no compiled body", span);
         return dst;

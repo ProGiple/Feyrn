@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -169,6 +170,9 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     bool forceUpdateDeps = false;
     bool cleanCache = false;
     bool allowUnsafeProps = false;
+    bool jsonMode = false;
+    bool dryRunMode = false;
+    std::string testFilter;
     std::optional<TargetMode> forcedMode;
     std::optional<TargetSpec> forcedTarget;
     std::string sysrootPath;
@@ -190,6 +194,13 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             afterDashDash = true;
         } else if (args[i] == "--no-color") {
             useColor = false;
+        } else if (args[i] == "--json") {
+            jsonMode = true;
+            useColor = false;
+        } else if (args[i] == "--dry-run") {
+            dryRunMode = true;
+        } else if (args[i] == "--filter" && i + 1 < args.size()) {
+            testFilter = args[++i];
         } else if (args[i] == "--debug") {
             debugMode = true;
         } else if (args[i] == "--disasm") {
@@ -245,8 +256,28 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     }
 
     DiagnosticRenderer renderer(useColor, diagMode);
+    if (command == "test") {
+        std::vector<std::filesystem::path> expanded;
+        std::error_code tec;
+        if (files.empty() && std::filesystem::is_directory("tests", tec)) {
+            files.emplace_back("tests");
+        }
+        for (const auto& f : files) {
+            if (std::filesystem::is_directory(f, tec)) {
+                for (const auto& ent : std::filesystem::recursive_directory_iterator(f, tec)) {
+                    if (ent.is_regular_file(tec) && ent.path().extension() == ".fy") {
+                        expanded.push_back(ent.path());
+                    }
+                }
+            } else {
+                expanded.push_back(f);
+            }
+        }
+        std::sort(expanded.begin(), expanded.end());
+        files = std::move(expanded);
+    }
     if (files.empty()) {
-        std::cerr << "Usage: fy " << command << " <file1.fy|file.fbc> [file2.fy ...] [--entry Class::method] [--debug] [--disasm] [--no-color]\n";
+        std::cerr << "Usage: fy " << command << " <file1.fy|file.fbc> [file2.fy ...] [--entry Class::method] [--debug] [--disasm] [--json] [--no-color]\n";
         return EXIT_FAILURE;
     }
 
@@ -370,7 +401,39 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             cacheSha.update(buf);
             cacheSha.update("\xFF");
         }
-        if (hashOk && !projectRoot.empty() && (!forcedMode || *forcedMode == TargetMode::VM)) {
+        if (hashOk && !projectRoot.empty() && (!forcedMode || *forcedMode == TargetMode::VM || *forcedMode == TargetMode::JIT)) {
+            std::error_code srcEc;
+            const std::filesystem::path srcDir = projectRoot / "src";
+            if (std::filesystem::is_directory(srcDir, srcEc)) {
+                std::vector<std::filesystem::path> srcFiles;
+                for (auto it = std::filesystem::recursive_directory_iterator(
+                         srcDir, std::filesystem::directory_options::skip_permission_denied, srcEc);
+                     !srcEc && it != std::filesystem::recursive_directory_iterator();
+                     it.increment(srcEc)) {
+                    if (it->is_regular_file(srcEc) && it->path().extension() == ".fy") {
+                        srcFiles.push_back(it->path());
+                    }
+                }
+                std::sort(srcFiles.begin(), srcFiles.end());
+                for (const auto& sf : srcFiles) {
+                    const auto sz = std::filesystem::file_size(sf, srcEc);
+                    const auto mt = std::filesystem::last_write_time(sf, srcEc).time_since_epoch().count();
+                    cacheSha.update(sf.string());
+                    cacheSha.update(std::to_string(static_cast<long long>(sz)) + ":" + std::to_string(static_cast<long long>(mt)));
+                    cacheSha.update("\xFE");
+                }
+            }
+            cacheSha.update(FEYRN_VERSION);
+            cacheSha.update("\0");
+            cacheSha.update(entryName);
+            cacheSha.update("\0");
+            if (forcedMode) cacheSha.update(std::to_string(static_cast<int>(*forcedMode)));
+            std::error_code exeEc2;
+            if (std::filesystem::exists("/proc/self/exe", exeEc2)) {
+                const auto sz = std::filesystem::file_size("/proc/self/exe", exeEc2);
+                const auto mt = std::filesystem::last_write_time("/proc/self/exe", exeEc2).time_since_epoch().count();
+                cacheSha.update(std::to_string(static_cast<long long>(sz)) + ":" + std::to_string(static_cast<long long>(mt)));
+            }
             const std::string hexKey = cacheSha.finalizeHex();
             const auto home = platform::homeDir();
             const std::filesystem::path cacheDir = home.empty()
@@ -401,7 +464,26 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                     }
                     const std::string resolvedEntry = resolveEntryPoint(cachedMod, entryName, !programArgs.empty());
                     if (!resolvedEntry.empty()) {
+                        const bool useJit = (forcedMode && *forcedMode == TargetMode::JIT);
                         const auto tVm = Clock::now();
+                        std::vector<PhaseTiming> cPhases;
+                        cPhases.push_back(PhaseTiming{"CACHE", cacheMs, "hit " + runCacheFile.filename().string(), true});
+                        if (useJit) {
+                            JitEngine jit;
+                            const JitResult jres = jit.execute(cachedMod, resolvedEntry, programArgs);
+                            const double jMs = msSince(tVm);
+                            cPhases.push_back(PhaseTiming{"JIT", jMs,
+                                (jres.usedNativeJit ? ("native x86-64 (" + std::to_string(jres.codeBytes) + "B)") : std::string("vm-fallback")) +
+                                    ", leaks=" + std::to_string(jres.liveOwnedAfterRun),
+                                jres.ok});
+                            if (!quietMode) std::cout << renderer.renderPipelineBanner(resolvedEntry, cPhases, debugMode);
+                            for (const auto& line : jres.output) std::cout << line << '\n';
+                            if (!jres.ok) {
+                                std::cerr << "JIT error: " << jres.error << "\n";
+                                return EXIT_FAILURE;
+                            }
+                            return EXIT_SUCCESS;
+                        }
                         VirtualMachine vm;
                         VmConfig vmCfg{
                             .debugTrace = debugMode,
@@ -411,8 +493,6 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
                         };
                         const VmResult res = vm.execute(cachedMod, resolvedEntry, vmCfg);
                         const double vmMs = msSince(tVm);
-                        std::vector<PhaseTiming> cPhases;
-                        cPhases.push_back(PhaseTiming{"CACHE", cacheMs, "hit " + runCacheFile.filename().string(), true});
                         cPhases.push_back(PhaseTiming{"VM", vmMs,
                             res.ok ? (std::to_string(res.instructionsExecuted) + " ops, leaks=" + std::to_string(res.liveOwnedAfterRun))
                                    : "runtime error",
@@ -796,7 +876,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             return false;
         }();
         const bool isRunCmd = (command == "run");
-        const bool isCompileCmd = (command == "check" || command == "build");
+        const bool isCompileCmd = (command == "check" || command == "build" || command == "fix");
 
         auto tryAddLocalKnFile = [&](const std::filesystem::path& fp) {
             std::error_code ec;
@@ -974,9 +1054,63 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         }
     }
 
+    // Demand-driven stdlib filtering: always include `feyrn.core`, plus only transitively imported sub-packages
+    // (`io`, `net`, `net.http`, `crypto`, `util`, `db`) for faster cold compilation on run/build/check/test.
     std::vector<const Program*> allProgs;
     allProgs.reserve(coreUnits.size() + units.size());
+    std::unordered_set<std::string> neededNs;
+    neededNs.insert("feyrn.core");
+    auto collectNsFromImports = [&](const Program& p) {
+        for (const auto& imp : p.imports) {
+            if (imp.path.size() >= 2 && imp.path[0] == "feyrn") {
+                const std::string sub = "feyrn." + std::string(imp.path[1]);
+                neededNs.insert(sub);
+                if (imp.path.size() >= 3 && imp.path[1] == "net" && imp.path[2] == "http") {
+                    neededNs.insert("feyrn.net.http");
+                }
+                if (sub == "feyrn.net") {
+                    neededNs.insert("feyrn.net.http");
+                }
+                if (imp.isWildcard && imp.path.size() == 1) {
+                    neededNs.insert("feyrn.io");
+                    neededNs.insert("feyrn.net");
+                    neededNs.insert("feyrn.net.http");
+                    neededNs.insert("feyrn.crypto");
+                    neededNs.insert("feyrn.util");
+                    neededNs.insert("feyrn.db");
+                }
+            }
+        }
+    };
+    auto progNsKey = [](const Program& p) -> std::string {
+        std::string out;
+        for (size_t i = 0; i < p.namespacePath.size(); ++i) {
+            if (i > 0) out.push_back('.');
+            out.append(p.namespacePath[i]);
+        }
+        return out;
+    };
+    // If a file uses any non-import fallback or `props`, stay safe by checking transitive imports
+    for (const auto& u : units) collectNsFromImports(u.program);
+    bool addedTransitive = true;
+    while (addedTransitive) {
+        addedTransitive = false;
+        const size_t before = neededNs.size();
+        for (const auto& cu : coreUnits) {
+            const std::string ns = progNsKey(cu.program);
+            if (neededNs.contains(ns)) {
+                collectNsFromImports(cu.program);
+            }
+        }
+        if (neededNs.size() != before) addedTransitive = true;
+    }
+    const bool useFilteredStdlib = (command == "run" || command == "build" || command == "check" || command == "test");
+
     for (const auto& cu : coreUnits) {
+        if (useFilteredStdlib) {
+            const std::string ns = progNsKey(cu.program);
+            if (!ns.empty() && !neededNs.contains(ns)) continue;
+        }
         std::error_code ec;
         const auto cuCanon = std::filesystem::weakly_canonical(cu.filename, ec);
         bool overriddenByUser = false;
@@ -1011,6 +1145,12 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     const std::string_view primarySrc = units[primaryUnitIdx].source;
     const std::string& primaryName = units[primaryUnitIdx].filename;
 
+    std::vector<Diagnostic> renderedDiags;
+    std::vector<std::string_view> renderedDiagSrcs;
+    std::vector<std::string> renderedDiagPaths;
+    size_t errorCount = 0;
+    size_t warningCount = 0;
+
     for (const auto& d : sema.diagnostics) {
         const LoadedUnit* diagUnit = nullptr;
         if (d.span.fileId >= 0x8000u && (d.span.fileId - 0x8000u) < coreUnits.size()) {
@@ -1032,13 +1172,113 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             .secondarySpan = d.secondarySpan,
             .secondaryLabel = d.secondaryLabel
         };
-        std::cerr << renderer.render(diag, diagSrc);
+        if (d.isWarning) ++warningCount;
+        else ++errorCount;
+        if (command == "fix") {
+            renderedDiags.push_back(std::move(diag));
+            renderedDiagSrcs.push_back(diagSrc);
+            renderedDiagPaths.push_back(!diagUnit->program.sourcePath.empty() ? diagUnit->program.sourcePath : diagName);
+        } else if (jsonMode && command == "check") {
+            renderedDiags.push_back(std::move(diag));
+            renderedDiagSrcs.push_back(diagSrc);
+            renderedDiagPaths.push_back(!diagUnit->program.sourcePath.empty() ? diagUnit->program.sourcePath : diagName);
+        } else {
+            std::cerr << renderer.render(diag, diagSrc);
+        }
     }
 
     std::vector<PhaseTiming> phases;
     phases.push_back(PhaseTiming{"LEX",   totalLexMs,   std::to_string(totalTokens) + " tokens", true});
     phases.push_back(PhaseTiming{"PARSE", totalParseMs, std::to_string(totalDecls) + " top-level decls", true});
     phases.push_back(PhaseTiming{"SEMA",  semaMs,       std::to_string(sema.classes.size()) + " types verified", !sema.hasErrors()});
+
+    if (command == "fix") {
+        // Group inferred edits by file path
+        std::map<std::string, std::vector<QuickFixEdit>> editsByFile;
+        for (size_t i = 0; i < renderedDiags.size(); ++i) {
+            const auto& d = renderedDiags[i];
+            if (d.filename.empty() || d.filename.starts_with("<")) continue;
+            const std::string& fullPath = (i < renderedDiagPaths.size() && !renderedDiagPaths[i].empty())
+                ? renderedDiagPaths[i] : d.filename;
+            auto inferred = DiagnosticRenderer::inferEdits(d, renderedDiagSrcs[i]);
+            for (auto& ed : inferred) {
+                editsByFile[fullPath].push_back(std::move(ed));
+            }
+        }
+        auto lineColToOffset = [](std::string_view src, uint32_t line, uint32_t col) -> size_t {
+            uint32_t curLine = 1;
+            size_t i = 0;
+            while (i < src.size() && curLine < line) {
+                if (src[i] == '\n') ++curLine;
+                ++i;
+            }
+            size_t off = i + (col > 0 ? (col - 1) : 0);
+            return std::min(off, src.size());
+        };
+        size_t totalApplied = 0;
+        std::ostringstream jsonEdits;
+        bool firstJson = true;
+        for (auto& [path, fileEdits] : editsByFile) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) continue;
+            std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            std::sort(fileEdits.begin(), fileEdits.end(), [](const QuickFixEdit& a, const QuickFixEdit& b) {
+                if (a.line != b.line) return a.line > b.line;
+                return a.column > b.column;
+            });
+            size_t lastStart = std::string::npos;
+            size_t appliedHere = 0;
+            for (const auto& ed : fileEdits) {
+                const size_t s = lineColToOffset(content, ed.line, ed.column);
+                const size_t e = lineColToOffset(content, ed.endLine, ed.endColumn);
+                if (lastStart != std::string::npos && e > lastStart) continue;
+                if (s > e || e > content.size()) continue;
+                content.replace(s, e - s, ed.replacement);
+                lastStart = s;
+                ++appliedHere;
+                ++totalApplied;
+                if (!firstJson) jsonEdits << ",";
+                firstJson = false;
+                jsonEdits << "{\"file\":\"" << DiagnosticRenderer::jsonEscape(path)
+                          << "\",\"line\":" << ed.line
+                          << ",\"column\":" << ed.column
+                          << ",\"endLine\":" << ed.endLine
+                          << ",\"endColumn\":" << ed.endColumn
+                          << ",\"title\":\"" << DiagnosticRenderer::jsonEscape(ed.title)
+                          << "\",\"replacement\":\"" << DiagnosticRenderer::jsonEscape(ed.replacement) << "\"}";
+            }
+            if (!dryRunMode && appliedHere > 0) {
+                std::ofstream out(path, std::ios::binary | std::ios::trunc);
+                if (out) out << content;
+            }
+        }
+        if (jsonMode) {
+            std::cout << "{\"ok\":true,\"command\":\"fix\",\"dryRun\":" << (dryRunMode ? "true" : "false")
+                      << ",\"appliedCount\":" << totalApplied
+                      << ",\"edits\":[" << jsonEdits.str() << "]}\n";
+        } else {
+            std::cout << (dryRunMode ? "Dry-run: " : "Applied ") << totalApplied << " fix(es) across "
+                      << editsByFile.size() << " file(s).\n";
+        }
+        return EXIT_SUCCESS;
+    }
+
+    if (command == "check" && jsonMode) {
+        std::cout << "{\"ok\":" << (!sema.hasErrors() ? "true" : "false")
+                  << ",\"command\":\"check\""
+                  << ",\"errorCount\":" << errorCount
+                  << ",\"warningCount\":" << warningCount
+                  << ",\"typesVerified\":" << sema.classes.size()
+                  << ",\"elapsedMs\":" << std::fixed << std::setprecision(2) << (totalLexMs + totalParseMs + semaMs)
+                  << ",\"diagnostics\":[";
+        for (size_t i = 0; i < renderedDiags.size(); ++i) {
+            if (i > 0) std::cout << ",";
+            std::cout << DiagnosticRenderer::renderJson(renderedDiags[i], renderedDiagSrcs[i]);
+        }
+        std::cout << "]}\n";
+        return sema.hasErrors() ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
 
     if (sema.hasErrors()) {
         std::cerr << renderer.renderPipelineBanner(primaryName, phases, debugMode);
@@ -1048,6 +1288,152 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
     if (command == "check") {
         if (!quietMode) std::cout << renderer.renderPipelineBanner(primaryName, phases, debugMode);
         return EXIT_SUCCESS;
+    }
+
+    if (command == "test") {
+        std::vector<const Program*> userProgs;
+        userProgs.reserve(units.size());
+        for (const auto& u : units) userProgs.push_back(&u.program);
+        Compiler compiler;
+        const CompileResult compiled = compiler.compile(userProgs, sema);
+        if (!compiled.ok()) {
+            if (jsonMode) {
+                std::cout << "{\"ok\":false,\"command\":\"test\",\"passed\":0,\"failed\":0,\"total\":0,\"error\":\"Compilation failed\",\"tests\":[]}\n";
+            } else {
+                for (const auto& e : compiled.errors) {
+                    std::cerr << renderer.render(Diagnostic{
+                        .severity = DiagSeverity::Error, .code = "E3001", .message = e.message,
+                        .filename = primaryName, .span = e.span
+                    }, primarySrc);
+                }
+            }
+            return EXIT_FAILURE;
+        }
+
+        struct DiscoveredTest {
+            std::string entry{};
+            std::string displayName{};
+            bool isProperty = false;
+            int trials = 25;
+            std::vector<std::string> paramTypes{};
+        };
+        std::vector<DiscoveredTest> tests;
+        for (const auto& [clsName, clsSym] : sema.classes) {
+            if (!clsSym.decl || clsSym.namespaceName == "feyrn" || clsSym.namespaceName.starts_with("feyrn.")) continue;
+            for (const auto& mSym : clsSym.methods) {
+                if (!mSym.isTest && !mSym.isPropertyTest) continue;
+                const std::string entry = std::string(clsName) + "::" + std::string(mSym.name);
+                const std::string disp = mSym.testName.empty() ? entry : mSym.testName;
+                if (!testFilter.empty() &&
+                    entry.find(testFilter) == std::string::npos &&
+                    disp.find(testFilter) == std::string::npos) {
+                    continue;
+                }
+                DiscoveredTest dt;
+                dt.entry = entry;
+                dt.displayName = disp;
+                dt.isProperty = mSym.isPropertyTest;
+                dt.trials = mSym.propertyTrials > 0 ? mSym.propertyTrials : 25;
+                if (mSym.decl) {
+                    for (const auto& p : mSym.decl->params) dt.paramTypes.emplace_back(p.type.name);
+                }
+                tests.push_back(std::move(dt));
+            }
+        }
+        std::sort(tests.begin(), tests.end(), [](const DiscoveredTest& a, const DiscoveredTest& b) {
+            return a.entry < b.entry;
+        });
+
+        static const int64_t kIntCases[] = {0, 1, -1, 2, -2, 42, -42, 1000, -1000, 2147483647LL, -2147483648LL};
+        static const char* kStrCases[] = {"", "a", " ", "hello", "0", "Привет", "a\"b\\c"};
+        size_t passed = 0, failed = 0;
+        std::ostringstream jsonTests;
+        for (size_t ti = 0; ti < tests.size(); ++ti) {
+            const auto& t = tests[ti];
+            const auto tStart = Clock::now();
+            bool ok = true;
+            std::string errMsg;
+            std::string counterexample;
+            if (!t.isProperty) {
+                VirtualMachine vm;
+                VmConfig cfg;
+                const VmResult res = vm.execute(compiled.module, t.entry, cfg);
+                if (!res.ok) {
+                    ok = false;
+                    errMsg = res.error;
+                }
+            } else {
+                const int runs = std::max(1, std::min(t.trials, 64));
+                for (int r = 0; r < runs; ++r) {
+                    std::string ce;
+                    for (size_t pi = 0; pi < t.paramTypes.size(); ++pi) {
+                        if (pi > 0) ce += ", ";
+                        const auto& pt = t.paramTypes[pi];
+                        if (pt == "string") {
+                            const char* sv = kStrCases[(r + pi) % 7];
+                            ce += "\"" + std::string(sv) + "\"";
+                        } else if (pt == "bool") {
+                            ce += ((r + pi) % 2 == 0) ? "false" : "true";
+                        } else {
+                            ce += std::to_string(kIntCases[(r + pi) % 11]);
+                        }
+                    }
+                    VirtualMachine vm;
+                    VmConfig cfg;
+                    cfg.initRegs = [&, r](VmHeap&, const BytecodeModule&, uint64_t* regs) {
+                        size_t slot = 0;
+                        for (size_t pi = 0; pi < t.paramTypes.size(); ++pi) {
+                            const auto& pt = t.paramTypes[pi];
+                            if (pt == "string") {
+                                const char* sv = kStrCases[(r + pi) % 7];
+                                StringFrame::storeToSlots(regs + slot, StringFrame::makeFromView(sv));
+                                slot += kStringSlots;
+                            } else if (pt == "bool") {
+                                regs[slot++] = ((r + pi) % 2 == 0) ? 0u : 1u;
+                            } else {
+                                regs[slot++] = static_cast<uint64_t>(kIntCases[(r + pi) % 11]);
+                            }
+                        }
+                    };
+                    const VmResult res = vm.execute(compiled.module, t.entry, cfg);
+                    if (!res.ok) {
+                        ok = false;
+                        errMsg = res.error;
+                        counterexample = ce;
+                        break;
+                    }
+                }
+            }
+            const double tMs = msSince(tStart);
+            if (ok) ++passed; else ++failed;
+            if (jsonMode) {
+                if (ti > 0) jsonTests << ",";
+                jsonTests << "{\"name\":\"" << DiagnosticRenderer::jsonEscape(t.displayName)
+                          << "\",\"entry\":\"" << DiagnosticRenderer::jsonEscape(t.entry)
+                          << "\",\"kind\":\"" << (t.isProperty ? "property" : "test")
+                          << "\",\"ok\":" << (ok ? "true" : "false")
+                          << ",\"elapsedMs\":" << std::fixed << std::setprecision(2) << tMs
+                          << ",\"error\":\"" << DiagnosticRenderer::jsonEscape(errMsg)
+                          << "\",\"counterexample\":\"" << DiagnosticRenderer::jsonEscape(counterexample) << "\"}";
+            } else {
+                std::cout << (ok ? "PASS" : "FAIL") << " [" << (t.isProperty ? "property" : "test") << "] "
+                          << t.displayName << " (" << std::fixed << std::setprecision(2) << tMs << " ms)\n";
+                if (!ok) {
+                    if (!counterexample.empty()) std::cout << "  counterexample: (" << counterexample << ")\n";
+                    if (!errMsg.empty()) std::cout << "  error: " << errMsg << "\n";
+                }
+            }
+        }
+        if (jsonMode) {
+            std::cout << "{\"ok\":" << (failed == 0 ? "true" : "false")
+                      << ",\"command\":\"test\",\"passed\":" << passed
+                      << ",\"failed\":" << failed
+                      << ",\"total\":" << tests.size()
+                      << ",\"tests\":[" << jsonTests.str() << "]}\n";
+        } else {
+            std::cout << "\nTests: " << passed << " passed, " << failed << " failed, " << tests.size() << " total.\n";
+        }
+        return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     if (entryName.empty() && !sema.props.entry.empty()) {
@@ -1174,6 +1560,26 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
         if (FbcSerializer::saveToFile(tmpCache.string(), compiled.module)) {
             std::filesystem::rename(tmpCache, runCacheFile, ec);
             if (ec) std::filesystem::remove(tmpCache, ec);
+            // Auto-prune stale `.fbc` cache entries (keep newest 32 files and <= 128 MB)
+            constexpr size_t kMaxCacheFiles = 32;
+            constexpr uintmax_t kMaxCacheBytes = 128ULL * 1024 * 1024;
+            struct CacheEntry { std::filesystem::path p; std::filesystem::file_time_type t; uintmax_t sz; };
+            std::vector<CacheEntry> entries;
+            std::error_code pec;
+            for (const auto& de : std::filesystem::directory_iterator(runCacheFile.parent_path(), pec)) {
+                if (!de.is_regular_file(pec) || de.path().extension() != ".fbc") continue;
+                entries.push_back(CacheEntry{de.path(), de.last_write_time(pec), de.file_size(pec)});
+            }
+            std::sort(entries.begin(), entries.end(), [](const CacheEntry& a, const CacheEntry& b) {
+                return a.t > b.t;
+            });
+            uintmax_t totalBytes = 0;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                totalBytes += entries[i].sz;
+                if (i >= kMaxCacheFiles || totalBytes > kMaxCacheBytes) {
+                    std::filesystem::remove(entries[i].p, pec);
+                }
+            }
         } else {
             std::filesystem::remove(tmpCache, ec);
         }
@@ -1295,6 +1701,8 @@ void printCliUsage(std::ostream& out) {
         << "  run        Run .fy source files, a .fbc bytecode file, or a .far archive\n"
         << "  build      Compile to .fbc bytecode, LLVM IR (.ll), or native AOT executable\n"
         << "  check      Type-check and analyze Feyrn source files without running\n"
+        << "  test       Run *test and *property methods across project/files\n"
+        << "  fix        Apply compiler-suggested auto-fixes (--dry-run, --json)\n"
         << "  clean      Remove build artifacts (and optional .feyrn cache)\n\n"
         << "Packages & Toolchains:\n"
         << "  install    Fetch and cache Git dependencies declared in props.fy (writes feyrn.lock)\n"
@@ -1314,6 +1722,7 @@ void printCliUsage(std::ostream& out) {
         << "  completions Generate shell tab-completion script (bash | zsh | fish)\n"
         << "  --explain  Explain a compiler diagnostic code (e.g. fy --explain E1001)\n\n"
         << "Global Options:\n"
+        << "  --json       Emit machine-readable JSON output (check, doc, test, fix)\n"
         << "  --no-color   Disable ANSI colors in CLI output and diagnostics\n"
         << "  -h, --help   Show help for the CLI or a specific command\n";
 }
@@ -1732,11 +2141,320 @@ struct LspMemberInfo {
     std::string doc;
 };
 
+struct LspDefEntry {
+    std::string name;
+    std::string kind;
+    std::string owner;
+    std::string ns;
+    std::string type;
+    std::string color;
+    std::string sig;
+    std::string file;
+    int line = 0; // 0-based
+    int col = 0;  // 0-based
+    int endCol = 0;
+};
+
+struct CachedPropsDeps {
+    std::filesystem::file_time_type propsMtime{};
+    bool hasProps = false;
+    std::vector<std::unique_ptr<LoadedUnit>> units;
+    std::vector<std::string> canonFiles; // parallel to units; empty for .far entries
+    std::vector<std::string> depRoots;   // absolute dirs containing dependency .fy sources
+};
+
 struct LspServerState {
     std::unordered_map<std::string, std::string> openDocs; // canonical path -> text
     std::unordered_map<std::string, std::vector<LspMemberInfo>> typeMembers;
     std::unordered_map<std::string, std::vector<std::string>> typeParents;
+    std::unordered_map<std::string, CachedPropsDeps> propsCache; // canonical propsDir -> cached deps
+    std::unordered_set<std::string> depRoots;
+    std::unordered_map<std::string, std::vector<LspDefEntry>> defsByName;
+    std::unordered_map<std::string, std::vector<LspDefEntry>> fileSemDefs;
 };
+
+static std::optional<int> lspExtractJsonInt(std::string_view json, std::string_view key, size_t startPos = 0) {
+    const std::string pat = "\"" + std::string(key) + "\"";
+    size_t pos = json.find(pat, startPos);
+    if (pos == std::string_view::npos) return std::nullopt;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string_view::npos) return std::nullopt;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size()) return std::nullopt;
+    bool neg = false;
+    if (json[pos] == '-') { neg = true; ++pos; }
+    if (pos >= json.size() || !std::isdigit(static_cast<unsigned char>(json[pos]))) return std::nullopt;
+    int val = 0;
+    while (pos < json.size() && std::isdigit(static_cast<unsigned char>(json[pos]))) {
+        val = val * 10 + (json[pos] - '0');
+        ++pos;
+    }
+    return neg ? -val : val;
+}
+
+static bool lspFindIdentAt(std::string_view text, int targetLine0, int targetCol0,
+                           std::string& outName, std::string& outReceiver, int& outStartCol, int& outEndCol) {
+    size_t lineStart = 0;
+    int curLine = 0;
+    while (curLine < targetLine0 && lineStart < text.size()) {
+        size_t nl = text.find('\n', lineStart);
+        if (nl == std::string_view::npos) return false;
+        lineStart = nl + 1;
+        ++curLine;
+    }
+    size_t lineEnd = text.find('\n', lineStart);
+    if (lineEnd == std::string_view::npos) lineEnd = text.size();
+    if (targetCol0 < 0 || lineStart + static_cast<size_t>(targetCol0) > lineEnd) return false;
+
+    auto isIdCh = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    size_t pos = lineStart + static_cast<size_t>(targetCol0);
+    if (pos == lineEnd || !isIdCh(text[pos])) {
+        if (pos > lineStart && isIdCh(text[pos - 1])) --pos;
+        else return false;
+    }
+    size_t s = pos;
+    while (s > lineStart && isIdCh(text[s - 1])) --s;
+    size_t e = pos;
+    while (e < lineEnd && isIdCh(text[e])) ++e;
+    if (s == e) return false;
+    outName = std::string(text.substr(s, e - s));
+    outStartCol = static_cast<int>(s - lineStart);
+    outEndCol = static_cast<int>(e - lineStart);
+    outReceiver.clear();
+    size_t p = s;
+    while (p > lineStart && (text[p - 1] == ' ' || text[p - 1] == '\t')) --p;
+    if (p > lineStart && (text[p - 1] == '.' || text[p - 1] == '?')) {
+        while (p > lineStart && (text[p - 1] == '.' || text[p - 1] == '?')) --p;
+        while (p > lineStart && (text[p - 1] == ' ' || text[p - 1] == '\t')) --p;
+        size_t re = p;
+        size_t rs = re;
+        while (rs > lineStart && isIdCh(text[rs - 1])) --rs;
+        if (rs < re) outReceiver = std::string(text.substr(rs, re - rs));
+    }
+    return true;
+}
+
+static std::string lspNormalizePath(std::string p);
+static std::string lspTypeRefToStr(const feyrn::frontend::TypeRef& tr);
+static std::string lspJoinNamespace(const std::vector<std::string_view>& parts) {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out.push_back('.');
+        out.append(parts[i]);
+    }
+    return out;
+}
+
+static void lspIndexProgramDefs(const Program& prog,
+                                const std::string& filePath,
+                                const std::string& src,
+                                LspServerState& state) {
+    if (filePath.empty()) return;
+    const std::string normFp = lspNormalizePath(filePath);
+    const std::string ns = lspJoinNamespace(prog.namespacePath);
+    auto offsetToLineCol = [&](size_t pos, int& l0, int& c0) {
+        int ln = 0, cl = 0;
+        for (size_t i = 0; i < pos && i < src.size(); ++i) {
+            if (src[i] == '\n') { ++ln; cl = 0; } else ++cl;
+        }
+        l0 = ln; c0 = cl;
+    };
+    auto isIdentCh = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    auto findMemberDeclPos = [&](size_t clsBodyStart, std::string_view name, bool isField, int& l0, int& c0) -> bool {
+        if (name.empty() || clsBodyStart >= src.size()) return false;
+        size_t p = clsBodyStart;
+        bool inStr = false;
+        while (p < src.size()) {
+            char c = src[p];
+            if (inStr) {
+                if (c == '\\' && p + 1 < src.size()) { p += 2; continue; }
+                if (c == '"') inStr = false;
+                ++p; continue;
+            }
+            if (c == '/' && p + 1 < src.size() && src[p + 1] == '/') {
+                while (p < src.size() && src[p] != '\n') ++p;
+                continue;
+            }
+            if (c == '/' && p + 1 < src.size() && src[p + 1] == '*') {
+                p += 2;
+                while (p + 1 < src.size() && !(src[p] == '*' && src[p + 1] == '/')) ++p;
+                p = std::min(src.size(), p + 2);
+                continue;
+            }
+            if (c == '"') { inStr = true; ++p; continue; }
+            if (src.compare(p, name.size(), name) == 0) {
+                const bool okL = (p == 0) || (!isIdentCh(src[p - 1]) && src[p - 1] != '.');
+                const size_t end = p + name.size();
+                const bool okR = (end >= src.size()) || !isIdentCh(src[end]);
+                if (okL && okR) {
+                    if (isField) {
+                        size_t b = p;
+                        while (b > 0 && (src[b - 1] == ' ' || src[b - 1] == '\t')) --b;
+                        if (b >= 5 && src.compare(b - 5, 5, "field") == 0) {
+                            offsetToLineCol(p, l0, c0);
+                            return true;
+                        }
+                    } else {
+                        size_t f = end;
+                        while (f < src.size() && (src[f] == ' ' || src[f] == '\t')) ++f;
+                        if (f < src.size() && (src[f] == '<' || src[f] == '(' || src[f] == '{' || src[f] == '=' || src[f] == ';')) {
+                            // Make sure it's not preceded by `<-` or `=` or `:` (assignment/usage)
+                            size_t b = p;
+                            while (b > 0 && (src[b - 1] == ' ' || src[b - 1] == '\t')) --b;
+                            const bool notUsage = (b == 0) || (src[b - 1] != '=' && src[b - 1] != ':' && src[b - 1] != '-' && src[b - 1] != ',');
+                            if (notUsage) {
+                                offsetToLineCol(p, l0, c0);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            ++p;
+        }
+        return false;
+    };
+    auto findClassDeclPos = [&](std::string_view clsName, size_t& outBodyStart, int& l0, int& c0) -> bool {
+        static constexpr std::string_view kDeclKws[] = {
+            "class ", "frame ", "contract ", "lambda-contract ", "enum ", "template ", "mark ", "mark-processor "
+        };
+        for (std::string_view kw : kDeclKws) {
+            std::string pat = std::string(kw) + std::string(clsName);
+            size_t p = src.find(pat);
+            while (p != std::string::npos) {
+                const bool okL = (p == 0) || !isIdentCh(src[p - 1]);
+                const size_t namePos = p + kw.size();
+                const size_t end = namePos + clsName.size();
+                const bool okR = (end >= src.size()) || !isIdentCh(src[end]);
+                if (okL && okR) {
+                    offsetToLineCol(namePos, l0, c0);
+                    outBodyStart = end;
+                    return true;
+                }
+                p = src.find(pat, p + 1);
+            }
+        }
+        return false;
+    };
+    auto addDef = [&](LspDefEntry e) {
+        auto& vec = state.defsByName[e.name];
+        for (auto& ex : vec) {
+            if (ex.file == e.file && ex.line == e.line && ex.col == e.col && ex.kind == e.kind) {
+                ex = std::move(e);
+                return;
+            }
+        }
+        vec.push_back(std::move(e));
+    };
+    for (const auto& d : prog.declarations) {
+        if (!d) continue;
+        if (const auto* cd = std::get_if<ClassDecl>(&d->node)) {
+            if (cd->name.empty()) continue;
+            int l0 = std::max(0, static_cast<int>(d->span.line) - 1);
+            int c0 = std::max(0, static_cast<int>(d->span.column) - 1);
+            size_t bodyStart = (d->span.offset < src.size()) ? static_cast<size_t>(d->span.offset) : 0;
+            findClassDeclPos(cd->name, bodyStart, l0, c0);
+            std::string kind = cd->isFrame ? "frame" : (cd->isContract ? "contract" : (cd->isEnum ? "enum" : (cd->isMark ? "mark" : (cd->isTemplate ? "template" : "class"))));
+            addDef(LspDefEntry{std::string(cd->name), kind, "", ns, "", "", kind + " " + std::string(cd->name), normFp, l0, c0, c0 + static_cast<int>(cd->name.size())});
+            for (const auto& f : cd->fields) {
+                if (f.name.empty()) continue;
+                int fl = l0, fc = c0;
+                findMemberDeclPos(bodyStart, f.name, true, fl, fc);
+                std::string ft = f.type ? lspTypeRefToStr(*f.type) : "";
+                addDef(LspDefEntry{std::string(f.name), "field", std::string(cd->name), ns, ft, "", "field " + std::string(f.name) + (ft.empty() ? "" : ": " + ft), normFp, fl, fc, fc + static_cast<int>(f.name.size())});
+            }
+            for (const auto& m : cd->methods) {
+                if (m.name.empty()) continue;
+                int ml = l0, mc = c0;
+                findMemberDeclPos(bodyStart, m.name, false, ml, mc);
+                std::string rt = "none";
+                if (!m.returnTypes.empty()) {
+                    rt.clear();
+                    for (size_t ri = 0; ri < m.returnTypes.size(); ++ri) {
+                        if (ri > 0) rt += ", ";
+                        rt += lspTypeRefToStr(m.returnTypes[ri]);
+                    }
+                }
+                addDef(LspDefEntry{std::string(m.name), "method", std::string(cd->name), ns, rt, "", std::string(m.name) + " (" + rt + ")", normFp, ml, mc, mc + static_cast<int>(m.name.size())});
+            }
+        }
+    }
+}
+
+static std::optional<LspDefEntry> lspResolveAt(const std::string& uri,
+                                               int line0,
+                                               int col0,
+                                               const LspServerState& state) {
+    const std::string normPath = lspNormalizePath(lspUriToPath(uri));
+    auto dit = state.openDocs.find(normPath);
+    if (dit == state.openDocs.end()) return std::nullopt;
+    std::string ident, recv;
+    int sCol = 0, eCol = 0;
+    if (!lspFindIdentAt(dit->second, line0, col0, ident, recv, sCol, eCol)) return std::nullopt;
+
+    // 1. Exact local / param / field semantic entry in this file
+    if (auto fit = state.fileSemDefs.find(normPath); fit != state.fileSemDefs.end()) {
+        const LspDefEntry* bestDecl = nullptr;
+        for (const auto& sd : fit->second) {
+            if (sd.line == line0 && sd.col <= col0 && col0 <= sd.endCol && sd.name == ident) {
+                if (sd.kind == "varDecl" || sd.kind == "fieldDecl" || sd.kind == "paramDecl") {
+                    return sd;
+                }
+                // varRef: find matching declaration with same name in this file before or near line
+                for (const auto& cand : fit->second) {
+                    if (cand.name == ident && (cand.kind == "varDecl" || cand.kind == "fieldDecl" || cand.kind == "paramDecl")) {
+                        if (cand.line <= line0 && (!bestDecl || cand.line >= bestDecl->line)) {
+                            bestDecl = &cand;
+                        }
+                    }
+                }
+                if (bestDecl) return *bestDecl;
+                return sd;
+            }
+        }
+    }
+
+    // 2. Qualified member lookup via receiver type
+    if (!recv.empty() && recv != "this") {
+        std::string recvType = recv;
+        if (auto fit = state.fileSemDefs.find(normPath); fit != state.fileSemDefs.end()) {
+            for (const auto& sd : fit->second) {
+                if (sd.name == recv && !sd.type.empty() && sd.line <= line0) {
+                    recvType = sd.type;
+                }
+            }
+        }
+        while (!recvType.empty() && (recvType.back() == '?' || recvType.back() == '~')) recvType.pop_back();
+        if (auto ang = recvType.find('<'); ang != std::string::npos) recvType = recvType.substr(0, ang);
+        if (auto mit = state.defsByName.find(ident); mit != state.defsByName.end()) {
+            for (const auto& d : mit->second) {
+                if (d.owner == recvType) return d;
+            }
+            // Walk parent types
+            if (auto pit = state.typeParents.find(recvType); pit != state.typeParents.end()) {
+                for (const auto& par : pit->second) {
+                    for (const auto& d : mit->second) {
+                        if (d.owner == par) return d;
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Global/top-level definition (prefer top-level class/frame/contract/enum/mark)
+    if (auto mit = state.defsByName.find(ident); mit != state.defsByName.end()) {
+        for (const auto& d : mit->second) {
+            if (d.owner.empty()) return d;
+        }
+        if (!mit->second.empty()) return mit->second.front();
+    }
+    return std::nullopt;
+}
 
 static std::string lspNormalizePath(std::string p) {
     for (char& ch : p) if (ch == '\\') ch = '/';
@@ -2061,6 +2779,201 @@ static void lspHandleTypeMembers(const std::string& idStr,
     lspSendMessage(resp);
 }
 
+static const CachedPropsDeps* lspGetOrLoadPropsDeps(const std::filesystem::path& propsDir,
+                                                     const std::vector<LoadedUnit>& coreUnits,
+                                                     LspServerState& state) {
+    std::error_code ec;
+    const std::filesystem::path propsFile = propsDir / "props.fy";
+    if (!std::filesystem::is_regular_file(propsFile, ec)) return nullptr;
+    const std::string key = lspNormalizePath(propsDir.string());
+    const auto mtime = std::filesystem::last_write_time(propsFile, ec);
+    if (ec) return nullptr;
+
+    if (auto it = state.propsCache.find(key); it != state.propsCache.end()) {
+        if (it->second.hasProps && it->second.propsMtime == mtime) {
+            return &it->second;
+        }
+    }
+
+    auto propsUnit = std::make_unique<LoadedUnit>(loadFile(propsFile, 1));
+    if (!propsUnit->ok) return nullptr;
+
+    ProjectProps preProps = TypeChecker::parseProps({&propsUnit->program});
+    std::vector<const Program*> coreProgPtrs;
+    coreProgPtrs.reserve(coreUnits.size());
+    for (const auto& cu : coreUnits) coreProgPtrs.push_back(&cu.program);
+    std::string propsErr;
+    PropsExecOptions peo;
+    peo.allowUnsafeProps = false;
+    executeProps(coreProgPtrs, {&propsUnit->program}, preProps, &propsErr, peo);
+
+    std::unique_ptr<LoadedUnit> parentUnit;
+    if (!preProps.parent.empty()) {
+        std::error_code pec;
+        std::filesystem::path parentPath(preProps.parent);
+        if (parentPath.is_relative()) parentPath = propsDir / parentPath;
+        if (std::filesystem::is_directory(parentPath, pec)) parentPath /= "props.fy";
+        if (std::filesystem::is_regular_file(parentPath, pec)) {
+            parentUnit = std::make_unique<LoadedUnit>(loadFile(parentPath, 1));
+            if (parentUnit->ok) {
+                ProjectProps parentProps = TypeChecker::parseProps({&parentUnit->program});
+                std::string pErr;
+                executeProps(coreProgPtrs, {&parentUnit->program}, parentProps, &pErr, peo);
+                mergeParentProps(parentProps, preProps);
+            }
+        }
+    }
+    applyManagedDependencies(preProps);
+
+    std::vector<std::string> activeExcludes = preProps.excludeDeps;
+    for (const auto& de : preProps.dependencyEntries) {
+        activeExcludes.insert(activeExcludes.end(), de.exclude.begin(), de.exclude.end());
+    }
+
+    CachedPropsDeps cache;
+    cache.hasProps = true;
+    cache.propsMtime = mtime;
+
+    std::unordered_set<std::string> loadedCanon;
+    std::set<std::string> visitedSpecs;
+    auto isIgnoredDir = [](const std::filesystem::path& p) {
+        const std::string name = p.filename().string();
+        return name == ".git" || name == ".feyrn" || name == "build" ||
+               name == "build-release" || name == ".gradle" || name == ".idea" ||
+               name == "tests" || name == "test" ||
+               name == "examples" || name == "example";
+    };
+
+    const auto selfRootCanon = lspNormalizePath(propsDir.string());
+    auto loadExtra = [&](auto& self,
+                         const std::string& rawPath,
+                         const std::filesystem::path& baseDir,
+                         const std::vector<std::string>& repos) -> void {
+        if (rawPath.empty()) return;
+        if (isDependencyExcluded(rawPath, activeExcludes)) return;
+        const std::string visitKey = baseDir.string() + "::" + rawPath;
+        if (!visitedSpecs.insert(visitKey).second) return;
+
+        std::error_code dec;
+        std::filesystem::path p;
+        const PackageSpec spec = parsePackageSpec(rawPath, baseDir, repos);
+        if (spec.isRemote) {
+            std::string fetchErr;
+            if (!fetchRemotePackage(spec, propsDir, false, true, p, fetchErr, preProps.snapshotPolicy)) {
+                return;
+            }
+        } else {
+            p = std::filesystem::path(rawPath);
+            if (p.is_relative() && !baseDir.empty()) p = baseDir / p;
+        }
+        p = std::filesystem::weakly_canonical(p, dec);
+        if (p.empty() || !std::filesystem::exists(p, dec)) return;
+
+        auto addFile = [&](const std::filesystem::path& fp) {
+            const auto cf = std::filesystem::weakly_canonical(fp, dec);
+            if (cf.empty()) return;
+            const std::string cfStr = lspNormalizePath(cf.string());
+            if (cfStr.starts_with(selfRootCanon + "/src/")) return;
+            if (!loadedCanon.insert(cfStr).second) return;
+            auto dep = std::make_unique<LoadedUnit>(loadFile(cf, 1));
+            if (!dep->ok) return;
+            cache.units.push_back(std::move(dep));
+            cache.canonFiles.push_back(cfStr);
+        };
+
+        if (std::filesystem::is_regular_file(p, dec) && p.extension() == ".far") {
+            std::string kerr;
+            if (const auto arch = FarArchive::readFromFile(p, &kerr)) {
+                uint64_t h = 14695981039346656037ULL;
+                const std::string pStr = p.string();
+                for (unsigned char c : pStr) { h ^= c; h *= 1099511628211ULL; }
+                char hBuf[20];
+                std::snprintf(hBuf, sizeof(hBuf), "%016llx", static_cast<unsigned long long>(h));
+                const std::filesystem::path extractRoot = getFeyrnHomeDir() / "cache" / "ide-sources" /
+                    (p.stem().string() + "-" + hBuf);
+                const auto farMtime = std::filesystem::last_write_time(p, dec);
+                const bool needExtract = !std::filesystem::is_directory(extractRoot, dec) ||
+                    (std::filesystem::last_write_time(extractRoot, dec) < farMtime);
+                if (needExtract) {
+                    std::filesystem::create_directories(extractRoot, dec);
+                }
+                for (const FarEntry* e : arch->entriesWithPrefix("sources/")) {
+                    if (!e->path.ends_with(".fy")) continue;
+                    std::string src(e->data.begin(), e->data.end());
+                    std::string rel = e->path.substr(std::string_view("sources/").size());
+                    const std::filesystem::path outPath = extractRoot / rel;
+                    if (needExtract || !std::filesystem::is_regular_file(outPath, dec)) {
+                        std::filesystem::create_directories(outPath.parent_path(), dec);
+                        if (std::filesystem::exists(outPath, dec)) {
+                            std::filesystem::permissions(outPath, std::filesystem::perms::owner_write,
+                                                         std::filesystem::perm_options::add, dec);
+                        }
+                        std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+                        out.write(src.data(), static_cast<std::streamsize>(src.size()));
+                        out.close();
+                        std::filesystem::permissions(outPath,
+                                                     std::filesystem::perms::owner_read |
+                                                     std::filesystem::perms::group_read |
+                                                     std::filesystem::perms::others_read,
+                                                     std::filesystem::perm_options::replace, dec);
+                    }
+                    auto dep = std::make_unique<LoadedUnit>(
+                        loadSource(outPath.string(), std::move(src), 1));
+                    if (!dep->ok) continue;
+                    dep->program.sourcePath = outPath.string();
+                    cache.units.push_back(std::move(dep));
+                    cache.canonFiles.push_back(lspNormalizePath(outPath.string()));
+                }
+                const std::string erStr = lspNormalizePath(extractRoot.string());
+                cache.depRoots.push_back(erStr);
+                state.depRoots.insert(erStr);
+            }
+        } else if (std::filesystem::is_regular_file(p, dec) && p.extension() == ".fy") {
+            addFile(p);
+        } else if (std::filesystem::is_directory(p, dec)) {
+            const std::filesystem::path dirRoot = std::filesystem::is_directory(p / "src", dec) ? (p / "src") : p;
+            const std::string drStr = lspNormalizePath(dirRoot.string());
+            cache.depRoots.push_back(drStr);
+            state.depRoots.insert(drStr);
+            const auto subPropsPath = p / "props.fy";
+            if (std::filesystem::is_regular_file(subPropsPath, dec)) {
+                auto subUnit = std::make_unique<LoadedUnit>(loadFile(subPropsPath, 1));
+                if (subUnit->ok) {
+                    ProjectProps subProps = TypeChecker::parseProps({&subUnit->program});
+                    std::string sErr;
+                    executeProps(coreProgPtrs, {&subUnit->program}, subProps, &sErr, peo);
+                    for (const auto& plug : subProps.plugins) self(self, plug, p, subProps.repositories);
+                    for (const auto& dep : subProps.depends) self(self, dep, p, subProps.repositories);
+                    for (const auto& sh : subProps.shade) self(self, sh, p, subProps.repositories);
+                    for (const auto& co : subProps.compileOnly) self(self, co, p, subProps.repositories);
+                }
+            }
+            for (auto it = std::filesystem::recursive_directory_iterator(
+                     p, std::filesystem::directory_options::skip_permission_denied, dec);
+                 !dec && it != std::filesystem::recursive_directory_iterator();
+                 it.increment(dec)) {
+                if (it->is_directory(dec) && isIgnoredDir(it->path())) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                if (it->is_regular_file(dec) &&
+                    it->path().extension() == ".fy" &&
+                    it->path().filename() != "props.fy") {
+                    addFile(it->path());
+                }
+            }
+        }
+    };
+
+    for (const auto& plug : preProps.plugins) loadExtra(loadExtra, plug, propsDir, preProps.repositories);
+    for (const auto& dep : preProps.depends) loadExtra(loadExtra, dep, propsDir, preProps.repositories);
+    for (const auto& sh : preProps.shade) loadExtra(loadExtra, sh, propsDir, preProps.repositories);
+    for (const auto& co : preProps.compileOnly) loadExtra(loadExtra, co, propsDir, preProps.repositories);
+
+    auto [insIt, _] = state.propsCache.insert_or_assign(key, std::move(cache));
+    return &insIt->second;
+}
+
 static void lspPublishDiagnostics(const std::string& uri,
                                   const std::string& text,
                                   const std::vector<LoadedUnit>& coreUnits,
@@ -2120,8 +3033,9 @@ static void lspPublishDiagnostics(const std::string& uri,
             }
         }
 
-        // Load sibling project `.fy` files so user classes/contracts/frames across files are visible
+        // Load sibling project `.fy` files AND props.fy dependencies so user classes/contracts/frames/marks are visible
         std::vector<LoadedUnit> peerUnits;
+        const CachedPropsDeps* propsDeps = nullptr;
         std::unordered_set<std::string> seenCanon;
         std::error_code ec;
         std::filesystem::path filePath(filename);
@@ -2132,12 +3046,14 @@ static void lspPublishDiagnostics(const std::string& uri,
         if (!filename.empty() && filePath.has_parent_path()) {
             std::filesystem::path root = filePath.parent_path();
             std::filesystem::path cur = root;
-            for (int depth = 0; depth < 5 && !cur.empty(); ++depth) {
+            for (int depth = 0; depth < 6 && !cur.empty(); ++depth) {
                 std::error_code rec;
-                if (std::filesystem::exists(cur / "props.fy", rec) ||
-                    std::filesystem::is_directory(cur / "src", rec)) {
+                if (std::filesystem::exists(cur / "props.fy", rec)) {
                     root = cur;
                     break;
+                }
+                if (std::filesystem::is_directory(cur / "src", rec)) {
+                    root = cur;
                 }
                 const auto parent = cur.parent_path();
                 if (parent == cur) break;
@@ -2145,6 +3061,7 @@ static void lspPublishDiagnostics(const std::string& uri,
             }
             const bool isInStdlib = (normFile.find("/stdlib/") != std::string::npos);
             if (!isInStdlib) {
+                propsDeps = lspGetOrLoadPropsDeps(root, coreUnits, state);
                 std::error_code rec;
                 const std::filesystem::path scanRoot = std::filesystem::is_directory(root / "src", rec)
                     ? (root / "src") : root;
@@ -2196,7 +3113,7 @@ static void lspPublishDiagnostics(const std::string& uri,
         }
 
         std::vector<const Program*> allProgs;
-        allProgs.reserve(coreUnits.size() + peerUnits.size() + 1);
+        allProgs.reserve(coreUnits.size() + (propsDeps ? propsDeps->units.size() : 0) + peerUnits.size() + 1);
         for (const auto& cu : coreUnits) {
             const std::string normCore = normalizeTail(cu.filename);
             // Avoid duplicate declaration errors when editing a stdlib file directly
@@ -2228,6 +3145,13 @@ static void lspPublishDiagnostics(const std::string& uri,
             }
             if (isSameFile) continue;
             allProgs.push_back(&cu.program);
+        }
+        if (propsDeps) {
+            for (size_t di = 0; di < propsDeps->units.size(); ++di) {
+                const auto& cf = propsDeps->canonFiles[di];
+                if (!cf.empty() && seenCanon.contains(cf)) continue;
+                allProgs.push_back(&propsDeps->units[di]->program);
+            }
         }
         for (const auto& pu : peerUnits) {
             allProgs.push_back(&pu.program);
@@ -2304,9 +3228,14 @@ static void lspPublishDiagnostics(const std::string& uri,
         };
 
         std::string semJson;
+        std::unordered_set<uint64_t> emittedSemKeys;
+        std::vector<LspDefEntry> curFileSemDefs;
+        const std::string normDocPath = lspNormalizePath(filename);
         auto appendSem = [&](int l, int c, int n, std::string_view name, std::string_view typeName,
                              std::string_view color, std::string_view kind, bool isExplicit) {
             if (l < 0 || c < 0 || n <= 0) return;
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(l)) << 32) | static_cast<uint32_t>(c);
+            if (!emittedSemKeys.insert(key).second) return;
             if (!semJson.empty()) semJson += ",";
             semJson += "{\"l\":" + std::to_string(l) +
                        ",\"c\":" + std::to_string(c) +
@@ -2316,6 +3245,12 @@ static void lspPublishDiagnostics(const std::string& uri,
                        "\",\"color\":\"" + lspJsonEscape(color) +
                        "\",\"kind\":\"" + lspJsonEscape(kind) +
                        "\",\"explicit\":" + (isExplicit ? "true" : "false") + "}";
+            curFileSemDefs.push_back(LspDefEntry{
+                std::string(name), std::string(kind), "", lspJoinNamespace(prog.namespacePath),
+                std::string(typeName), std::string(color),
+                std::string(name) + (typeName.empty() ? "" : ": " + std::string(typeName)),
+                normDocPath, l, c, c + n
+            });
         };
 
         struct SemVar { std::string typeName; std::string color; };
@@ -2748,6 +3683,59 @@ static void lspPublishDiagnostics(const std::string& uri,
         };
 
         for (const auto& decl : prog.declarations) walkDecl(decl.get());
+        state.fileSemDefs[normDocPath] = std::move(curFileSemDefs);
+        lspIndexProgramDefs(prog, filename, text, state);
+        static std::unordered_map<std::string, std::string> stdlibAbsCache;
+        auto resolveStdlibAbs = [&](const std::string& rawName) -> std::string {
+            if (rawName.empty()) return {};
+            std::error_code sec;
+            if (std::filesystem::path(rawName).is_absolute() && std::filesystem::is_regular_file(rawName, sec)) {
+                return lspNormalizePath(rawName);
+            }
+            if (auto it = stdlibAbsCache.find(rawName); it != stdlibAbsCache.end()) return it->second;
+            const std::filesystem::path base = std::filesystem::path(rawName).filename();
+            const std::filesystem::path roots[] = {
+                getFeyrnHomeDir() / "current" / "stdlib",
+                getFeyrnHomeDir() / "stdlib"
+            };
+            for (const auto& r : roots) {
+                if (!std::filesystem::is_directory(r, sec)) continue;
+                for (auto it = std::filesystem::recursive_directory_iterator(
+                         r, std::filesystem::directory_options::skip_permission_denied, sec);
+                     !sec && it != std::filesystem::recursive_directory_iterator();
+                     it.increment(sec)) {
+                    if (it->is_regular_file(sec) && it->path().filename() == base) {
+                        std::string absP = lspNormalizePath(it->path().string());
+                        stdlibAbsCache.emplace(rawName, absP);
+                        return absP;
+                    }
+                }
+            }
+            stdlibAbsCache.emplace(rawName, rawName);
+            return rawName;
+        };
+        for (const auto& cu : coreUnits) {
+            if (cu.filename.empty()) continue;
+            const std::string absCore = resolveStdlibAbs(cu.filename);
+            if (!cu.source.empty()) {
+                lspIndexProgramDefs(cu.program, absCore, cu.source, state);
+            } else {
+                std::ifstream in(absCore, std::ios::binary);
+                std::ostringstream ss;
+                if (in) { ss << in.rdbuf(); lspIndexProgramDefs(cu.program, absCore, ss.str(), state); }
+            }
+        }
+        if (propsDeps) {
+            for (size_t i = 0; i < propsDeps->units.size(); ++i) {
+                const auto& u = *propsDeps->units[i];
+                const std::string fp = (i < propsDeps->canonFiles.size() && !propsDeps->canonFiles[i].empty())
+                    ? propsDeps->canonFiles[i] : u.program.sourcePath;
+                lspIndexProgramDefs(u.program, fp, u.source, state);
+            }
+        }
+        for (const auto& pu : peerUnits) {
+            lspIndexProgramDefs(pu.program, pu.filename, pu.source, state);
+        }
         const std::string semNotif = "{\"jsonrpc\":\"2.0\",\"method\":\"feyrn/semanticInfo\",\"params\":{\"uri\":\"" +
                                      lspJsonEscape(uri) + "\",\"symbols\":[" + semJson + "]}}";
         lspSendMessage(semNotif);
@@ -2790,7 +3778,7 @@ static int runLspServer(const std::vector<LoadedUnit>& coreUnits) {
 
         if (method == "initialize") {
             const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
-                ",\"result\":{\"capabilities\":{\"textDocumentSync\":1},"
+                ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"definitionProvider\":true,\"hoverProvider\":true},"
                 "\"serverInfo\":{\"name\":\"feyrn-lsp\",\"version\":\"" FEYRN_VERSION "\"}}}";
             lspSendMessage(resp);
         } else if (method == "shutdown") {
@@ -2835,6 +3823,73 @@ static int runLspServer(const std::vector<LoadedUnit>& coreUnits) {
             }
         } else if (method == "feyrn/typeMembers") {
             lspHandleTypeMembers(idStr, body, coreUnits, state);
+        } else if (method == "feyrn/dependencyRoots") {
+            std::string rootsJson;
+            for (const auto& r : state.depRoots) {
+                if (!rootsJson.empty()) rootsJson += ",";
+                rootsJson += "\"" + lspJsonEscape(r) + "\"";
+            }
+            lspSendMessage("{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
+                           ",\"result\":{\"roots\":[" + rootsJson + "]}}");
+        } else if (method == "textDocument/definition") {
+            const auto uri = lspExtractJsonString(body, "uri");
+            const size_t posKey = body.find("\"position\"");
+            const auto ln = (posKey != std::string::npos) ? lspExtractJsonInt(body, "line", posKey) : std::nullopt;
+            const auto ch = (posKey != std::string::npos) ? lspExtractJsonInt(body, "character", posKey) : std::nullopt;
+            if (uri && ln && ch) {
+                if (auto def = lspResolveAt(*uri, *ln, *ch, state); def && !def->file.empty()) {
+                    const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
+                        ",\"result\":{\"uri\":\"file://" + lspJsonEscape(def->file) +
+                        "\",\"range\":{\"start\":{\"line\":" + std::to_string(def->line) +
+                        ",\"character\":" + std::to_string(def->col) +
+                        "},\"end\":{\"line\":" + std::to_string(def->line) +
+                        ",\"character\":" + std::to_string(def->endCol) + "}}}}";
+                    lspSendMessage(resp);
+                    continue;
+                }
+            }
+            lspSendMessage("{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) + ",\"result\":null}");
+        } else if (method == "textDocument/hover") {
+            const auto uri = lspExtractJsonString(body, "uri");
+            const size_t posKey = body.find("\"position\"");
+            const auto ln = (posKey != std::string::npos) ? lspExtractJsonInt(body, "line", posKey) : std::nullopt;
+            const auto ch = (posKey != std::string::npos) ? lspExtractJsonInt(body, "character", posKey) : std::nullopt;
+            if (uri && ln && ch) {
+                if (auto def = lspResolveAt(*uri, *ln, *ch, state)) {
+                    std::string md = "```feyrn\n" + def->sig + "\n```\n";
+                    if (!def->type.empty()) md += "\n**Type:** `" + def->type + "`";
+                    if (!def->color.empty()) md += "\n**Memory:** `" + def->color + "`";
+                    if (!def->owner.empty()) md += "\n**Owner:** `" + def->owner + "`";
+                    if (!def->ns.empty()) md += "\n**Namespace:** `" + def->ns + "`";
+                    const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) +
+                        ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"" + lspJsonEscape(md) +
+                        "\"},\"name\":\"" + lspJsonEscape(def->name) +
+                        "\",\"kind\":\"" + lspJsonEscape(def->kind) +
+                        "\",\"type\":\"" + lspJsonEscape(def->type) +
+                        "\",\"color\":\"" + lspJsonEscape(def->color) +
+                        "\",\"owner\":\"" + lspJsonEscape(def->owner) +
+                        "\",\"namespace\":\"" + lspJsonEscape(def->ns) +
+                        "\",\"file\":\"" + lspJsonEscape(def->file) +
+                        "\",\"line\":" + std::to_string(def->line + 1) +
+                        ",\"col\":" + std::to_string(def->col) + "}}";
+                    lspSendMessage(resp);
+                    continue;
+                }
+            }
+            lspSendMessage("{\"jsonrpc\":\"2.0\",\"id\":" + (idStr.empty() ? "null" : idStr) + ",\"result\":null}");
+        } else if (method == "feyrn/reloadProps") {
+            state.propsCache.clear();
+            state.typeMembers.clear();
+            state.typeParents.clear();
+            state.depRoots.clear();
+            state.defsByName.clear();
+            if (!idStr.empty()) {
+                lspSendMessage("{\"jsonrpc\":\"2.0\",\"id\":" + idStr + ",\"result\":{\"reloaded\":true}}");
+            }
+            for (const auto& [normPath, docText] : state.openDocs) {
+                const std::string docUri = "file://" + normPath;
+                lspPublishDiagnostics(docUri, docText, coreUnits, state);
+            }
         }
     }
     return 0;
@@ -3346,9 +4401,12 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
         }
         if (cmd == "doc") {
             std::string query;
+            bool docJson = false;
             for (int i = 2; i < argc; ++i) {
                 const std::string_view a = argv[i];
-                if (a != "--no-color") {
+                if (a == "--json") {
+                    docJson = true;
+                } else if (a != "--no-color") {
                     query = std::string(a);
                     break;
                 }
@@ -3370,6 +4428,41 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             std::sort(stdFiles.begin(), stdFiles.end());
 
             if (lowerQ.empty()) {
+                if (docJson) {
+                    std::cout << "{\"stdlibDir\":\"" << DiagnosticRenderer::jsonEscape(stdlibDir.string()) << "\",\"modules\":[";
+                    bool firstMod = true;
+                    for (const auto& f : stdFiles) {
+                        std::ifstream in(f);
+                        std::string line, ns;
+                        std::vector<std::string> decls;
+                        while (std::getline(in, line)) {
+                            std::string_view sv(line);
+                            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+                            if (sv.starts_with("namespace ")) {
+                                ns = std::string(sv.substr(10));
+                                while (!ns.empty() && (ns.back() == ';' || ns.back() == '\r' || ns.back() == ' ')) ns.pop_back();
+                            } else if (sv.starts_with("class ") || sv.starts_with("public class ") ||
+                                       sv.starts_with("contract ") || sv.starts_with("public contract ") ||
+                                       sv.starts_with("enum ") || sv.starts_with("public enum ") ||
+                                       sv.starts_with("mark ") || sv.starts_with("public mark ")) {
+                                size_t end = sv.find_first_of(" {\r\n(");
+                                decls.emplace_back(sv.substr(0, end == std::string_view::npos ? sv.size() : end));
+                            }
+                        }
+                        if (!firstMod) std::cout << ",";
+                        firstMod = false;
+                        std::cout << "{\"namespace\":\"" << DiagnosticRenderer::jsonEscape(ns.empty() ? f.stem().string() : ns)
+                                  << "\",\"file\":\"" << DiagnosticRenderer::jsonEscape(f.filename().string())
+                                  << "\",\"declarations\":[";
+                        for (size_t i = 0; i < decls.size(); ++i) {
+                            if (i > 0) std::cout << ",";
+                            std::cout << "\"" << DiagnosticRenderer::jsonEscape(decls[i]) << "\"";
+                        }
+                        std::cout << "]}";
+                    }
+                    std::cout << "]}\n";
+                    return EXIT_SUCCESS;
+                }
                 std::cout << "Feyrn Standard Library (" << stdlibDir.string() << "):\n\n";
                 for (const auto& f : stdFiles) {
                     std::ifstream in(f);
@@ -3400,6 +4493,57 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
                 return EXIT_SUCCESS;
             }
 
+            if (docJson) {
+                std::cout << "{\"query\":\"" << DiagnosticRenderer::jsonEscape(query) << "\",\"matches\":[";
+                bool firstMatch = true;
+                for (const auto& f : stdFiles) {
+                    std::ifstream in(f);
+                    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    if (toLower(content).find(lowerQ) == std::string::npos &&
+                        toLower(f.stem().string()).find(lowerQ) == std::string::npos) {
+                        continue;
+                    }
+                    std::istringstream iss(content);
+                    std::string line, ns;
+                    std::ostringstream snippet;
+                    bool matchedFile = toLower(f.stem().string()).find(lowerQ) != std::string::npos;
+                    bool printedHeader = false;
+                    while (std::getline(iss, line)) {
+                        std::string_view sv(line);
+                        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+                        while (!sv.empty() && (sv.back() == '\r' || sv.back() == ' ')) sv.remove_suffix(1);
+                        if (sv.starts_with("namespace ")) {
+                            ns = std::string(sv.substr(10));
+                            while (!ns.empty() && (ns.back() == ';' || ns.back() == '\r' || ns.back() == ' ')) ns.pop_back();
+                            continue;
+                        }
+                        const bool isTopDecl = sv.starts_with("class ") || sv.starts_with("public class ") ||
+                                               sv.starts_with("contract ") || sv.starts_with("public contract ") ||
+                                               sv.starts_with("enum ") || sv.starts_with("public enum ") ||
+                                               sv.starts_with("mark ") || sv.starts_with("public mark ");
+                        const bool isMemberDecl = sv.starts_with("public ") || sv.starts_with("static ");
+                        if ((isTopDecl && (matchedFile || toLower(std::string(sv)).find(lowerQ) != std::string::npos)) ||
+                            (isMemberDecl && (matchedFile || printedHeader))) {
+                            printedHeader = true;
+                            std::string sig(sv);
+                            if (sig.size() > 1 && sig.back() == '{') {
+                                sig.pop_back();
+                                while (!sig.empty() && sig.back() == ' ') sig.pop_back();
+                            }
+                            if (isMemberDecl) snippet << "  ";
+                            snippet << sig << "\n";
+                        }
+                    }
+                    if (!printedHeader) continue;
+                    if (!firstMatch) std::cout << ",";
+                    firstMatch = false;
+                    std::cout << "{\"file\":\"" << DiagnosticRenderer::jsonEscape(f.filename().string())
+                              << "\",\"namespace\":\"" << DiagnosticRenderer::jsonEscape(ns.empty() ? f.stem().string() : ns)
+                              << "\",\"declarations\":\"" << DiagnosticRenderer::jsonEscape(snippet.str()) << "\"}";
+                }
+                std::cout << "]}\n";
+                return EXIT_SUCCESS;
+            }
             size_t hits = 0;
             for (const auto& f : stdFiles) {
                 std::ifstream in(f);
@@ -4370,7 +5514,7 @@ complete -c fy -n "__fish_seen_subcommand_from clean" -l all -s a -l no-color -l
             }
             return runLspServer(coreUnits);
         }
-        if (cmd == "run" || cmd == "check" || cmd == "build") {
+        if (cmd == "run" || cmd == "check" || cmd == "build" || cmd == "test" || cmd == "fix") {
             DiagnosticRenderer renderer(useColor);
             std::vector<LoadedUnit> coreUnits;
             std::vector<const Program*> coreProgs;

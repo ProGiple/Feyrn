@@ -12,6 +12,16 @@ public mark-processor NoGcProcessor {
     }
 }
 
+/// Compile-time processor for `*no-intercept` that marks a `CompileMethod` to bypass Prototype interception.
+public mark-processor NoInterceptProcessor {
+    compileExecute {
+        -arg m: NoIntercept;
+        -arg target: CompileTarget;
+
+        if target as CompileMethod cm => cm.setNoIntercept <- true;
+    }
+}
+
 /// Compile-time processor for `*async-thread` that enables async-thread execution on methods or parameters.
 public mark-processor AsyncThreadProcessor {
     compileExecute {
@@ -70,6 +80,61 @@ public mark-processor AllowInfiniteProcessor {
 
         if target as CompileMethod method => method.setAllowInfinite <- true;
         else-if target as CompileStmt stmt => stmt.setAllowInfinite <- true;
+    }
+}
+
+/// Compile-time processor for `*pure` that marks a method as side-effect free.
+public mark-processor PureProcessor {
+    compileExecute {
+        -arg m: Pure;
+        -arg target: CompileTarget;
+
+        if target as CompileMethod cm => cm.setPure <- true;
+    }
+}
+
+/// Compile-time processor for `*effects` that computes and stores the allowed `Effect` bitmask on a method.
+public mark-processor EffectsProcessor {
+    compileExecute {
+        -arg m: Effects;
+        -arg target: CompileTarget;
+
+        if target as CompileMethod cm {
+            mask = 0;
+            for i in 0 ..< m.allow.len {
+                eff = m.allow[i];
+                when eff.name {
+                    "IO" => mask = mask | 1;
+                    "NET" => mask = mask | 2;
+                    "DB" => mask = mask | 4;
+                    "THREAD" => mask = mask | 8;
+                    "NATIVE" => mask = mask | 16;
+                    "STATE" => mask = mask | 32;
+                    other {}
+                };
+            }
+            cm.setEffectsMask <- mask;
+        }
+    }
+}
+
+/// Compile-time processor for `*test` that flags a method for discovery by `fy test`.
+public mark-processor TestProcessor {
+    compileExecute {
+        -arg m: Test;
+        -arg target: CompileTarget;
+
+        if target as CompileMethod cm => cm.setTest <- true, m.name;
+    }
+}
+
+/// Compile-time processor for `*property` that flags a method for edge-case property testing by `fy test`.
+public mark-processor PropertyProcessor {
+    compileExecute {
+        -arg m: Property;
+        -arg target: CompileTarget;
+
+        if target as CompileMethod cm => cm.setPropertyTest <- true, m.trials;
     }
 }
 

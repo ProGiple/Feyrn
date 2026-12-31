@@ -2,6 +2,7 @@
 
 #include "feyrn/core/Diagnostics.hpp"
 #include "feyrn/core/FarArchive.hpp"
+#include "feyrn/core/Parallel.hpp"
 #include "feyrn/core/Platform.hpp"
 #include "feyrn/frontend/Lexer.hpp"
 #include "feyrn/frontend/Parser.hpp"
@@ -119,12 +120,10 @@ inline std::vector<LoadedUnit> loadCoreStdlib(const std::filesystem::path& dir, 
     }
     std::sort(files.begin(), files.end());
 
-    std::vector<LoadedUnit> units;
-    units.reserve(files.size());
-    uint16_t fid = startFileId;
-    for (const auto& f : files) {
-        units.push_back(loadFile(f, fid++));
-    }
+    std::vector<LoadedUnit> units(files.size());
+    parallelFor(files.size(), [&](size_t i) {
+        units[i] = loadFile(files[i], static_cast<uint16_t>(startFileId + i));
+    }, 4);
     return units;
 }
 

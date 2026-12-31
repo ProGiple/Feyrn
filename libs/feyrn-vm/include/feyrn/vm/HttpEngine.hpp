@@ -696,6 +696,29 @@ public:
     void setBlockPrivateNetworks(bool block) noexcept { blockPrivateNetworks_ = block; }
     bool blockPrivateNetworks() const noexcept { return blockPrivateNetworks_; }
 
+    void setHeader(std::string_view name, std::string_view value) {
+        auto hasCtl = [](std::string_view sv) {
+            for (unsigned char ch : sv) {
+                if (ch < 0x20 || ch == 0x7F) return true;
+            }
+            return false;
+        };
+        if (name.empty() || hasCtl(name) || hasCtl(value)) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [k, v] : defaultHeaders_) {
+            if (iequals(k, name)) {
+                v.assign(value);
+                return;
+            }
+        }
+        defaultHeaders_.emplace_back(std::string(name), std::string(value));
+    }
+
+    void clearHeaders() {
+        std::lock_guard<std::mutex> lk(mu_);
+        defaultHeaders_.clear();
+    }
+
     void closeAll() {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& [key, fd] : pool_) {
@@ -744,6 +767,16 @@ public:
             reqBuf.append(parsed.port);
         }
         reqBuf.append(useTls ? "\r\nConnection: close\r\n" : "\r\nConnection: keep-alive\r\n");
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& [hk, hv] : defaultHeaders_) {
+                if (iequals(hk, "host") || iequals(hk, "content-length") || iequals(hk, "connection")) continue;
+                reqBuf.append(hk);
+                reqBuf.append(": ");
+                reqBuf.append(hv);
+                reqBuf.append("\r\n");
+            }
+        }
         if (!body.empty() || iequals(method, "POST") || iequals(method, "PUT")) {
             reqBuf.append("Content-Type: ");
             reqBuf.append(contentType.empty() ? "text/plain" : contentType);
@@ -981,6 +1014,7 @@ private:
     }
 
     bool blockPrivateNetworks_ = false;
+    std::vector<std::pair<std::string, std::string>> defaultHeaders_{};
 
     bool exchangeOnSocket(sock::SocketHandle fd,
                           const std::string& reqBuf,

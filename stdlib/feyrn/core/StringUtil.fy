@@ -420,4 +420,70 @@ public class StringUtil {
 
         return parseLong <- s .. as int;
     }
+
+    public class-manage lock parseDouble (double) {
+        -arg s: string;
+
+        t: string = s.trim;
+        if t.len == 0 => return 0.0;
+
+        neg: bool = false;
+        idx: int = 0;
+        if t.charCodeAt <- 0 .. == 45 {
+            neg = true;
+            idx = 1;
+        } else-if t.charCodeAt <- 0 .. == 43 => idx = 1;
+
+        intPart: double = 0.0;
+        while idx < t.len do {
+            c: int = t.charCodeAt <- idx;
+            if c < 48 || c > 57 => break;
+            intPart = intPart * 10.0 + ((c - 48) as double);
+            idx = idx + 1;
+        }
+
+        fracPart: double = 0.0;
+        scale: double = 0.1;
+        if idx < t.len && (t.charCodeAt <- idx .. == 46) {
+            idx = idx + 1;
+            while idx < t.len do {
+                c: int = t.charCodeAt <- idx;
+                if c < 48 || c > 57 => break;
+                fracPart = fracPart + ((c - 48) as double) * scale;
+                scale = scale * 0.1;
+                idx = idx + 1;
+            }
+        }
+
+        res: double = intPart + fracPart;
+        if idx < t.len && ((t.charCodeAt <- idx .. == 101) || (t.charCodeAt <- idx .. == 69)) {
+            idx = idx + 1;
+            expNeg: bool = false;
+            if idx < t.len && (t.charCodeAt <- idx .. == 45) {
+                expNeg = true;
+                idx = idx + 1;
+            } else-if idx < t.len && (t.charCodeAt <- idx .. == 43) {
+                idx = idx + 1;
+            }
+            expVal: int = 0;
+            while idx < t.len do {
+                c: int = t.charCodeAt <- idx;
+                if c < 48 || c > 57 => break;
+                expVal = expVal * 10 + (c - 48);
+                idx = idx + 1;
+            }
+            factor: double = 1.0;
+            for _ in 0 ..< expVal {
+                factor = factor * 10.0;
+            }
+            if expNeg {
+                res = res / factor;
+            } else {
+                res = res * factor;
+            }
+        }
+
+        if neg => return -res;
+        return res;
+    }
 }

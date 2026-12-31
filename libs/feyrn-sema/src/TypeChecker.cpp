@@ -1784,6 +1784,12 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
             const TypeID baseId = resolveTypeRef(baseRef);
             if (baseId != kErrorType) {
                 if (const ClassSymbol* bSym = findClassByType(baseId)) {
+                    if (bSym->decl && !bSym->decl->genericParams.empty() &&
+                        bSym->genericOrigin == kErrorType && baseRef.typeArgs.empty()) {
+                        reportError("Generic base type '" + std::string(bSym->decl->name) + "' requires " +
+                                    std::to_string(bSym->decl->genericParams.size()) + " type argument(s)",
+                                    inh.span);
+                    }
                     if (inh.kind == frontend::TokenKind::KwParent && bSym->isContract) {
                         reportError("Cannot use 'parent' for contract '" + std::string(bSym->decl->name) +
                                     "'; use 'contract' or 'extend' instead", inh.span);
@@ -1924,7 +1930,7 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         }
         ctx_.resolvedFields[&f] = SemaContext::ResolvedVarInfo{
             .type = fieldType,
-            .color = fColor.value_or(MemoryColor::Safe),
+            .color = fColor.value_or(ctx_.types.isValueType(fieldType) ? MemoryColor::Value : MemoryColor::Safe),
             .explicitType = f.type.has_value(),
             .isLock = f.isLock
         };
@@ -1999,6 +2005,17 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
         const auto savedMethodGenParams = activeMethodGenericParams_;
         activeMethodGenericParams_.clear();
         for (const auto& gp : m.genericParams) {
+            if (sym.decl) {
+                for (const auto& cgp : sym.decl->genericParams) {
+                    if (cgp.name == gp.name) {
+                        reportError("Generic parameter '" + std::string(gp.name) + "' on method '" +
+                                    std::string(m.name) + "' shadows class generic parameter '" +
+                                    std::string(cgp.name) + "' of '" + std::string(cls.name) + "'",
+                                    declSpan);
+                        break;
+                    }
+                }
+            }
             activeMethodGenericParams_.push_back(gp.name);
         }
         if (!m.requiredPhases.empty()) {
@@ -2482,18 +2499,60 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
         }
         for (const auto& m : sym.methods) {
             if (m.decl && (m.decl->isOverride || m.overrideQualifier.has_value())) {
+                // Allow overriding universal Object methods (equals, hashCode, toString)
+                const bool isUniversalObj =
+                    (m.name == "equals" && m.params.size() == 1 && m.returnType == kBoolType) ||
+                    (m.name == "hashCode" && m.params.empty() && m.returnType == kLongType) ||
+                    (m.name == "toString" && m.params.empty() && m.returnType == kStringType);
                 if (!allBaseMethodNames.contains(m.name)) {
-                    reportError("Method '" + std::string(m.name) + "' in '" +
-                                (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
-                                "' is marked 'override', but no parent class or contract declares it",
-                                declSpan);
+                    if (!isUniversalObj) {
+                        reportError("Method '" + std::string(m.name) + "' in '" +
+                                    (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
+                                    "' is marked 'override', but no parent class or contract declares it",
+                                    declSpan);
+                    }
                 } else if (auto bmit = allBaseMethods.find(m.name); bmit != allBaseMethods.end()) {
                     const size_t myGenCount = m.decl->genericParams.size();
                     bool foundMatchingGenArity = false;
+                    bool foundMatchingSig = false;
                     for (const MethodSig* bm : bmit->second) {
                         const size_t bGenCount = (bm->decl ? bm->decl->genericParams.size() : 0);
-                        if (bGenCount == myGenCount) {
-                            foundMatchingGenArity = true;
+                        if (bGenCount != myGenCount) continue;
+                        foundMatchingGenArity = true;
+                        if (m.params.size() != bm->params.size()) continue;
+                        bool paramsMatch = true;
+                        for (size_t pi = 0; pi < m.params.size(); ++pi) {
+                            const TypeID mt = ctx_.types.unwrapExact(m.params[pi].type);
+                            const TypeID bt = ctx_.types.unwrapExact(bm->params[pi].type);
+                            if (mt == bt || mt == kErrorType || bt == kErrorType) continue;
+                            if (ctx_.types.get(mt).kind == TypeKind::GenericParam ||
+                                ctx_.types.get(bt).kind == TypeKind::GenericParam) continue;
+                            paramsMatch = false;
+                            break;
+                        }
+                        if (!paramsMatch) continue;
+                        auto isCovariantRet = [&](auto& self, TypeID a, TypeID b) -> bool {
+                            a = ctx_.types.unwrapExact(a);
+                            b = ctx_.types.unwrapExact(b);
+                            if (a == b || a == kErrorType || b == kErrorType) return true;
+                            const auto& ai = ctx_.types.get(a);
+                            const auto& bi = ctx_.types.get(b);
+                            if (ai.kind == TypeKind::GenericParam || bi.kind == TypeKind::GenericParam) return true;
+                            if (ai.kind == TypeKind::Array && bi.kind == TypeKind::Array) {
+                                return self(self, ai.inner, bi.inner);
+                            }
+                            if (ai.kind == TypeKind::Nullable && bi.kind == TypeKind::Nullable) {
+                                return self(self, ai.inner, bi.inner);
+                            }
+                            if (bi.kind == TypeKind::Nullable && a != kNoneType) {
+                                return self(self, a, bi.inner);
+                            }
+                            if (b != kNoneType && a != kNoneType && isSubtypeOf(a, b)) return true;
+                            return false;
+                        };
+                        const bool retMatch = isCovariantRet(isCovariantRet, m.returnType, bm->returnType);
+                        if (retMatch) {
+                            foundMatchingSig = true;
                             break;
                         }
                     }
@@ -2501,6 +2560,13 @@ void TypeChecker::validateFamilyTree(const ClassSymbol& sym, core::Span declSpan
                         reportError("Override method '" + std::string(m.name) + "' in '" +
                                     (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
                                     "' cannot add or change generic parameters",
+                                    declSpan);
+                    } else if (!foundMatchingSig && !isUniversalObj) {
+                        reportError("Override method '" + std::string(m.name) + "' in '" +
+                                    (sym.decl ? std::string(sym.decl->name) : sym.fqn) +
+                                    "' does not match any base method signature (return type '" +
+                                    ctx_.types.get(m.returnType).name + "', " +
+                                    std::to_string(m.params.size()) + " param(s))",
                                     declSpan);
                     }
                 }
@@ -2855,7 +2921,7 @@ void TypeChecker::collectDeclarations(const std::vector<const frontend::Program*
         if (sym.isMarkProcessor) return true;
         if (sym.namespaceName != "feyrn.core") return false;
         const std::string_view n = sym.decl ? sym.decl->name : std::string_view{};
-        return n == "Access" || n == "MemoryColor" || n == "DeferKind" || n == "Mark" ||
+        return n == "Access" || n == "MemoryColor" || n == "DeferKind" || n == "Effect" || n == "Application" || n == "TargetOS" || n == "Mark" ||
                n == "ReflectTarget" || n == "ParamMeta" || n == "FieldMeta" || n == "MethodMeta" || n == "TypeMeta" ||
                n == "RuntimeParam" || n == "RuntimeField" || n == "RuntimeMethod" || n == "Class" || n.starts_with("Class<") || n == "Types" ||
                n == "LockableCompileTarget" || n == "ClassManageableCompileTarget" ||
@@ -3364,7 +3430,7 @@ void TypeChecker::applyMarkRange(const frontend::Mark* marks,
 
         auto recordMarkName = [&](const std::string& kb, const frontend::Mark* mPtr) {
             auto pushUnique = [&](std::vector<std::string>& vec, std::vector<const frontend::Mark*>& asts) {
-                if (std::find(vec.begin(), vec.end(), kb) == vec.end()) {
+                if (def->allowMultiple || std::find(vec.begin(), vec.end(), kb) == vec.end()) {
                     vec.push_back(kb);
                 }
                 if (mPtr) asts.push_back(mPtr);
@@ -6721,7 +6787,7 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                     }
                     const TypeID targetT = checkExpr(*expr.args[0].value);
                     if (targetT == kErrorType) return kErrorType;
-                    if (isPrimitiveProtoTarget(targetT)) {
+                    if (targetT != kAnyType && isPrimitiveProtoTarget(targetT)) {
                         reportError("Cannot create Prototype for primitive type '" + ctx_.types.get(targetT).name + "'", span);
                         return kErrorType;
                     }
@@ -6738,7 +6804,7 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                     // Spec form: Prototype.of <- target, classOf(MyProto)
                     const TypeID targetT = checkExpr(*expr.args[0].value);
                     if (targetT == kErrorType) return kErrorType;
-                    if (isPrimitiveProtoTarget(targetT)) {
+                    if (targetT != kAnyType && isPrimitiveProtoTarget(targetT)) {
                         reportError("Cannot create Prototype for primitive type '" + ctx_.types.get(targetT).name + "'", span);
                         return kErrorType;
                     }
@@ -6756,11 +6822,13 @@ TypeID TypeChecker::checkCallExpr(const frontend::CallExpr& expr, core::Span spa
                 } else if (expectedType != kErrorType && expectedType != kAnyType) {
                     targetT = expectedType;
                 }
-                if (targetT == kErrorType || targetT == kAnyType) {
+                const bool hasGenericTargetParam = !expr.genericArgs.empty() &&
+                    (targetT == kAnyType || ctx_.types.get(targetT).kind == TypeKind::GenericParam);
+                if (targetT == kErrorType || (targetT == kAnyType && !hasGenericTargetParam)) {
                     reportError("'Prototype." + std::string(sm) + "' requires a target type (e.g., Prototype." + std::string(sm) + "<MyClass> <- handler)", span);
                     return kErrorType;
                 }
-                if (isPrimitiveProtoTarget(targetT)) {
+                if (targetT != kAnyType && isPrimitiveProtoTarget(targetT)) {
                     reportError("Cannot create Prototype for primitive type '" + ctx_.types.get(targetT).name + "'", span);
                     return kErrorType;
                 }
@@ -9255,6 +9323,14 @@ const MethodSig* TypeChecker::instantiateGenericMethod(ClassSymbol& owner,
     inst.isLock = tmpl.isLock;
     inst.isEmbody = false;
     inst.isNoGc = tmpl.isNoGc;
+    inst.isNoIntercept = tmpl.isNoIntercept;
+    inst.isPure = tmpl.isPure;
+    inst.hasEffects = tmpl.hasEffects;
+    inst.allowedEffectMask = tmpl.allowedEffectMask;
+    inst.isTest = tmpl.isTest;
+    inst.testName = tmpl.testName;
+    inst.isPropertyTest = tmpl.isPropertyTest;
+    inst.propertyTrials = tmpl.propertyTrials;
     inst.isClassManage = tmpl.isClassManage;
     inst.isLazy = tmpl.isLazy;
     inst.isAsync = tmpl.isAsync;

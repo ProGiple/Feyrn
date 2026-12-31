@@ -183,7 +183,7 @@ public:
             writeStr(out, rm.unifier);
             writeVecU32(rm.paramIndices);
             writeU8(out, static_cast<uint8_t>((rm.isLock ? 1u : 0u) | (rm.isEmbody ? 2u : 0u) | (rm.isClassManage ? 4u : 0u) | (rm.isNoGc ? 8u : 0u) | (rm.isAsync ? 16u : 0u) | (rm.isLazy ? 32u : 0u) | (rm.isConstructor ? 64u : 0u) | (rm.isDestructor ? 128u : 0u)));
-            writeU8(out, rm.isGeneric ? 1u : 0u);
+            writeU8(out, static_cast<uint8_t>((rm.isGeneric ? 1u : 0u) | (rm.isNoIntercept ? 2u : 0u)));
             writeVecU32(rm.typeArgIndices);
             writeU16(out, rm.funcIdx);
             writeU16(out, rm.vtableSlot);
@@ -547,7 +547,8 @@ public:
                     !readU16(data, pos, rm.funcIdx) || !readU16(data, pos, rm.vtableSlot) || !readMarks(rm.marks)) {
                     return fail("Truncated reflectMethod entry");
                 }
-                rm.isGeneric = (isGen != 0);
+                rm.isGeneric = (isGen & 1u) != 0;
+                rm.isNoIntercept = (isGen & 2u) != 0;
                 rm.isLock = (flags & 1u) != 0;
                 rm.isEmbody = (flags & 2u) != 0;
                 rm.isClassManage = (flags & 4u) != 0;

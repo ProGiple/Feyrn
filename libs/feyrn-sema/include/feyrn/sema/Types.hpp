@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <deque>
 #include <vector>
 
 namespace feyrn::frontend {
@@ -655,7 +656,7 @@ private:
         return id;
     }
 
-    std::vector<TypeInfo> types_;
+    std::deque<TypeInfo> types_;
     std::unordered_map<std::string, TypeID, TransparentStringHash, std::equal_to<>> byName_;
     std::unordered_map<std::string, TypeID, TransparentStringHash, std::equal_to<>> byFqn_;
     std::unordered_map<TypeID, TypeID> arrayCache_;

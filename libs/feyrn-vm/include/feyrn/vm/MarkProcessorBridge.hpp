@@ -989,7 +989,44 @@ inline std::string unescapeMarkStr(std::string_view raw) {
 inline void writeMarkExprToSlots(const frontend::Expr& expr,
                                  sema::TypeID fieldType,
                                  uint64_t* dstSlots,
+                                 const sema::SemaContext& sema,
+                                 const ir::BytecodeModule& mod,
                                  VmHeap& heap) {
+    auto isMarkRefElem = [&](sema::TypeID tid) -> bool {
+        const auto& info = sema.types.get(tid);
+        sema::TypeKind k = info.kind;
+        if (k == sema::TypeKind::Nullable || k == sema::TypeKind::NonNull || k == sema::TypeKind::Exact) {
+            k = sema.types.get(info.inner).kind;
+        }
+        return k == sema::TypeKind::Class || k == sema::TypeKind::Enum ||
+               k == sema::TypeKind::Contract || k == sema::TypeKind::Array;
+    };
+    const auto& ftInfo = sema.types.get(fieldType);
+    if (ftInfo.kind == sema::TypeKind::Array) {
+        const sema::TypeID elemType = ftInfo.inner;
+        const bool isStrArr = (elemType == sema::kStringType);
+        const uint64_t elemSlots = isStrArr ? ir::kStringSlots : 1u;
+        const bool isRef = isMarkRefElem(elemType);
+        if (const auto* arrLit = std::get_if<frontend::ArrayLiteralExpr>(&expr.node)) {
+            ArrayHeader* arr = heap.allocArray(arrLit->elements.size(), elemSlots, isStrArr, HeapColor::Safe, isRef);
+            if (arr) {
+                uint64_t* data = heap.arrayData(arr);
+                for (size_t i = 0; i < arrLit->elements.size(); ++i) {
+                    writeMarkExprToSlots(*arrLit->elements[i], elemType,
+                                         data + i * elemSlots, sema, mod, heap);
+                }
+                dstSlots[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&arr->header));
+            }
+        } else {
+            ArrayHeader* arr = heap.allocArray(1, elemSlots, isStrArr, HeapColor::Safe, isRef);
+            if (arr) {
+                uint64_t* data = heap.arrayData(arr);
+                writeMarkExprToSlots(expr, elemType, data, sema, mod, heap);
+                dstSlots[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&arr->header));
+            }
+        }
+        return;
+    }
     if (const auto* un = std::get_if<frontend::UnaryExpr>(&expr.node);
         un && !un->isPostfix && un->op == frontend::TokenKind::Minus) {
         if (const auto* lit = std::get_if<frontend::LiteralExpr>(&un->operand->node);
@@ -1026,6 +1063,50 @@ inline void writeMarkExprToSlots(const frontend::Expr& expr,
             default: return;
         }
     }
+    if (const auto* mem = std::get_if<frontend::MemberExpr>(&expr.node)) {
+        const sema::ClassSymbol* enumSym = sema.findClassByType(fieldType);
+        if (!enumSym || !enumSym->isEnum) {
+            if (const auto* lhsId = std::get_if<frontend::IdentExpr>(&mem->object->node)) {
+                for (const auto& rtCls : mod.classes) {
+                    if (rtCls.name == lhsId->name) {
+                        if (const auto* cs = sema.findClassByType(rtCls.typeId); cs && cs->isEnum) {
+                            enumSym = cs;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (enumSym && enumSym->isEnum && enumSym->decl) {
+            int64_t ord = -1;
+            for (size_t i = 0; i < enumSym->decl->enumEntries.size(); ++i) {
+                if (enumSym->decl->enumEntries[i].name == mem->member) {
+                    ord = static_cast<int64_t>(i);
+                    break;
+                }
+            }
+            if (ord >= 0) {
+                uint16_t enumClsIdx = 0;
+                for (size_t i = 0; i < mod.classes.size(); ++i) {
+                    if (mod.classes[i].typeId == enumSym->typeId) {
+                        enumClsIdx = static_cast<uint16_t>(i);
+                        break;
+                    }
+                }
+                const uint16_t minSlots = static_cast<uint16_t>(1 + ir::kStringSlots);
+                const uint16_t totalSlots = (enumClsIdx < mod.classes.size() && mod.classes[enumClsIdx].totalSlots >= minSlots)
+                    ? mod.classes[enumClsIdx].totalSlots
+                    : minSlots;
+                if (ObjectHeader* eObj = heap.allocObject(enumClsIdx, totalSlots, HeapColor::Safe)) {
+                    uint64_t* eSlots = heap.objectSlots(eObj);
+                    std::memcpy(eSlots, &ord, sizeof(ord));
+                    StringFrame::storeToSlots(eSlots + 1, StringFrame::makeFromView(mem->member));
+                    dstSlots[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(eObj));
+                }
+                return;
+            }
+        }
+    }
     if (const auto* arrLit = std::get_if<frontend::ArrayLiteralExpr>(&expr.node)) {
         const bool isStrArr = (fieldType == sema::kStringType);
         const uint64_t elemSlots = isStrArr ? ir::kStringSlots : 1u;
@@ -1034,7 +1115,7 @@ inline void writeMarkExprToSlots(const frontend::Expr& expr,
             uint64_t* data = heap.arrayData(arr);
             for (size_t i = 0; i < arrLit->elements.size(); ++i) {
                 writeMarkExprToSlots(*arrLit->elements[i], isStrArr ? sema::kStringType : sema::kIntType,
-                                     data + i * elemSlots, heap);
+                                     data + i * elemSlots, sema, mod, heap);
             }
             dstSlots[0] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&arr->header));
         }
@@ -1078,7 +1159,7 @@ inline ObjectHeader* materializeMarkObject(const frontend::Mark& mark,
         const uint16_t w = (ft == sema::kStringType) ? ir::kStringSlots : 1;
         const frontend::Expr* expr = bound[f] ? bound[f] : fDecls[f].initializer.get();
         if (expr) {
-            writeMarkExprToSlots(*expr, ft, slots + slotOff, heap);
+            writeMarkExprToSlots(*expr, ft, slots + slotOff, sema, mod, heap);
         } else if (ft == sema::kStringType) {
             StringFrame::storeToSlots(slots + slotOff, StringFrame::makeFromView(""));
         }
@@ -2721,6 +2802,28 @@ inline bool handleCompileTargetHostCall(sema::SemaContext* semaCtx,
         case HostFuncId::MethodIsAsyncThreadApplicate: storeBool(mSym && mSym->isAsyncThreadApplicate); return true;
         case HostFuncId::MethodIsAutoProviding:        storeBool(mSym && mSym->isAutoProviding); return true;
         case HostFuncId::MethodSetNoGc:                if (mSym) mSym->isNoGc = (argRegs[0] != 0); return true;
+        case HostFuncId::MethodSetNoIntercept:         if (mSym) mSym->isNoIntercept = (argRegs[0] != 0); return true;
+        case HostFuncId::MethodIsNoIntercept:          storeBool(mSym && mSym->isNoIntercept); return true;
+        case HostFuncId::MethodSetPure:                if (mSym) mSym->isPure = (argRegs[0] != 0); return true;
+        case HostFuncId::MethodSetEffectsMask:
+            if (mSym) {
+                mSym->hasEffects = true;
+                mSym->allowedEffectMask = static_cast<uint8_t>(argRegs[0] & 0xFFu);
+            }
+            return true;
+        case HostFuncId::MethodSetTest:
+            if (mSym) {
+                mSym->isTest = (argRegs[0] != 0);
+                mSym->testName = std::string(StringFrame::loadFromSlots(argRegs + 1).view());
+            }
+            return true;
+        case HostFuncId::MethodSetPropertyTest:
+            if (mSym) {
+                mSym->isPropertyTest = (argRegs[0] != 0);
+                const int64_t t = static_cast<int64_t>(argRegs[1]);
+                mSym->propertyTrials = static_cast<int>(t < 1 ? 1 : t);
+            }
+            return true;
         case HostFuncId::MethodSetLock:                if (mSym) mSym->isLock = (argRegs[0] != 0); return true;
         case HostFuncId::MethodSetClassManage:         if (mSym) mSym->isClassManage = (argRegs[0] != 0); return true;
         case HostFuncId::MethodSetAsyncThreadApplicate:if (mSym) mSym->isAsyncThreadApplicate = (argRegs[0] != 0); return true;
@@ -2873,20 +2976,53 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
     checker.setProcessorBinder([](const std::vector<const frontend::Program*>& programs,
                                   const sema::SemaContext& sema,
                                   sema::MarkRegistry& marks) {
-        ir::Compiler compiler;
-        ir::CompileResult compiled = compiler.compileProcessors(programs, sema);
-        if (!compiled.ok()) {
-            for (const auto& e : compiled.errors) {
-                std::cerr << "[feyrn] mark-processor compile error: " << e.message << '\n';
+        // Content-keyed in-memory cache: avoids recompiling identical stdlib/project mark-processors on every LSP keystroke / test!
+        uint64_t procKey = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) { procKey ^= v; procKey *= 1099511628211ULL; };
+        auto mixStr = [&](std::string_view sv) { for (unsigned char c : sv) { procKey ^= c; procKey *= 1099511628211ULL; } };
+        for (const frontend::Program* prog : programs) {
+            if (!prog) continue;
+            for (const auto& decl : prog->declarations) {
+                const auto* cd = std::get_if<frontend::ClassDecl>(&decl->node);
+                if (!cd || (!cd->isMark && !cd->isMarkProcessor)) continue;
+                mixStr(cd->name);
+                mix(cd->isMarkProcessor ? 1 : 2);
+                mix(cd->fields.size());
+                mix(cd->methods.size());
+                mix(decl->span.length);
+                if (const auto* sym = sema.findClassByDecl(cd)) {
+                    mix(sym->typeId);
+                }
             }
-            return;
         }
+        static std::mutex sProcCacheMutex;
+        static std::unordered_map<uint64_t, std::shared_ptr<ir::BytecodeModule>> sProcCache;
+        std::shared_ptr<ir::BytecodeModule> mod;
+        {
+            std::lock_guard<std::mutex> lk(sProcCacheMutex);
+            if (auto it = sProcCache.find(procKey); it != sProcCache.end()) {
+                mod = it->second;
+            }
+        }
+        if (!mod) {
+            ir::Compiler compiler;
+            ir::CompileResult compiled = compiler.compileProcessors(programs, sema);
+            if (!compiled.ok()) {
+                for (const auto& e : compiled.errors) {
+                    std::cerr << "[feyrn] mark-processor compile error: " << e.message << '\n';
+                }
+                return;
+            }
 
-        auto mod = std::make_shared<ir::BytecodeModule>(std::move(compiled.module));
-        std::string validErr;
-        if (!VirtualMachine::validateModule(*mod, validErr)) {
-            std::cerr << "[feyrn] mark-processor bytecode validation error: " << validErr << '\n';
-            return;
+            mod = std::make_shared<ir::BytecodeModule>(std::move(compiled.module));
+            std::string validErr;
+            if (!VirtualMachine::validateModule(*mod, validErr)) {
+                std::cerr << "[feyrn] mark-processor bytecode validation error: " << validErr << '\n';
+                return;
+            }
+            std::lock_guard<std::mutex> lk(sProcCacheMutex);
+            if (sProcCache.size() >= 16) sProcCache.clear();
+            sProcCache.emplace(procKey, mod);
         }
 
         for (const frontend::Program* prog : programs) {

@@ -1,4 +1,5 @@
 #include "feyrn/ir/Serializer.hpp"
+#include "feyrn/core/Parallel.hpp"
 #include "feyrn/vm/Vm.hpp"
 #include "feyrn/vm/HttpEngine.hpp"
 #include "feyrn/vm/SqliteEngine.hpp"
@@ -191,7 +192,15 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
             }
         }
     }
-    for (const auto& fn : mod.functions) {
+    const size_t fnCount = mod.functions.size();
+    std::vector<std::string> fnErrors(fnCount);
+    std::atomic<bool> anyErr{false};
+    core::parallelFor(fnCount, [&](size_t fnIdx) {
+        if (anyErr.load(std::memory_order_relaxed)) return;
+        std::string& outErr = fnErrors[fnIdx];
+        const auto& fn = mod.functions[fnIdx];
+        auto failFn = [&]() -> void { anyErr.store(true, std::memory_order_relaxed); };
+        auto validateOne = [&]() -> bool {
         for (const uint8_t r : fn.refRegSlots) {
             if (r >= fn.maxRegs) {
                 outErr = "refRegSlot out of bounds in '" + fn.name + "'";
@@ -294,13 +303,17 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 case OpCode::MovN:
                     if (c > 0 && (!checkReg(static_cast<uint16_t>(a) + c - 1u) || !checkReg(static_cast<uint16_t>(b) + c - 1u))) return false;
                     break;
-                case OpCode::StrClone:
                 case OpCode::StrEq:
+                    if (!checkReg(a)) return false;
+                    if (!checkReg(static_cast<uint16_t>(b) + kStringSlots - 1u)) return false;
+                    if (!checkReg(static_cast<uint16_t>(c) + kStringSlots - 1u)) return false;
+                    break;
+                case OpCode::StrClone:
                 case OpCode::StrConcat:
                 case OpCode::GetFieldStr:
                 case OpCode::SetFieldStr:
                     if (!checkReg(static_cast<uint16_t>(a) + (op == OpCode::SetFieldStr ? 0u : kStringSlots - 1u))) return false;
-                    if ((op == OpCode::StrClone || op == OpCode::StrEq || op == OpCode::StrConcat || op == OpCode::SetFieldStr) &&
+                    if ((op == OpCode::StrClone || op == OpCode::StrConcat || op == OpCode::SetFieldStr) &&
                         !checkReg(static_cast<uint16_t>(b) + (op == OpCode::GetFieldStr ? 0u : kStringSlots - 1u))) return false;
                     if (op == OpCode::StrConcat && !checkReg(static_cast<uint16_t>(c) + kStringSlots - 1u)) return false;
                     break;
@@ -373,7 +386,11 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                     if (!checkReg(a) || !checkReg(b)) return false;
                     break;
                 case OpCode::IsInstanceWide:
-                    if (!checkReg(a) || !checkReg(b) || !checkReg(c)) return false;
+                    if (!checkReg(a)) return false;
+                    if (decodeBx(inst) >= mod.classes.size()) {
+                        outErr = "Class index out of bounds in '" + fn.name + "'";
+                        return false;
+                    }
                     break;
                 case OpCode::CallDyn:
                     if (!checkReg(a) || !checkReg(b)) return false;
@@ -711,6 +728,18 @@ bool validateBytecodeModule(const ir::BytecodeModule& mod, std::string& outErr) 
                 }
             }
         }
+        return true;
+        };
+        if (!validateOne()) failFn();
+    }, 16);
+    if (anyErr.load(std::memory_order_relaxed)) {
+        for (const auto& e : fnErrors) {
+            if (!e.empty()) {
+                outErr = e;
+                return false;
+            }
+        }
+        return false;
     }
     return true;
 }
@@ -993,7 +1022,26 @@ struct VirtualMachine::ConcurrencyRuntime {
     std::unordered_map<uint64_t, std::shared_ptr<DbStmtBox>> dbStmts{};
     std::unordered_map<uint64_t, std::shared_ptr<DbResultBox>> dbResults{};
     std::unordered_map<uint64_t, std::shared_ptr<DbTxBox>> dbTxs{};
+    struct TlsConnBox {
+        http::sock::SocketHandle fd = http::sock::kInvalid;
+#if defined(FEYRN_HAS_OPENSSL)
+        SSL_CTX* ctx = nullptr;
+        SSL* ssl = nullptr;
+#endif
+        void close() {
+#if defined(FEYRN_HAS_OPENSSL)
+            if (ssl) { SSL_shutdown(ssl); SSL_free(ssl); ssl = nullptr; }
+            if (ctx) { SSL_CTX_free(ctx); ctx = nullptr; }
+#endif
+            if (fd != http::sock::kInvalid) { http::sock::close(fd); fd = http::sock::kInvalid; }
+        }
+        ~TlsConnBox() { close(); }
+    };
+
     std::unordered_map<uint64_t, http::sock::SocketHandle> tcpSockets{};
+    std::unordered_map<uint64_t, http::sock::SocketHandle> tcpServers{};
+    std::unordered_map<uint64_t, std::shared_ptr<TlsConnBox>> tlsSockets{};
+    std::unordered_map<uint64_t, http::sock::SocketHandle> udpSockets{};
     std::unordered_map<ObjectHeader*, std::shared_ptr<ThreadBox>> threads{};
 
     ~ConcurrencyRuntime() {
@@ -1049,6 +1097,22 @@ struct VirtualMachine::ConcurrencyRuntime {
             }
         }
         tcpSockets.clear();
+        for (auto& [id, fd] : tcpServers) {
+            if (fd != http::sock::kInvalid) {
+                http::sock::close(fd);
+            }
+        }
+        tcpServers.clear();
+        for (auto& [id, tb] : tlsSockets) {
+            if (tb) tb->close();
+        }
+        tlsSockets.clear();
+        for (auto& [id, fd] : udpSockets) {
+            if (fd != http::sock::kInvalid) {
+                http::sock::close(fd);
+            }
+        }
+        udpSockets.clear();
         nextIoId = 1;
         nextHandle = 1;
     }
@@ -1769,7 +1833,9 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
         ObjectHeader* obj = asObjPtr(regs[r]);
         if (obj) {
             if (ctx.activeException && obj == ctx.activeException) DISPATCH();
-            if (runDtor && heap_.isLiveObjectPtr(obj, &ctx.arena) && (obj->flags & kHdrFlagFreed) == 0) {
+            if (!heap_.isLiveObjectPtr(obj, &ctx.arena)) DISPATCH();
+            if (obj->color == static_cast<uint8_t>(HeapColor::Safe)) DISPATCH();
+            if (runDtor && (obj->flags & kHdrFlagFreed) == 0) {
                 if ((obj->flags & kHdrFlagPrototype) != 0) [[unlikely]] {
                     PrototypeEntry pe{};
                     bool hasPe = false;
@@ -2462,7 +2528,17 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
             {
                 std::lock_guard<std::recursive_mutex> plk(protoMutex_);
                 if ((obj->flags & kHdrFlagPrototype) != 0 && prototypeHandlers_.contains(obj)) {
-                    dispatchTarget = obj;
+                    const auto pit = prototypeHandlers_.find(obj);
+                    uint32_t rmIdx = UINT32_MAX;
+                    const ir::ReflectMethodEntry* rm = findReflectMethodForVslot(
+                        module, pit->second.targetTypeIdx, vslot, &rmIdx);
+                    if (rm && rm->isNoIntercept && pit->second.targetObj != nullptr) {
+                        obj = pit->second.targetObj;
+                        regs[callBaseOff] = fromObjPtr(obj);
+                    } else {
+                        dispatchTarget = obj;
+                        dispatchRmIdx = rmIdx;
+                    }
                 } else if (frame->activeSelfProxy != nullptr) {
                     auto spit = prototypeHandlers_.find(frame->activeSelfProxy);
                     if (spit != prototypeHandlers_.end() && spit->second.selfIntercept &&
@@ -2470,7 +2546,7 @@ bool VirtualMachine::runLoop(ir::BytecodeModule& module,
                         uint32_t rmIdx = UINT32_MAX;
                         const ir::ReflectMethodEntry* rm = findReflectMethodForVslot(
                             module, spit->second.targetTypeIdx, vslot, &rmIdx);
-                        if (rm && rm->access != 1) {
+                        if (rm && rm->access != 1 && !rm->isNoIntercept) {
                             dispatchTarget = frame->activeSelfProxy;
                             dispatchRmIdx = rmIdx;
                         }
@@ -3492,13 +3568,9 @@ bool VirtualMachine::invokeTargetMethodWithArgs(
     std::string& outError,
     ObjectHeader** outException) {
     outArgObj = nullptr;
-    if (!targetObj || targetFnIdx == 0xFFFFu || targetFnIdx >= module.functions.size()) {
-        outError = "AbstractMethodError: cannot call invoke() on abstract method '" + rm.name + "'";
-        return false;
-    }
     {
         bool isChainedProto = false;
-        if (targetObj != proxyObj) {
+        if (targetObj && targetObj != proxyObj) {
             std::lock_guard<std::recursive_mutex> plk(protoMutex_);
             isChainedProto = prototypeHandlers_.contains(targetObj);
         }
@@ -3524,7 +3596,7 @@ bool VirtualMachine::invokeTargetMethodWithArgs(
             const std::string_view retT = stripNullable(rm.returnTypeName, nullableRet);
             std::vector<uint64_t> retBuf(std::max<size_t>(1, (retT == "string") ? ir::kStringSlots : 1), 0u);
             if (!dispatchPrototypeCall(module, targetObj, UINT32_MAX, rm.vtableSlot,
-                                       rawBuf.data(), retBuf.data(), outError)) {
+                                       rawBuf.data(), retBuf.data(), outError, outException)) {
                 return false;
             }
             ArgBox resBox{};
@@ -3559,11 +3631,16 @@ bool VirtualMachine::invokeTargetMethodWithArgs(
         }
     }
 
+    if ((!targetObj && !proxyObj) || targetFnIdx == 0xFFFFu || targetFnIdx >= module.functions.size()) {
+        outError = "AbstractMethodError: cannot call invoke() on abstract method '" + rm.name + "'";
+        return false;
+    }
+
     auto nCtx = std::make_unique<ExecContext>();
     nCtx->stack.assign(kWorkerStackSlots, 0u);
     nCtx->isWorker = true;
     const ir::FunctionChunk* callee = &module.functions[targetFnIdx];
-    nCtx->stack[0] = fromObjPtr(targetObj);
+    nCtx->stack[0] = fromObjPtr(targetObj ? targetObj : proxyObj);
     uint32_t cursor = 1;
     std::vector<uint32_t> strParamSlots;
     for (size_t i = 0; i < rm.paramIndices.size(); ++i) {
@@ -3712,6 +3789,8 @@ bool VirtualMachine::dispatchPrototypeCall(
     if (entry.targetObj && entry.targetObj->classIdx < module.classes.size()) {
         const auto& tvt = module.classes[entry.targetObj->classIdx].vtable;
         if (vslot < tvt.size()) targetFnIdx = tvt[vslot];
+    } else if (rm->funcIdx != 0xFFFFu && rm->funcIdx < module.functions.size()) {
+        targetFnIdx = rm->funcIdx;
     }
 
     // Pack arguments into unified Arg objects
@@ -3750,9 +3829,13 @@ bool VirtualMachine::dispatchPrototypeCall(
             const uint64_t val = rawArgRegs[cursor++];
             if (val == 0u) {
                 ab.kind = ArgBox::Kind::Null;
-            } else {
+            } else if (ObjectHeader* inner = asObjPtr(val); inner && heap_.isLiveObjectPtr(inner)) {
                 ab.kind = ArgBox::Kind::Object;
                 ab.raw = val;
+            } else {
+                ab.kind = ArgBox::Kind::Int;
+                ab.raw = val;
+                ab.typeIdx = findReflectTypeIdxByName(module, "int");
             }
         }
         ObjectHeader* argObj = allocArgBox(module, std::move(ab));
@@ -3907,9 +3990,15 @@ bool VirtualMachine::dispatchPrototypeCall(
     if (expCls != 0xFFFFu && o->classIdx != expCls) {
         const auto& bases = module.classes[o->classIdx].baseClassIndices;
         if (std::find(bases.begin(), bases.end(), expCls) == bases.end()) {
-            outError = "TypeError: Prototype handler for '" + rm->name + "' expected '" + rm->returnTypeName +
-                       "', got '" + module.classes[o->classIdx].name + "'";
-            return false;
+            const std::string& gotName = module.classes[o->classIdx].name;
+            if (retT.starts_with("ArrayList<") && gotName == "ArrayList<any>" &&
+                module.classes[expCls].totalSlots == module.classes[o->classIdx].totalSlots) {
+                o->classIdx = expCls;
+            } else {
+                outError = "TypeError: Prototype handler for '" + rm->name + "' expected '" + rm->returnTypeName +
+                           "', got '" + gotName + "'";
+                return false;
+            }
         }
     }
     outRetRegs[0] = retBox.raw;
@@ -3968,6 +4057,17 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 case HostFuncId::TcpSendBytes:
                 case HostFuncId::TcpRecv:
                 case HostFuncId::TcpRecvBytes:
+                case HostFuncId::TcpServerBind:
+                case HostFuncId::TcpServerAccept:
+                case HostFuncId::TlsConnect:
+                case HostFuncId::TlsSend:
+                case HostFuncId::TlsSendBytes:
+                case HostFuncId::TlsRecv:
+                case HostFuncId::TlsRecvBytes:
+                case HostFuncId::UdpBind:
+                case HostFuncId::UdpSendTo:
+                case HostFuncId::UdpSendBytesTo:
+                case HostFuncId::UdpRecvFrom:
                 case HostFuncId::DbOpenMysql:
                 case HostFuncId::DbOpenPostgres:
                 case HostFuncId::DbOpenUrl:
@@ -4631,9 +4731,63 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                         return true;
                     }
                 }
+                ObjectHeader* stored = inner;
+                if (inner->color == static_cast<uint8_t>(HeapColor::Owned) ||
+                    inner->color == static_cast<uint8_t>(HeapColor::Arena)) {
+                    const auto& meta = module.classes[inner->classIdx];
+                    ObjectHeader* dstObj = heap_.allocObject(
+                        static_cast<uint16_t>(inner->classIdx), meta.totalSlots, HeapColor::Safe, &module);
+                    if (!dstObj) {
+                        outError = "OutOfMemoryError in Arg.of";
+                        return false;
+                    }
+                    dstObj->phaseState = inner->phaseState;
+                    const uint64_t* srcSlots = heap_.objectSlots(inner);
+                    uint64_t* dstSlots = heap_.objectSlots(dstObj);
+                    std::memcpy(dstSlots, srcSlots, static_cast<size_t>(meta.totalSlots) * sizeof(uint64_t));
+                    for (const uint16_t off : meta.stringFieldOffsets) {
+                        const StringFrame sf = StringFrame::loadFromSlots(srcSlots + off);
+                        StringFrame::storeToSlots(dstSlots + off, sf.clone());
+                    }
+                    for (const auto& uf : meta.unionFieldSlots) {
+                        if (uf.hasString && static_cast<uint32_t>(srcSlots[uf.tagOffset]) == kStringTypeId) {
+                            const StringFrame sf = StringFrame::loadFromSlots(srcSlots + uf.tagOffset + 1);
+                            StringFrame::storeToSlots(dstSlots + uf.tagOffset + 1, sf.clone());
+                        }
+                    }
+                    for (const uint16_t off : meta.refFieldOffsets) {
+                        ObjectHeader* child = asObjPtr(srcSlots[off]);
+                        if (child && heap_.isLiveObjectPtr(child) &&
+                            child->kind == static_cast<uint8_t>(HeapKind::Array) &&
+                            (child->color == static_cast<uint8_t>(HeapColor::Owned) ||
+                             child->color == static_cast<uint8_t>(HeapColor::Arena))) {
+                            auto* srcArr = reinterpret_cast<ArrayHeader*>(child);
+                            const bool isStr = (child->flags & kHdrFlagStringElem) != 0;
+                            const bool isRef = (child->flags & kHdrFlagRefElem) != 0;
+                            ArrayHeader* dstArr = heap_.allocArray(
+                                srcArr->length, srcArr->elemSlots, isStr, HeapColor::Safe, isRef);
+                            if (dstArr) {
+                                const uint64_t* sData = heap_.arrayData(srcArr);
+                                uint64_t* dData = heap_.arrayData(dstArr);
+                                const size_t nSlots = static_cast<size_t>(srcArr->length) * srcArr->elemSlots;
+                                std::memcpy(dData, sData, nSlots * sizeof(uint64_t));
+                                if (isStr) {
+                                    for (uint64_t i = 0; i < srcArr->length; ++i) {
+                                        const size_t idx = static_cast<size_t>(i) * srcArr->elemSlots;
+                                        const StringFrame sf = StringFrame::loadFromSlots(sData + idx);
+                                        StringFrame::storeToSlots(dData + idx, sf.clone());
+                                    }
+                                }
+                                dstSlots[off] = fromObjPtr(&dstArr->header);
+                            }
+                        }
+                    }
+                    heap_.shadeChildrenOnCopy(dstObj, module);
+                    stored = dstObj;
+                }
                 b.kind = ArgBox::Kind::Object;
-                b.raw = raw;
-                b.typeIdx = findReflectTypeIdxByName(module, module.classes[inner->classIdx].name);
+                b.raw = fromObjPtr(stored);
+                b.typeIdx = findReflectTypeIdxByName(module, module.classes[stored->classIdx].name);
             } else {
                 b.kind = ArgBox::Kind::Int;
                 b.raw = raw;
@@ -4727,7 +4881,13 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                         case ArgBox::Kind::ClassHandle: s = "<Class>"; break;
                         case ArgBox::Kind::Object: {
                             ObjectHeader* inner = asObjPtr(b.raw);
-                            s = (inner && inner->classIdx < module.classes.size()) ? module.classes[inner->classIdx].name : "<Object>";
+                            if (inner && heap_.isLiveObjectPtr(inner) && inner->classIdx < module.classes.size()) {
+                                s = module.classes[inner->classIdx].name;
+                            } else if (b.raw != 0u) {
+                                s = std::to_string(static_cast<int64_t>(b.raw));
+                            } else {
+                                s = "<Object>";
+                            }
                             break;
                         }
                     }
@@ -8543,6 +8703,52 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             heap_.objectSlots(obj)[0] = id;
             return true;
         }
+        case HostFuncId::HttpClientSetHeader: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                StringFrame nSf = StringFrame::loadFromSlots(baseRegs + 1);
+                StringFrame vSf = StringFrame::loadFromSlots(baseRegs + 1 + ir::kStringSlots);
+                const std::string name(nSf.view());
+                const std::string value(vSf.view());
+                nSf.destroy();
+                vSf.destroy();
+                std::shared_ptr<http::HttpClientState> cli;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    const uint64_t id = heap_.objectSlots(obj)[0];
+                    if (auto it = rt_->httpClients.find(id); it != rt_->httpClients.end()) cli = it->second;
+                }
+                if (cli) cli->setHeader(name, value);
+            }
+            return true;
+        }
+        case HostFuncId::HttpClientClearHeaders: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                std::shared_ptr<http::HttpClientState> cli;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    const uint64_t id = heap_.objectSlots(obj)[0];
+                    if (auto it = rt_->httpClients.find(id); it != rt_->httpClients.end()) cli = it->second;
+                }
+                if (cli) cli->clearHeaders();
+            }
+            return true;
+        }
+        case HostFuncId::HttpClientSetBlockPrivate: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj) {
+                const bool enabled = baseRegs[1] != 0;
+                std::shared_ptr<http::HttpClientState> cli;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    const uint64_t id = heap_.objectSlots(obj)[0];
+                    if (auto it = rt_->httpClients.find(id); it != rt_->httpClients.end()) cli = it->second;
+                }
+                if (cli) cli->setBlockPrivateNetworks(enabled);
+            }
+            return true;
+        }
         case HostFuncId::HttpClientClose: {
             ObjectHeader* obj = asObjPtr(baseRegs[0]);
             if (obj) {
@@ -10276,11 +10482,11 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
             return true;
         }
         case HostFuncId::TcpConnect: {
-            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[0]);
-            const uint16_t sockClsIdx = static_cast<uint16_t>(baseRegs[1]);
-            const int64_t port = asI64(baseRegs[2]);
-            const int64_t timeoutMs = asI64(baseRegs[3]);
-            const std::string host(StringFrame::loadFromSlots(baseRegs + 4).view());
+            const uint16_t sockClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 2).view());
+            const int64_t port = asI64(baseRegs[2 + ir::kStringSlots]);
+            const int64_t timeoutMs = asI64(baseRegs[3 + ir::kStringSlots]);
             auto makeSockEx = [&](std::string_view msg) {
                 ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
                     ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
@@ -10369,7 +10575,7 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 outError = "Invalid TcpSocket class index";
                 return false;
             }
-            ObjectHeader* sObj = heap_.allocObject(sockClsIdx, module.classes[sockClsIdx].totalSlots, HeapColor::Owned, &module);
+            ObjectHeader* sObj = heap_.allocObject(sockClsIdx, module.classes[sockClsIdx].totalSlots, HeapColor::Safe, &module);
             if (!sObj) {
                 http::sock::close(fd);
                 outError = "OutOfMemoryError in TcpSocket.connect";
@@ -10634,6 +10840,708 @@ bool VirtualMachine::handleRuntimeHostCall(ir::BytecodeModule& module,
                 }
                 heap_.objectSlots(obj)[hSlot] = 0;
             }
+            return true;
+        }
+        case HostFuncId::TcpServerBind: {
+            const uint16_t srvClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 2).view());
+            const int64_t port = asI64(baseRegs[2 + ir::kStringSlots]);
+            const int64_t backlog = std::clamp<int64_t>(asI64(baseRegs[3 + ir::kStringSlots]), 1, 4096);
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            if (port < 0 || port > 65535) {
+                makeSockEx("Invalid TCP server port: " + std::to_string(port));
+                return true;
+            }
+            http::sock::ensureInit();
+            struct addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_flags = AI_PASSIVE;
+            struct addrinfo* resInfo = nullptr;
+            const std::string portStr = std::to_string(port);
+            const char* hostPtr = host.empty() ? nullptr : host.c_str();
+            if (::getaddrinfo(hostPtr, portStr.c_str(), &hints, &resInfo) != 0 || !resInfo) {
+                makeSockEx("Failed to resolve bind address: " + host);
+                return true;
+            }
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            int lastErr = 0;
+            for (struct addrinfo* p = resInfo; p != nullptr; p = p->ai_next) {
+                http::sock::SocketHandle s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+                if (s == http::sock::kInvalid) { lastErr = errno; continue; }
+                int opt = 1;
+#if defined(_WIN32)
+                ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+#else
+                ::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#endif
+                if (::bind(s, p->ai_addr, static_cast<socklen_t>(p->ai_addrlen)) == 0 &&
+                    ::listen(s, static_cast<int>(backlog)) == 0) {
+                    fd = s;
+                    break;
+                }
+                lastErr = errno;
+                http::sock::close(s);
+            }
+            ::freeaddrinfo(resInfo);
+            if (fd == http::sock::kInvalid) {
+                makeSockEx("TcpServer.bind failed on " + host + ":" + portStr + " (err=" + std::to_string(lastErr) + ")");
+                return true;
+            }
+            if (srvClsIdx == 0xFFFFu || srvClsIdx >= module.classes.size()) {
+                http::sock::close(fd);
+                outError = "Invalid TcpServer class index";
+                return false;
+            }
+            ObjectHeader* sObj = heap_.allocObject(srvClsIdx, module.classes[srvClsIdx].totalSlots, HeapColor::Safe, &module);
+            if (!sObj) { http::sock::close(fd); outError = "OutOfMemoryError in TcpServer.bind"; return false; }
+            const uint16_t hSlot = module.classes[srvClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[srvClsIdx].totalSlots - 1) : 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->tcpServers.emplace(id, fd);
+                heap_.objectSlots(sObj)[hSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(sObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::TcpServerPort: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            int64_t boundPort = 0;
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tcpServers.find(id); it != rt_->tcpServers.end()) fd = it->second;
+            }
+            if (fd != http::sock::kInvalid) {
+                struct sockaddr_storage ss{};
+                socklen_t slen = sizeof(ss);
+                if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&ss), &slen) == 0) {
+                    if (ss.ss_family == AF_INET) {
+                        boundPort = ntohs(reinterpret_cast<const struct sockaddr_in*>(&ss)->sin_port);
+                    } else if (ss.ss_family == AF_INET6) {
+                        boundPort = ntohs(reinterpret_cast<const struct sockaddr_in6*>(&ss)->sin6_port);
+                    }
+                }
+            }
+            baseRegs[0] = static_cast<uint64_t>(boundPort);
+            return true;
+        }
+        case HostFuncId::TcpServerIsOpen: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            bool open = false;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                open = rt_->tcpServers.contains(id);
+            }
+            baseRegs[0] = open ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::TcpServerClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint16_t hSlot = static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1);
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                http::sock::SocketHandle fd = http::sock::kInvalid;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    if (auto it = rt_->tcpServers.find(id); it != rt_->tcpServers.end()) {
+                        fd = it->second;
+                        rt_->tcpServers.erase(it);
+                    }
+                }
+                if (fd != http::sock::kInvalid) http::sock::close(fd);
+                heap_.objectSlots(obj)[hSlot] = 0;
+            }
+            return true;
+        }
+        case HostFuncId::TcpServerAccept: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t sockClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            const int64_t timeoutMs = asI64(baseRegs[3]);
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle srvFd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tcpServers.find(id); it != rt_->tcpServers.end()) srvFd = it->second;
+            }
+            if (srvFd == http::sock::kInvalid) { makeSockEx("TcpServer is closed"); return true; }
+            if (timeoutMs > 0) {
+#if defined(_WIN32)
+                WSAPOLLFD pfd{}; pfd.fd = srvFd; pfd.events = POLLIN;
+                int prc = ::WSAPoll(&pfd, 1, static_cast<int>(timeoutMs));
+#else
+                struct pollfd pfd{}; pfd.fd = srvFd; pfd.events = POLLIN;
+                int prc = ::poll(&pfd, 1, static_cast<int>(timeoutMs));
+#endif
+                if (prc <= 0) { makeSockEx("TcpServer.accept timed out"); return true; }
+            }
+            struct sockaddr_storage cliAddr{};
+            socklen_t cliLen = sizeof(cliAddr);
+            http::sock::SocketHandle cfd = ::accept(srvFd, reinterpret_cast<struct sockaddr*>(&cliAddr), &cliLen);
+            if (cfd == http::sock::kInvalid) { makeSockEx("TcpServer.accept failed"); return true; }
+            if (sockClsIdx == 0xFFFFu || sockClsIdx >= module.classes.size()) {
+                http::sock::close(cfd);
+                outError = "Invalid TcpSocket class index";
+                return false;
+            }
+            ObjectHeader* cObj = heap_.allocObject(sockClsIdx, module.classes[sockClsIdx].totalSlots, HeapColor::Safe, &module);
+            if (!cObj) { http::sock::close(cfd); outError = "OutOfMemoryError in TcpServer.accept"; return false; }
+            const uint16_t hSlot = module.classes[sockClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[sockClsIdx].totalSlots - 1) : 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->tcpSockets.emplace(id, cfd);
+                heap_.objectSlots(cObj)[hSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(cObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::TlsConnect: {
+            const uint16_t sockClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 2).view());
+            const int64_t port = asI64(baseRegs[2 + ir::kStringSlots]);
+            const int64_t timeoutMs = asI64(baseRegs[3 + ir::kStringSlots]);
+            const bool verifyPeer = baseRegs[4 + ir::kStringSlots] != 0;
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0;
+                baseRegs[1] = fromObjPtr(exObj);
+            };
+#if !defined(FEYRN_HAS_OPENSSL)
+            (void)sockClsIdx; (void)host; (void)port; (void)timeoutMs; (void)verifyPeer;
+            makeSockEx("TlsSocket requires OpenSSL support");
+            return true;
+#else
+            if (port <= 0 || port > 65535) { makeSockEx("Invalid TLS port: " + std::to_string(port)); return true; }
+            http::sock::ensureInit();
+            struct addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo* resInfo = nullptr;
+            const std::string portStr = std::to_string(port);
+            if (::getaddrinfo(host.c_str(), portStr.c_str(), &hints, &resInfo) != 0 || !resInfo) {
+                makeSockEx("Failed to resolve host: " + host); return true;
+            }
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            for (struct addrinfo* p = resInfo; p != nullptr; p = p->ai_next) {
+                http::sock::SocketHandle s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+                if (s == http::sock::kInvalid) continue;
+#if defined(_WIN32)
+                u_long nb = 1; ::ioctlsocket(s, FIONBIO, &nb);
+                int crc = ::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
+                if (crc == 0 || WSAGetLastError() == WSAEWOULDBLOCK) {
+                    WSAPOLLFD pfd{}; pfd.fd = s; pfd.events = POLLOUT;
+                    int prc = ::WSAPoll(&pfd, 1, static_cast<int>(timeoutMs > 0 ? timeoutMs : 5000));
+                    int soErr = 0; int slen = sizeof(soErr);
+                    if (prc > 0 && ::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &slen) == 0 && soErr == 0) {
+                        u_long blk = 0; ::ioctlsocket(s, FIONBIO, &blk); fd = s; break;
+                    }
+                }
+#else
+                int flags = ::fcntl(s, F_GETFL, 0); ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+                int crc = ::connect(s, p->ai_addr, p->ai_addrlen);
+                if (crc == 0 || errno == EINPROGRESS) {
+                    struct pollfd pfd{}; pfd.fd = s; pfd.events = POLLOUT;
+                    int prc = ::poll(&pfd, 1, static_cast<int>(timeoutMs > 0 ? timeoutMs : 5000));
+                    int soErr = 0; socklen_t slen = sizeof(soErr);
+                    if (prc > 0 && ::getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &slen) == 0 && soErr == 0) {
+                        ::fcntl(s, F_SETFL, flags); fd = s; break;
+                    }
+                }
+#endif
+                http::sock::close(s);
+            }
+            ::freeaddrinfo(resInfo);
+            if (fd == http::sock::kInvalid) { makeSockEx("TLS TCP connect failed to " + host + ":" + portStr); return true; }
+            auto tb = std::make_shared<ConcurrencyRuntime::TlsConnBox>();
+            tb->fd = fd;
+            tb->ctx = SSL_CTX_new(TLS_client_method());
+            if (!tb->ctx) { tb->close(); makeSockEx("SSL_CTX_new failed"); return true; }
+            SSL_CTX_set_min_proto_version(tb->ctx, TLS1_2_VERSION);
+            if (verifyPeer) {
+                SSL_CTX_set_default_verify_paths(tb->ctx);
+                SSL_CTX_set_verify(tb->ctx, SSL_VERIFY_PEER, nullptr);
+            } else {
+                SSL_CTX_set_verify(tb->ctx, SSL_VERIFY_NONE, nullptr);
+            }
+            tb->ssl = SSL_new(tb->ctx);
+            if (!tb->ssl) { tb->close(); makeSockEx("SSL_new failed"); return true; }
+            SSL_set_tlsext_host_name(tb->ssl, host.c_str());
+            if (verifyPeer) {
+                X509_VERIFY_PARAM* param = SSL_get0_param(tb->ssl);
+                X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size());
+            }
+            SSL_set_fd(tb->ssl, static_cast<int>(fd));
+            if (SSL_connect(tb->ssl) != 1) {
+                tb->close();
+                makeSockEx("TLS handshake failed with " + host + ":" + portStr);
+                return true;
+            }
+            if (sockClsIdx == 0xFFFFu || sockClsIdx >= module.classes.size()) {
+                tb->close(); outError = "Invalid TlsSocket class index"; return false;
+            }
+            ObjectHeader* sObj = heap_.allocObject(sockClsIdx, module.classes[sockClsIdx].totalSlots, HeapColor::Safe, &module);
+            if (!sObj) { tb->close(); outError = "OutOfMemoryError in TlsSocket.connect"; return false; }
+            const uint16_t hSlot = module.classes[sockClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[sockClsIdx].totalSlots - 1) : 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->tlsSockets.emplace(id, std::move(tb));
+                heap_.objectSlots(sObj)[hSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(sObj);
+            baseRegs[1] = 0;
+            return true;
+#endif
+        }
+        case HostFuncId::TlsSend: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string_view data = StringFrame::loadFromSlots(baseRegs + 2).view();
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0; baseRegs[1] = fromObjPtr(exObj);
+            };
+#if !defined(FEYRN_HAS_OPENSSL)
+            (void)obj; (void)data; makeSockEx("TlsSocket requires OpenSSL support"); return true;
+#else
+            std::shared_ptr<ConcurrencyRuntime::TlsConnBox> tb;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tlsSockets.find(id); it != rt_->tlsSockets.end()) tb = it->second;
+            }
+            if (!tb || !tb->ssl) { makeSockEx("TlsSocket is closed"); return true; }
+            size_t totalSent = 0;
+            while (totalSent < data.size()) {
+                const int n = SSL_write(tb->ssl, data.data() + totalSent, static_cast<int>(data.size() - totalSent));
+                if (n <= 0) { makeSockEx("TlsSocket.send failed"); return true; }
+                totalSent += static_cast<size_t>(n);
+            }
+            baseRegs[0] = static_cast<uint64_t>(totalSent);
+            baseRegs[1] = 0;
+            return true;
+#endif
+        }
+        case HostFuncId::TlsRecv: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const size_t maxBytes = static_cast<size_t>(std::clamp<int64_t>(asI64(baseRegs[2]), 1, 65536));
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                StringFrame::storeToSlots(baseRegs, StringFrame::makeStatic("", 0));
+                baseRegs[ir::kStringSlots] = fromObjPtr(exObj);
+            };
+#if !defined(FEYRN_HAS_OPENSSL)
+            (void)obj; (void)maxBytes; makeSockEx("TlsSocket requires OpenSSL support"); return true;
+#else
+            std::shared_ptr<ConcurrencyRuntime::TlsConnBox> tb;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tlsSockets.find(id); it != rt_->tlsSockets.end()) tb = it->second;
+            }
+            if (!tb || !tb->ssl) { makeSockEx("TlsSocket is closed"); return true; }
+            std::string buf(maxBytes, '\0');
+            const int n = SSL_read(tb->ssl, buf.data(), static_cast<int>(maxBytes));
+            if (n < 0) { makeSockEx("TlsSocket.recv failed"); return true; }
+            buf.resize(static_cast<size_t>(n));
+            StringFrame::storeToSlots(baseRegs, StringFrame::makeFromView(buf));
+            baseRegs[ir::kStringSlots] = 0;
+            return true;
+#endif
+        }
+        case HostFuncId::TlsSendBytes: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[2]));
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0; baseRegs[1] = fromObjPtr(exObj);
+            };
+#if !defined(FEYRN_HAS_OPENSSL)
+            (void)obj; (void)arr; makeSockEx("TlsSocket requires OpenSSL support"); return true;
+#else
+            std::shared_ptr<ConcurrencyRuntime::TlsConnBox> tb;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tlsSockets.find(id); it != rt_->tlsSockets.end()) tb = it->second;
+            }
+            if (!tb || !tb->ssl) { makeSockEx("TlsSocket is closed"); return true; }
+            std::vector<uint8_t> raw;
+            if (arr && arr->length > 0) {
+                raw.resize(arr->length);
+                const uint64_t* slots = heap_.arrayData(arr);
+                for (uint64_t i = 0; i < arr->length; ++i) raw[i] = static_cast<uint8_t>(slots[i] & 0xFFu);
+            }
+            size_t totalSent = 0;
+            while (totalSent < raw.size()) {
+                const int n = SSL_write(tb->ssl, raw.data() + totalSent, static_cast<int>(raw.size() - totalSent));
+                if (n <= 0) { makeSockEx("TlsSocket.sendBytes failed"); return true; }
+                totalSent += static_cast<size_t>(n);
+            }
+            baseRegs[0] = static_cast<uint64_t>(totalSent);
+            baseRegs[1] = 0;
+            return true;
+#endif
+        }
+        case HostFuncId::TlsRecvBytes: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const size_t maxBytes = static_cast<size_t>(std::clamp<int64_t>(asI64(baseRegs[2]), 1, 65536));
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0; baseRegs[1] = fromObjPtr(exObj);
+            };
+#if !defined(FEYRN_HAS_OPENSSL)
+            (void)obj; (void)maxBytes; makeSockEx("TlsSocket requires OpenSSL support"); return true;
+#else
+            std::shared_ptr<ConcurrencyRuntime::TlsConnBox> tb;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->tlsSockets.find(id); it != rt_->tlsSockets.end()) tb = it->second;
+            }
+            if (!tb || !tb->ssl) { makeSockEx("TlsSocket is closed"); return true; }
+            std::vector<uint8_t> buf(maxBytes, 0u);
+            const int n = SSL_read(tb->ssl, buf.data(), static_cast<int>(maxBytes));
+            if (n < 0) { makeSockEx("TlsSocket.recvBytes failed"); return true; }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint64_t>(n), 1, false, HeapColor::Safe, false);
+            uint64_t* slots = heap_.arrayData(arr);
+            for (int i = 0; i < n; ++i) slots[i] = static_cast<uint64_t>(buf[static_cast<size_t>(i)]);
+            baseRegs[0] = fromObjPtr(&arr->header);
+            baseRegs[1] = 0;
+            return true;
+#endif
+        }
+        case HostFuncId::TlsIsOpen: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            bool open = false;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                open = rt_->tlsSockets.contains(id);
+            }
+            baseRegs[0] = open ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::TlsClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint16_t hSlot = static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1);
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                std::shared_ptr<ConcurrencyRuntime::TlsConnBox> tb;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    if (auto it = rt_->tlsSockets.find(id); it != rt_->tlsSockets.end()) {
+                        tb = std::move(it->second);
+                        rt_->tlsSockets.erase(it);
+                    }
+                }
+                if (tb) tb->close();
+                heap_.objectSlots(obj)[hSlot] = 0;
+            }
+            return true;
+        }
+        case HostFuncId::UdpBind: {
+            const uint16_t udpClsIdx = static_cast<uint16_t>(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 2).view());
+            const int64_t port = asI64(baseRegs[2 + ir::kStringSlots]);
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0; baseRegs[1] = fromObjPtr(exObj);
+            };
+            if (port < 0 || port > 65535) { makeSockEx("Invalid UDP port: " + std::to_string(port)); return true; }
+            http::sock::ensureInit();
+            struct addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM; hints.ai_flags = AI_PASSIVE;
+            struct addrinfo* resInfo = nullptr;
+            const std::string portStr = std::to_string(port);
+            if (::getaddrinfo(host.empty() ? nullptr : host.c_str(), portStr.c_str(), &hints, &resInfo) != 0 || !resInfo) {
+                makeSockEx("Failed to resolve UDP bind address: " + host); return true;
+            }
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            for (struct addrinfo* p = resInfo; p != nullptr; p = p->ai_next) {
+                http::sock::SocketHandle s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+                if (s == http::sock::kInvalid) continue;
+                if (::bind(s, p->ai_addr, static_cast<socklen_t>(p->ai_addrlen)) == 0) { fd = s; break; }
+                http::sock::close(s);
+            }
+            ::freeaddrinfo(resInfo);
+            if (fd == http::sock::kInvalid) { makeSockEx("UdpSocket.bind failed"); return true; }
+            if (udpClsIdx == 0xFFFFu || udpClsIdx >= module.classes.size()) {
+                http::sock::close(fd); outError = "Invalid UdpSocket class index"; return false;
+            }
+            ObjectHeader* uObj = heap_.allocObject(udpClsIdx, module.classes[udpClsIdx].totalSlots, HeapColor::Safe, &module);
+            if (!uObj) { http::sock::close(fd); outError = "OutOfMemoryError in UdpSocket.bind"; return false; }
+            const uint16_t hSlot = module.classes[udpClsIdx].totalSlots > 0
+                ? static_cast<uint16_t>(module.classes[udpClsIdx].totalSlots - 1) : 0;
+            {
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                const uint64_t id = rt_->nextIoId++;
+                rt_->udpSockets.emplace(id, fd);
+                heap_.objectSlots(uObj)[hSlot] = id;
+            }
+            baseRegs[0] = fromObjPtr(uObj);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::UdpPort: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            int64_t boundPort = 0;
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->udpSockets.find(id); it != rt_->udpSockets.end()) fd = it->second;
+            }
+            if (fd != http::sock::kInvalid) {
+                struct sockaddr_storage ss{}; socklen_t slen = sizeof(ss);
+                if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&ss), &slen) == 0) {
+                    if (ss.ss_family == AF_INET) boundPort = ntohs(reinterpret_cast<const struct sockaddr_in*>(&ss)->sin_port);
+                    else if (ss.ss_family == AF_INET6) boundPort = ntohs(reinterpret_cast<const struct sockaddr_in6*>(&ss)->sin6_port);
+                }
+            }
+            baseRegs[0] = static_cast<uint64_t>(boundPort);
+            return true;
+        }
+        case HostFuncId::UdpIsOpen: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            bool open = false;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                open = rt_->udpSockets.contains(id);
+            }
+            baseRegs[0] = open ? 1u : 0u;
+            return true;
+        }
+        case HostFuncId::UdpClose: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint16_t hSlot = static_cast<uint16_t>(module.classes[obj->classIdx].totalSlots - 1);
+                const uint64_t id = heap_.objectSlots(obj)[hSlot];
+                http::sock::SocketHandle fd = http::sock::kInvalid;
+                {
+                    std::lock_guard<std::mutex> lk(rt_->regMutex);
+                    if (auto it = rt_->udpSockets.find(id); it != rt_->udpSockets.end()) {
+                        fd = it->second; rt_->udpSockets.erase(it);
+                    }
+                }
+                if (fd != http::sock::kInvalid) http::sock::close(fd);
+                heap_.objectSlots(obj)[hSlot] = 0;
+            }
+            return true;
+        }
+        case HostFuncId::UdpSendTo: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 2).view());
+            const int64_t port = asI64(baseRegs[2 + ir::kStringSlots]);
+            const std::string_view data = StringFrame::loadFromSlots(baseRegs + 3 + ir::kStringSlots).view();
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0; baseRegs[1] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->udpSockets.find(id); it != rt_->udpSockets.end()) fd = it->second;
+            }
+            if (fd == http::sock::kInvalid) { makeSockEx("UdpSocket is closed"); return true; }
+            struct addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM;
+            struct addrinfo* resInfo = nullptr;
+            const std::string portStr = std::to_string(port);
+            if (::getaddrinfo(host.c_str(), portStr.c_str(), &hints, &resInfo) != 0 || !resInfo) {
+                makeSockEx("Failed to resolve UDP target: " + host); return true;
+            }
+            const ssize_t n = ::sendto(fd, data.data(), data.size(), 0, resInfo->ai_addr, static_cast<socklen_t>(resInfo->ai_addrlen));
+            ::freeaddrinfo(resInfo);
+            if (n < 0) { makeSockEx("UdpSocket.sendTo failed"); return true; }
+            baseRegs[0] = static_cast<uint64_t>(n);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::UdpSendBytesTo: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const std::string host(StringFrame::loadFromSlots(baseRegs + 2).view());
+            const int64_t port = asI64(baseRegs[2 + ir::kStringSlots]);
+            auto* arr = reinterpret_cast<ArrayHeader*>(asObjPtr(baseRegs[3 + ir::kStringSlots]));
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0; baseRegs[1] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->udpSockets.find(id); it != rt_->udpSockets.end()) fd = it->second;
+            }
+            if (fd == http::sock::kInvalid) { makeSockEx("UdpSocket is closed"); return true; }
+            std::vector<uint8_t> raw;
+            if (arr && arr->length > 0) {
+                raw.resize(arr->length);
+                const uint64_t* slots = heap_.arrayData(arr);
+                for (uint64_t i = 0; i < arr->length; ++i) raw[i] = static_cast<uint8_t>(slots[i] & 0xFFu);
+            }
+            struct addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM;
+            struct addrinfo* resInfo = nullptr;
+            const std::string portStr = std::to_string(port);
+            if (::getaddrinfo(host.c_str(), portStr.c_str(), &hints, &resInfo) != 0 || !resInfo) {
+                makeSockEx("Failed to resolve UDP target: " + host); return true;
+            }
+            const ssize_t n = ::sendto(fd, raw.data(), raw.size(), 0, resInfo->ai_addr, static_cast<socklen_t>(resInfo->ai_addrlen));
+            ::freeaddrinfo(resInfo);
+            if (n < 0) { makeSockEx("UdpSocket.sendBytesTo failed"); return true; }
+            baseRegs[0] = static_cast<uint64_t>(n);
+            baseRegs[1] = 0;
+            return true;
+        }
+        case HostFuncId::UdpRecvFrom: {
+            ObjectHeader* obj = asObjPtr(baseRegs[0]);
+            const uint16_t exClsIdx = static_cast<uint16_t>(baseRegs[1]);
+            const uint16_t pktClsIdx = static_cast<uint16_t>(baseRegs[2]);
+            const size_t maxBytes = static_cast<size_t>(std::clamp<int64_t>(asI64(baseRegs[3]), 1, 65507));
+            const int64_t timeoutMs = asI64(baseRegs[4]);
+            auto makeSockEx = [&](std::string_view msg) {
+                ObjectHeader* exObj = (exClsIdx != 0xFFFFu && exClsIdx < module.classes.size())
+                    ? heap_.allocObject(exClsIdx, module.classes[exClsIdx].totalSlots, HeapColor::Owned, &module)
+                    : nullptr;
+                if (exObj && !module.classes[exClsIdx].stringFieldOffsets.empty()) {
+                    StringFrame::storeToSlots(heap_.objectSlots(exObj) + module.classes[exClsIdx].stringFieldOffsets[0],
+                                              StringFrame::makeFromView(msg));
+                }
+                baseRegs[0] = 0; baseRegs[1] = fromObjPtr(exObj);
+            };
+            http::sock::SocketHandle fd = http::sock::kInvalid;
+            if (obj && obj->classIdx < module.classes.size() && module.classes[obj->classIdx].totalSlots > 0) {
+                const uint64_t id = heap_.objectSlots(obj)[module.classes[obj->classIdx].totalSlots - 1];
+                std::lock_guard<std::mutex> lk(rt_->regMutex);
+                if (auto it = rt_->udpSockets.find(id); it != rt_->udpSockets.end()) fd = it->second;
+            }
+            if (fd == http::sock::kInvalid) { makeSockEx("UdpSocket is closed"); return true; }
+            if (timeoutMs > 0) {
+#if defined(_WIN32)
+                WSAPOLLFD pfd{}; pfd.fd = fd; pfd.events = POLLIN;
+                if (::WSAPoll(&pfd, 1, static_cast<int>(timeoutMs)) <= 0) { makeSockEx("UdpSocket.recvFrom timed out"); return true; }
+#else
+                struct pollfd pfd{}; pfd.fd = fd; pfd.events = POLLIN;
+                if (::poll(&pfd, 1, static_cast<int>(timeoutMs)) <= 0) { makeSockEx("UdpSocket.recvFrom timed out"); return true; }
+#endif
+            }
+            std::vector<uint8_t> buf(maxBytes, 0u);
+            struct sockaddr_storage srcAddr{}; socklen_t srcLen = sizeof(srcAddr);
+            const ssize_t n = ::recvfrom(fd, buf.data(), maxBytes, 0, reinterpret_cast<struct sockaddr*>(&srcAddr), &srcLen);
+            if (n < 0) { makeSockEx("UdpSocket.recvFrom failed"); return true; }
+            char ipBuf[INET6_ADDRSTRLEN] = {};
+            int srcPort = 0;
+            if (srcAddr.ss_family == AF_INET) {
+                auto* sin = reinterpret_cast<struct sockaddr_in*>(&srcAddr);
+                ::inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf));
+                srcPort = ntohs(sin->sin_port);
+            } else if (srcAddr.ss_family == AF_INET6) {
+                auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&srcAddr);
+                ::inet_ntop(AF_INET6, &sin6->sin6_addr, ipBuf, sizeof(ipBuf));
+                srcPort = ntohs(sin6->sin6_port);
+            }
+            if (pktClsIdx == 0xFFFFu || pktClsIdx >= module.classes.size()) {
+                outError = "Invalid UdpPacket class index"; return false;
+            }
+            const auto& pMeta = module.classes[pktClsIdx];
+            ObjectHeader* pObj = heap_.allocObject(pktClsIdx, pMeta.totalSlots, HeapColor::Safe, &module);
+            if (!pObj) { outError = "OutOfMemoryError in UdpSocket.recvFrom"; return false; }
+            ArrayHeader* arr = heap_.allocArray(static_cast<uint64_t>(n), 1, false, HeapColor::Safe, false);
+            uint64_t* aSlots = heap_.arrayData(arr);
+            for (ssize_t i = 0; i < n; ++i) aSlots[i] = static_cast<uint64_t>(buf[static_cast<size_t>(i)]);
+            uint64_t* pSlots = heap_.objectSlots(pObj);
+            // UdpPacket layout: data (slot 0), text (string slots), host (string slots), port (int)
+            pSlots[0] = fromObjPtr(&arr->header);
+            StringFrame::storeToSlots(pSlots + 1, StringFrame::makeFromView(std::string_view(reinterpret_cast<const char*>(buf.data()), static_cast<size_t>(n))));
+            StringFrame::storeToSlots(pSlots + 1 + ir::kStringSlots, StringFrame::makeFromView(ipBuf));
+            pSlots[1 + 2 * ir::kStringSlots] = static_cast<uint64_t>(srcPort);
+            baseRegs[0] = fromObjPtr(pObj);
+            baseRegs[1] = 0;
             return true;
         }
         case HostFuncId::ConsoleReadLine: {

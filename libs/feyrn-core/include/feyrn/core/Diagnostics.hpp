@@ -25,6 +25,15 @@ enum class DiagMode : uint8_t {
     Learn
 };
 
+struct QuickFixEdit {
+    std::string title{};
+    uint32_t line = 0;       // 1-based
+    uint32_t column = 0;     // 1-based
+    uint32_t endLine = 0;    // 1-based
+    uint32_t endColumn = 0;  // 1-based
+    std::string replacement{};
+};
+
 struct Diagnostic {
     DiagSeverity severity = DiagSeverity::Error;
     std::string code{};
@@ -38,6 +47,7 @@ struct Diagnostic {
     std::optional<Span> secondarySpan{};
     std::string secondaryLabel{};
     std::vector<std::string> stackTrace{};
+    std::vector<QuickFixEdit> edits{};
 };
 
 struct PhaseTiming {
@@ -387,7 +397,144 @@ public:
         return {};
     }
 
+    static std::string jsonEscape(std::string_view s) {
+        std::string out;
+        out.reserve(s.size() + 8);
+        for (unsigned char c : s) {
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20) {
+                        static constexpr char kHex[] = "0123456789abcdef";
+                        out += "\\u00";
+                        out += kHex[(c >> 4) & 0xF];
+                        out += kHex[c & 0xF];
+                    } else {
+                        out += static_cast<char>(c);
+                    }
+                    break;
+            }
+        }
+        return out;
+    }
+
+    static std::vector<QuickFixEdit> inferEdits(const Diagnostic& d, std::string_view source) {
+        std::vector<QuickFixEdit> out;
+        if (d.span.line == 0 || d.span.column == 0) return out;
+        const uint32_t line = d.span.line;
+        const uint32_t col = d.span.column;
+        const uint32_t len = d.span.length > 0 ? d.span.length : 1;
+        const uint32_t endCol = col + len;
+
+        // 1. Typo suggestion: "...did you mean 'Bar'?"
+        if (const size_t pos = d.message.find("did you mean '"); pos != std::string_view::npos) {
+            const size_t sStart = pos + 14;
+            const size_t sEnd = d.message.find('\'', sStart);
+            if (sEnd != std::string_view::npos && sEnd > sStart) {
+                const std::string sug = d.message.substr(sStart, sEnd - sStart);
+                out.push_back(QuickFixEdit{
+                    .title = "Replace with '" + sug + "'",
+                    .line = line, .column = col, .endLine = line, .endColumn = endCol,
+                    .replacement = sug
+                });
+            }
+        }
+        // 2. Unused local variable 'v' -> prefix with '_'
+        if (const size_t pos = d.message.find("Unused local variable '"); pos != std::string_view::npos) {
+            const size_t sStart = pos + 23;
+            const size_t sEnd = d.message.find('\'', sStart);
+            if (sEnd != std::string_view::npos && sEnd > sStart) {
+                const std::string v = d.message.substr(sStart, sEnd - sStart);
+                if (!v.empty() && v[0] != '_') {
+                    out.push_back(QuickFixEdit{
+                        .title = "Prefix unused variable with '_'",
+                        .line = line, .column = col, .endLine = line, .endColumn = endCol,
+                        .replacement = "_" + v
+                    });
+                }
+            }
+        }
+        // 3. Memory color copy hint: "...without explicit 'copy'"
+        if (d.message.find("without explicit 'copy'") != std::string_view::npos) {
+            out.push_back(QuickFixEdit{
+                .title = "Insert 'copy '",
+                .line = line, .column = col, .endLine = line, .endColumn = col,
+                .replacement = "copy "
+            });
+        }
+        // 4. Missing 'override' modifier
+        if (d.message.find("must be marked 'override'") != std::string_view::npos) {
+            out.push_back(QuickFixEdit{
+                .title = "Insert 'override '",
+                .line = line, .column = col, .endLine = line, .endColumn = col,
+                .replacement = "override "
+            });
+        }
+        (void)source;
+        return out;
+    }
+
+    static std::string renderJson(const Diagnostic& diag, std::string_view source) {
+        std::string_view sev = "error";
+        if (diag.severity == DiagSeverity::Warning) sev = "warning";
+        else if (diag.severity == DiagSeverity::Note) sev = "note";
+        const uint32_t lineNo = std::max<uint32_t>(1, diag.span.line);
+        const uint32_t colNo = std::max<uint32_t>(1, diag.span.column);
+        const uint32_t len = diag.span.length > 0 ? diag.span.length : 1;
+        const uint32_t endCol = colNo + len;
+        const std::string hint = !diag.hint.empty() ? diag.hint : inferHint(diag.message);
+        const std::string explanation = !diag.explanation.empty() ? diag.explanation : explainCode(diag.code);
+
+        std::vector<QuickFixEdit> allEdits = diag.edits;
+        const auto inferred = inferEdits(diag, source);
+        allEdits.insert(allEdits.end(), inferred.begin(), inferred.end());
+
+        std::ostringstream out;
+        out << "{\"severity\":\"" << sev
+            << "\",\"code\":\"" << jsonEscape(diag.code)
+            << "\",\"file\":\"" << jsonEscape(diag.filename)
+            << "\",\"line\":" << lineNo
+            << ",\"column\":" << colNo
+            << ",\"endColumn\":" << endCol
+            << ",\"message\":\"" << jsonEscape(diag.message)
+            << "\",\"hint\":\"" << jsonEscape(hint)
+            << "\",\"explanation\":\"" << jsonEscape(explanation)
+            << "\",\"context\":\"" << jsonEscape(diag.contextLabel)
+            << "\",\"edits\":[";
+        for (size_t i = 0; i < allEdits.size(); ++i) {
+            if (i > 0) out << ",";
+            const auto& e = allEdits[i];
+            out << "{\"title\":\"" << jsonEscape(e.title)
+                << "\",\"line\":" << e.line
+                << ",\"column\":" << e.column
+                << ",\"endLine\":" << e.endLine
+                << ",\"endColumn\":" << e.endColumn
+                << ",\"replacement\":\"" << jsonEscape(e.replacement) << "\"}";
+        }
+        out << "]}";
+        return out.str();
+    }
+
     static std::string inferHint(std::string_view message) {
+        if (message.find("Precondition violation") != std::string_view::npos) {
+            return "Validate or clamp the argument before calling this method so it satisfies its `require` precondition.";
+        }
+        if (message.find("Pure method") != std::string_view::npos) {
+            return "Remove the side-effecting call / global mutation, drop `*pure`, or declare explicit capabilities via `*effects <- [Effect.IO]`.";
+        }
+        if (message.find("undeclared") != std::string_view::npos &&
+            message.find("effect") != std::string_view::npos) {
+            return "Add the missing `Effect.*` constant to `*effects <- [...]` or remove the side-effecting call.";
+        }
+        if (message.find("only switches over an enum") != std::string_view::npos) {
+            return "Move fields, constructors, and helper methods directly into the `enum` declaration instead of a separate `*Util` class.";
+        }
         if (message.find("Negative exponent in integer power") != std::string_view::npos) {
             return "Ensure the exponent is >= 0 (use `double` `Math.pow` for negative exponents, or parenthesize `(a ** b) ** c` and guard against `int` overflow in `a ** b ** c`).";
         }

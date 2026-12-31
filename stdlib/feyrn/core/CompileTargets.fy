@@ -328,6 +328,7 @@ public class CompileMethod {
     public override isAsyncThreadApplicate (bool) => false;
     public isAutoProviding (bool) => false;
     public isAllowInfinite (bool) => false;
+    public isNoIntercept (bool) => false;
 
     public override setNoGc { -arg enabled: bool; }
     public override setLock { -arg enabled: bool; }
@@ -335,6 +336,11 @@ public class CompileMethod {
     public override setAsyncThreadApplicate { -arg enabled: bool; }
     public setAutoProviding { -arg enabled: bool; }
     public setAllowInfinite { -arg enabled: bool; }
+    public setNoIntercept { -arg enabled: bool; }
+    public setPure { -arg enabled: bool; }
+    public setEffectsMask { -arg mask: int; }
+    public setTest { -arg enabled: bool; -arg name: string = ""; }
+    public setPropertyTest { -arg enabled: bool; -arg trials: int = 25; }
     public setAccess { -arg acc: Access; }
     public setUnifier { -arg uni: string; }
     public setReturnType { -arg t: Class<any>; }

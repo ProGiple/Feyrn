@@ -1,3 +1,4 @@
+#include "feyrn/core/Parallel.hpp"
 #include "feyrn/sema/FlowAnalyzer.hpp"
 
 #include <algorithm>
@@ -387,10 +388,102 @@ bool tupleSubsumes(const SemaContext& ctx,
 
 class MethodFlowRunner {
 public:
+    struct ParamPrecondition {
+        size_t paramIdx = 0;
+        std::string paramName{};
+        TokenKind op = TokenKind::EqEq;
+        int64_t rhsVal = 0;
+        bool isNullCheck = false;
+        bool requireNonNull = false;
+        std::string text{};
+    };
+
     explicit MethodFlowRunner(SemaContext& ctx) : ctx_(ctx) {}
+
+    void registerPreconditions(const frontend::ClassDecl& cls) {
+        for (const auto& m : cls.methods) {
+            if (m.requireExprs.empty() || m.params.empty()) continue;
+            std::vector<ParamPrecondition> pcs;
+            for (const auto& req : m.requireExprs) {
+                const frontend::Expr* e = unwrapGroup(req.get());
+                if (!e) continue;
+                const auto* bin = std::get_if<frontend::BinaryExpr>(&e->node);
+                if (!bin) continue;
+                const auto* lhsId = std::get_if<frontend::IdentExpr>(&unwrapGroup(bin->left.get())->node);
+                if (!lhsId) continue;
+                size_t pIdx = m.params.size();
+                for (size_t i = 0; i < m.params.size(); ++i) {
+                    if (m.params[i].name == lhsId->name) { pIdx = i; break; }
+                }
+                if (pIdx >= m.params.size()) continue;
+                if (isNullLit(bin->right.get()) && bin->op == TokenKind::BangEq) {
+                    pcs.push_back(ParamPrecondition{
+                        .paramIdx = pIdx,
+                        .paramName = std::string(lhsId->name),
+                        .op = TokenKind::BangEq,
+                        .rhsVal = 0,
+                        .isNullCheck = true,
+                        .requireNonNull = true,
+                        .text = std::string(lhsId->name) + " != null"
+                    });
+                    continue;
+                }
+                int64_t rv = 0;
+                if (evalConstInt(bin->right.get(), rv)) {
+                    std::string_view opStr = "==";
+                    switch (bin->op) {
+                        case TokenKind::Greater:   opStr = ">"; break;
+                        case TokenKind::GreaterEq: opStr = ">="; break;
+                        case TokenKind::Less:      opStr = "<"; break;
+                        case TokenKind::LessEq:    opStr = "<="; break;
+                        case TokenKind::EqEq:      opStr = "=="; break;
+                        case TokenKind::BangEq:    opStr = "!="; break;
+                        default: continue;
+                    }
+                    pcs.push_back(ParamPrecondition{
+                        .paramIdx = pIdx,
+                        .paramName = std::string(lhsId->name),
+                        .op = bin->op,
+                        .rhsVal = rv,
+                        .isNullCheck = false,
+                        .requireNonNull = false,
+                        .text = std::string(lhsId->name) + " " + std::string(opStr) + " " + std::to_string(rv)
+                    });
+                }
+            }
+            if (!pcs.empty()) {
+                const std::string fqKey = std::string(cls.name) + "::" + std::string(m.name);
+                methodPreconds_[fqKey] = pcs;
+                const std::string shortKey(m.name);
+                if (methodPrecondsShortCount_[shortKey] == 0) {
+                    methodPreconds_[shortKey] = pcs;
+                } else {
+                    methodPreconds_.erase(shortKey);
+                }
+                methodPrecondsShortCount_[shortKey]++;
+            }
+        }
+    }
 
     void runMethod(const frontend::ClassDecl& cls, const frontend::MethodDecl& method) {
         if (!method.body || method.isExtern || method.isEmbody) return;
+        loopDepth_ = 0;
+        returnCleanups_.clear();
+        currentClassName_ = cls.name;
+        currentMethodName_ = method.name;
+        currentIsPure_ = false;
+        currentHasEffects_ = false;
+        currentAllowedEffectMask_ = 0;
+        if (auto cit = ctx_.classes.find(cls.name); cit != ctx_.classes.end()) {
+            for (const auto& mSym : cit->second.methods) {
+                if (mSym.decl == &method) {
+                    currentIsPure_ = mSym.isPure;
+                    currentHasEffects_ = mSym.hasEffects;
+                    currentAllowedEffectMask_ = mSym.allowedEffectMask;
+                    break;
+                }
+            }
+        }
         AbstractEnv env;
         std::unordered_set<std::string_view> paramNames;
         // Initialize parameters with top interval & MaybeNull (unknown input domain).
@@ -405,6 +498,7 @@ public:
         for (const auto& f : cls.fields) {
             if (f.isClassManage) classManageFields.insert(f.name);
         }
+        currentClassManageFields_ = classManageFields;
 
         auto exprValidForRequire = [&](auto&& self, const frontend::Expr* e) -> bool {
             e = unwrapGroup(e);
@@ -462,34 +556,265 @@ public:
         }
     }
 
+    void setDiagSink(std::vector<SemaDiagnostic>* sink) noexcept { diagSink_ = sink; }
+    void copyPreconditionsFrom(const MethodFlowRunner& other) {
+        methodPreconds_ = other.methodPreconds_;
+        methodPrecondsShortCount_ = other.methodPrecondsShortCount_;
+    }
+
 private:
     SemaContext& ctx_;
+    std::vector<SemaDiagnostic>* diagSink_ = nullptr;
     int loopDepth_ = 0;
     std::vector<std::pair<std::string, core::Span>> returnCleanups_;
     std::unordered_set<uint64_t> warnedConcatKeys_;
+    std::unordered_map<std::string, std::vector<ParamPrecondition>> methodPreconds_;
+    std::unordered_map<std::string, int> methodPrecondsShortCount_;
+    std::string_view currentClassName_{};
+    std::string_view currentMethodName_{};
+    bool currentIsPure_ = false;
+    bool currentHasEffects_ = false;
+    uint8_t currentAllowedEffectMask_ = 0;
+    std::unordered_set<std::string_view> currentClassManageFields_;
+
+    void error(core::Span span, std::string msg) {
+        auto& sink = diagSink_ ? *diagSink_ : ctx_.diagnostics;
+        sink.push_back(SemaDiagnostic{
+            .message = std::move(msg),
+            .span = span,
+            .isWarning = false
+        });
+    }
+
+    static bool evalConstInt(const frontend::Expr* e, int64_t& out) noexcept {
+        e = unwrapGroup(e);
+        if (!e) return false;
+        if (const auto* lit = std::get_if<frontend::LiteralExpr>(&e->node)) {
+            if (auto pv = parseIntLiteral(lit->value)) {
+                out = *pv;
+                return true;
+            }
+        } else if (const auto* un = std::get_if<frontend::UnaryExpr>(&e->node)) {
+            if (un->op == TokenKind::Minus) {
+                int64_t inner = 0;
+                if (evalConstInt(un->operand.get(), inner)) {
+                    out = (inner == std::numeric_limits<int64_t>::min()) ? inner : -inner;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static uint8_t effectBit(std::string_view eff) noexcept {
+        if (eff == "IO")     return kEffectIO;
+        if (eff == "NET")    return kEffectNET;
+        if (eff == "DB")     return kEffectDB;
+        if (eff == "THREAD") return kEffectTHREAD;
+        if (eff == "NATIVE") return kEffectNATIVE;
+        if (eff == "STATE")  return kEffectSTATE;
+        return 0;
+    }
+
+    static std::string_view classifyCallEffect(std::string_view receiverName) noexcept {
+        if (receiverName == "Console" || receiverName == "File" || receiverName == "Scanner" ||
+            receiverName == "PrintWriter" || receiverName == "Path" || receiverName == "Dir" ||
+            receiverName == "StdIn" || receiverName == "StdOut") {
+            return "IO";
+        }
+        if (receiverName == "HttpClient" || receiverName == "HttpServer" || receiverName == "TcpSocket" ||
+            receiverName == "UdpSocket" || receiverName == "WebSocket" || receiverName == "Dns") {
+            return "NET";
+        }
+        if (receiverName == "Database" || receiverName == "Connection" ||
+            receiverName == "PreparedStatement" || receiverName == "ResultSet") {
+            return "DB";
+        }
+        if (receiverName == "Thread" || receiverName == "ThreadPool" ||
+            receiverName == "Tasks" || receiverName == "Channel" || receiverName == "Mutex") {
+            return "THREAD";
+        }
+        return {};
+    }
+
+    void checkCallContractsAndEffects(const frontend::CallExpr& call, core::Span span, const AbstractEnv& env) {
+        const frontend::Expr* callee = unwrapGroup(call.callee.get());
+        if (!callee) return;
+        std::string fqKey;
+        std::string shortKey;
+        std::string_view receiverName;
+        std::string displayTarget;
+
+        if (const auto* mem = std::get_if<frontend::MemberExpr>(&callee->node)) {
+            shortKey = std::string(mem->member);
+            displayTarget = std::string(mem->member);
+            const frontend::Expr* obj = unwrapGroup(mem->object.get());
+            if (obj) {
+                auto resolveReceiverTypeName = [&](const frontend::Expr* e) -> std::string_view {
+                    auto it = ctx_.exprTypes.find(e);
+                    if (it == ctx_.exprTypes.end() || it->second == kErrorType) return {};
+                    TypeID tid = it->second;
+                    for (int depth = 0; depth < 4; ++depth) {
+                        const auto& ti = ctx_.types.get(tid);
+                        if (ti.kind == TypeKind::Nullable || ti.kind == TypeKind::NonNull || ti.kind == TypeKind::Exact) {
+                            tid = ti.inner;
+                        } else {
+                            break;
+                        }
+                    }
+                    const auto& ti = ctx_.types.get(tid);
+                    if (ti.kind == TypeKind::Class || ti.kind == TypeKind::Contract || ti.kind == TypeKind::Enum) {
+                        return ti.name;
+                    }
+                    return {};
+                };
+                if (const auto* oid = std::get_if<frontend::IdentExpr>(&obj->node)) {
+                    const std::string_view tn = resolveReceiverTypeName(obj);
+                    receiverName = !tn.empty() ? tn : oid->name;
+                    fqKey = std::string(receiverName) + "::" + std::string(mem->member);
+                    displayTarget = std::string(oid->name) + "." + std::string(mem->member);
+                } else if (const std::string_view tn = resolveReceiverTypeName(obj); !tn.empty()) {
+                    receiverName = tn;
+                    fqKey = std::string(receiverName) + "::" + std::string(mem->member);
+                    displayTarget = std::string(receiverName) + "." + std::string(mem->member);
+                }
+            }
+        } else if (const auto* id = std::get_if<frontend::IdentExpr>(&callee->node)) {
+            shortKey = std::string(id->name);
+            fqKey = std::string(currentClassName_) + "::" + std::string(id->name);
+            displayTarget = std::string(id->name);
+        }
+
+        // 1. Static *pure / *effects enforcement
+        if ((currentIsPure_ || currentHasEffects_) && !receiverName.empty()) {
+            const std::string_view eff = classifyCallEffect(receiverName);
+            if (!eff.empty()) {
+                if (currentIsPure_) {
+                    error(span, "Pure method '" + std::string(currentMethodName_) + "' cannot perform " +
+                                std::string(eff) + " effect via '" + displayTarget +
+                                "'; remove '*pure' or declare '*effects <- [Effect." + std::string(eff) + "]'");
+                } else if ((currentAllowedEffectMask_ & effectBit(eff)) == 0) {
+                    error(span, "Method '" + std::string(currentMethodName_) + "' performs undeclared " +
+                                std::string(eff) + " effect via '" + displayTarget +
+                                "'; add 'Effect." + std::string(eff) + "' to '*effects'");
+                }
+            }
+        }
+
+        // 2. Interprocedural `require` precondition checking
+        const std::vector<ParamPrecondition>* pcs = nullptr;
+        if (!fqKey.empty()) {
+            if (auto it = methodPreconds_.find(fqKey); it != methodPreconds_.end()) pcs = &it->second;
+        }
+        if (!pcs && !shortKey.empty()) {
+            if (auto it = methodPreconds_.find(shortKey); it != methodPreconds_.end()) pcs = &it->second;
+        }
+        if (!pcs) return;
+        for (const auto& pc : *pcs) {
+            if (pc.paramIdx >= call.args.size()) continue;
+            const frontend::Expr* argExpr = call.args[pc.paramIdx].value.get();
+            if (!argExpr) continue;
+            if (pc.isNullCheck && pc.requireNonNull) {
+                if (isNullLit(argExpr)) {
+                    error(argExpr->span, "Precondition violation calling '" + displayTarget +
+                                         "': argument '" + pc.paramName + "' is null, violating 'require " +
+                                         pc.text + "'");
+                } else if (const auto* aid = std::get_if<frontend::IdentExpr>(&unwrapGroup(argExpr)->node)) {
+                    if (auto vit = env.vars.find(aid->name); vit != env.vars.end() &&
+                        vit->second.nullState == NullState::DefinitelyNull) {
+                        error(argExpr->span, "Precondition violation calling '" + displayTarget +
+                                             "': argument '" + pc.paramName + "' is null, violating 'require " +
+                                             pc.text + "'");
+                    }
+                }
+                continue;
+            }
+            const IntInterval iv = evalInterval(argExpr, env);
+            const bool hasLo = (iv.lo != IntInterval::kMin);
+            const bool hasHi = (iv.hi != IntInterval::kMax);
+            if (!hasLo && !hasHi) continue;
+            bool violated = false;
+            switch (pc.op) {
+                case TokenKind::Greater:   violated = (hasHi && iv.hi <= pc.rhsVal); break;
+                case TokenKind::GreaterEq: violated = (hasHi && iv.hi < pc.rhsVal); break;
+                case TokenKind::Less:      violated = (hasLo && iv.lo >= pc.rhsVal); break;
+                case TokenKind::LessEq:    violated = (hasLo && iv.lo > pc.rhsVal); break;
+                case TokenKind::EqEq:
+                    violated = (hasLo && pc.rhsVal < iv.lo) || (hasHi && pc.rhsVal > iv.hi);
+                    break;
+                case TokenKind::BangEq:
+                    violated = (hasLo && hasHi && iv.lo == pc.rhsVal && iv.hi == pc.rhsVal);
+                    break;
+                default: break;
+            }
+            if (violated) {
+                const std::string rangeStr = (hasLo && hasHi && iv.lo == iv.hi)
+                    ? std::to_string(iv.lo)
+                    : ("[" + (hasLo ? std::to_string(iv.lo) : "-inf") + ", " +
+                       (hasHi ? std::to_string(iv.hi) : "+inf") + "]");
+                error(argExpr->span, "Precondition violation calling '" + displayTarget +
+                                     "': argument '" + pc.paramName + "' has value " + rangeStr +
+                                     ", violating 'require " + pc.text + "'");
+            }
+        }
+    }
+
+    static std::string exprFingerprint(const frontend::Expr* e) {
+        e = unwrapGroup(e);
+        if (!e) return {};
+        return std::visit([](const auto& node) -> std::string {
+            using T = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<T, frontend::LiteralExpr>) {
+                return std::string(node.value);
+            } else if constexpr (std::is_same_v<T, frontend::IdentExpr>) {
+                return std::string(node.name);
+            } else if constexpr (std::is_same_v<T, frontend::MemberExpr>) {
+                return exprFingerprint(node.object.get()) + "." + std::string(node.member);
+            } else if constexpr (std::is_same_v<T, frontend::UnaryExpr>) {
+                return "u:" + exprFingerprint(node.operand.get());
+            } else if constexpr (std::is_same_v<T, frontend::BinaryExpr>) {
+                return "(" + exprFingerprint(node.left.get()) + ":" + std::to_string(static_cast<int>(node.op)) + ":" + exprFingerprint(node.right.get()) + ")";
+            } else if constexpr (std::is_same_v<T, frontend::CallExpr>) {
+                std::string s = exprFingerprint(node.callee.get()) + "(";
+                for (size_t i = 0; i < node.args.size(); ++i) {
+                    if (i > 0) s += ",";
+                    s += exprFingerprint(node.args[i].value.get());
+                }
+                return s + ")";
+            } else {
+                return "?";
+            }
+        }, e->node);
+    }
 
     static std::string stmtFingerprint(const frontend::Stmt* stmt) {
         if (!stmt) return {};
+        if (const auto* del = std::get_if<frontend::DeleteStmt>(&stmt->node)) {
+            if (const auto* did = std::get_if<frontend::IdentExpr>(&unwrapGroup(del->target.get())->node)) {
+                return "delete:" + std::string(did->name);
+            }
+            return {};
+        }
         const auto* es = std::get_if<frontend::ExprStmt>(&stmt->node);
         if (!es || !es->expr) return {};
         const frontend::Expr* e = unwrapGroup(es->expr.get());
+        std::string argsKey;
         if (const auto* call = std::get_if<frontend::CallExpr>(&e->node)) {
+            for (size_t i = 0; i < call->args.size(); ++i) {
+                if (i > 0) argsKey += ",";
+                argsKey += exprFingerprint(call->args[i].value.get());
+            }
             e = unwrapGroup(call->callee.get());
         }
         if (const auto* mem = std::get_if<frontend::MemberExpr>(&e->node)) {
             if (mem->member == "throw") return {};
             if (const auto* id = std::get_if<frontend::IdentExpr>(&unwrapGroup(mem->object.get())->node)) {
-                return "call:" + std::string(id->name) + "." + std::string(mem->member);
+                return "call:" + std::string(id->name) + "." + std::string(mem->member) + "(" + argsKey + ")";
             }
-            return "call:" + std::string(mem->member);
+            return "call:" + std::string(mem->member) + "(" + argsKey + ")";
         }
         if (const auto* id = std::get_if<frontend::IdentExpr>(&e->node)) {
-            return "call:" + std::string(id->name);
-        }
-        if (const auto* del = std::get_if<frontend::DeleteStmt>(&stmt->node)) {
-            if (const auto* did = std::get_if<frontend::IdentExpr>(&unwrapGroup(del->target.get())->node)) {
-                return "delete:" + std::string(did->name);
-            }
+            return "call:" + std::string(id->name) + "(" + argsKey + ")";
         }
         return {};
     }
@@ -557,7 +882,8 @@ private:
     }
 
     void warn(core::Span span, std::string msg) {
-        ctx_.diagnostics.push_back(SemaDiagnostic{
+        auto& sink = diagSink_ ? *diagSink_ : ctx_.diagnostics;
+        sink.push_back(SemaDiagnostic{
             .message = std::move(msg),
             .span = span,
             .isWarning = true
@@ -800,6 +1126,7 @@ private:
             } else if constexpr (std::is_same_v<T, frontend::CallExpr>) {
                 checkExprSafety(node.callee.get(), env);
                 for (const auto& a : node.args) checkExprSafety(a.value.get(), env);
+                checkCallContractsAndEffects(node, expr->span, env);
             } else if constexpr (std::is_same_v<T, frontend::MemberExpr>) {
                 checkExprSafety(node.object.get(), env);
             } else if constexpr (std::is_same_v<T, frontend::WhenExpr>) {
@@ -826,6 +1153,19 @@ private:
 
     void applyAssignment(std::string_view name, const frontend::Expr* rhs, AbstractEnv& env) {
         rhs = unwrapGroup(rhs);
+        if ((currentIsPure_ || (currentHasEffects_ && (currentAllowedEffectMask_ & kEffectSTATE) == 0)) &&
+            currentClassManageFields_.contains(name)) {
+            if (currentIsPure_) {
+                error(rhs ? rhs->span : core::Span{},
+                      "Pure method '" + std::string(currentMethodName_) +
+                      "' cannot mutate global 'class-manage' field '" + std::string(name) + "'");
+            } else {
+                error(rhs ? rhs->span : core::Span{},
+                      "Method '" + std::string(currentMethodName_) +
+                      "' performs undeclared STATE effect by mutating 'class-manage' field '" +
+                      std::string(name) + "'; add 'Effect.STATE' to '*effects'");
+            }
+        }
         VarState& st = env.getOrCreate(name);
         if (!rhs) {
             st = VarState{};
@@ -1385,21 +1725,77 @@ bool IntervalSet::covers(int64_t lo, int64_t hi) const noexcept {
 void FlowAnalyzer::analyze(const std::vector<const frontend::Program*>& programs, SemaContext& ctx) {
     if (ctx.hasErrors()) return;
     MethodFlowRunner runner(ctx);
+    // Pass 1: register interprocedural `require` preconditions across all user classes
     for (const frontend::Program* prog : programs) {
         if (!prog) continue;
-        if (!prog->namespacePath.empty() && prog->namespacePath[0] == "feyrn") {
-            continue;
-        }
+        if (!prog->namespacePath.empty() && prog->namespacePath[0] == "feyrn") continue;
         for (const auto& decl : prog->declarations) {
             if (!decl) continue;
             if (const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node)) {
                 if (cls->isContract || cls->isTemplate || cls->isMark || cls->isMarkProcessor || cls->isProps) {
                     continue;
                 }
-                for (const auto& m : cls->methods) {
-                    runner.runMethod(*cls, m);
+                runner.registerPreconditions(*cls);
+            }
+        }
+    }
+    // Pass 2: collect user classes and analyze them in parallel (sequential automatically on 1-core CPUs)
+    std::vector<std::pair<const frontend::ClassDecl*, core::Span>> userClasses;
+    for (const frontend::Program* prog : programs) {
+        if (!prog) continue;
+        if (!prog->namespacePath.empty() && prog->namespacePath[0] == "feyrn") continue;
+        for (const auto& decl : prog->declarations) {
+            if (!decl) continue;
+            if (const auto* cls = std::get_if<frontend::ClassDecl>(&decl->node)) {
+                if (cls->isContract || cls->isTemplate || cls->isMark || cls->isMarkProcessor || cls->isProps) {
+                    continue;
+                }
+                userClasses.emplace_back(cls, decl->span);
+            }
+        }
+    }
+    std::vector<std::vector<SemaDiagnostic>> perClassDiags(userClasses.size());
+    core::parallelFor(userClasses.size(), [&](size_t idx) {
+        const auto [cls, declSpan] = userClasses[idx];
+        MethodFlowRunner localRunner(ctx);
+        localRunner.copyPreconditionsFrom(runner);
+        localRunner.setDiagSink(&perClassDiags[idx]);
+        for (const auto& m : cls->methods) {
+            localRunner.runMethod(*cls, m);
+        }
+        // Anti-artifact lint: `*Util` class containing only static `return when` enum switches
+        if (declSpan.fileId < 0x8000u && cls->name.ends_with("Util") && !cls->methods.empty()) {
+            bool allStaticWhen = true;
+            for (const auto& m : cls->methods) {
+                if (!m.isClassManage || m.isConstructor || m.isDestructor || !m.body) {
+                    allStaticWhen = false;
+                    break;
+                }
+                const auto* blk = std::get_if<frontend::BlockStmt>(&m.body->node);
+                if (!blk || blk->statements.size() != 1) {
+                    allStaticWhen = false;
+                    break;
+                }
+                const auto* ret = std::get_if<frontend::ReturnStmt>(&blk->statements[0]->node);
+                if (!ret || ret->values.size() != 1 || !ret->values[0] ||
+                    !std::holds_alternative<frontend::WhenExpr>(ret->values[0]->node)) {
+                    allStaticWhen = false;
+                    break;
                 }
             }
+            if (allStaticWhen) {
+                perClassDiags[idx].push_back(SemaDiagnostic{
+                    .message = "Class '" + std::string(cls->name) +
+                               "' only switches over an enum; Feyrn supports Java-style enums with fields, constructors, and methods directly inside 'enum'",
+                    .span = declSpan,
+                    .isWarning = true
+                });
+            }
+        }
+    }, 4);
+    for (auto& diags : perClassDiags) {
+        for (auto& d : diags) {
+            ctx.diagnostics.push_back(std::move(d));
         }
     }
 }

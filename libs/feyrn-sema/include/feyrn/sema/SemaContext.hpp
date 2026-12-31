@@ -57,6 +57,13 @@ struct ParamSig {
     TypeID ownerTypeId = kErrorType;
 };
 
+inline constexpr uint8_t kEffectIO     = 1u << 0;
+inline constexpr uint8_t kEffectNET    = 1u << 1;
+inline constexpr uint8_t kEffectDB     = 1u << 2;
+inline constexpr uint8_t kEffectTHREAD = 1u << 3;
+inline constexpr uint8_t kEffectNATIVE = 1u << 4;
+inline constexpr uint8_t kEffectSTATE  = 1u << 5;
+
 struct MethodSig {
     uint64_t uniqueId = 0;
     const frontend::MethodDecl* decl = nullptr;
@@ -67,6 +74,14 @@ struct MethodSig {
     bool isLock = false;
     bool isEmbody = false;
     bool isNoGc = false;
+    bool isNoIntercept = false;
+    bool isPure = false;
+    bool hasEffects = false;
+    uint8_t allowedEffectMask = 0;
+    bool isTest = false;
+    std::string testName{};
+    bool isPropertyTest = false;
+    int propertyTrials = 25;
     bool isCheckRequired = false;
     bool isClassManage = false;
     bool isLazy = false;
@@ -145,6 +160,7 @@ struct ClassSymbol {
     bool isLock = false;
     bool isAbstract = false;
     bool isNoGc = false;
+    bool isNoIntercept = false;
     bool isCheckRequired = false;
     bool isPacked = false;
     uint32_t packedTotalBits = 0;
