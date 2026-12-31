@@ -100,6 +100,7 @@ struct MethodSig {
     TypeID extensionTargetTypeId = kErrorType;
     std::vector<ParamSig> params;
     TypeID returnType = kNoneType;
+    std::optional<MemoryColor> returnColor{};
     std::vector<std::string> appliedMarks{};
     std::vector<const frontend::Mark*> appliedMarkAsts{};
     std::vector<const frontend::Expr*> generatedRequires{};
@@ -207,6 +208,8 @@ struct LocalSymbol {
     bool isLazy = false;
     bool isMoved = false;
     bool isDeleted = false;
+    bool hasDeferredDelete = false;
+    bool isNullVal = false;
     bool isUsed = false;
     bool isCheckRequired = false;
     bool isChecked = false;
@@ -236,6 +239,7 @@ struct ExternFuncSig {
     std::string name{};
     std::string libPath{};
     TypeID returnType = kNoneType;
+    std::optional<MemoryColor> returnColor{};
     std::vector<TypeID> paramTypes{};
 };
 

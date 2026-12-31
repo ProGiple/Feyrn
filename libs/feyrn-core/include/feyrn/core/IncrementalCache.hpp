@@ -128,6 +128,8 @@ inline uint64_t computeAbiHash(const frontend::Program& prog) noexcept {
                 }
                 hasher.mixU64(m.returnTypes.size());
                 for (const auto& rt : m.returnTypes) mixTypeRef(mixTypeRef, rt);
+                hasher.mixByte(m.returnMemoryColor.has_value() ? 1 : 0);
+                if (m.returnMemoryColor) hasher.mixU64(static_cast<uint64_t>(*m.returnMemoryColor));
                 hasher.mixU64(m.marks.size());
                 for (const auto& mk : m.marks) hasher.mixStr(mk.name);
             }

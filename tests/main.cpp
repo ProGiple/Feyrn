@@ -13977,6 +13977,137 @@ class App {
 }
 )fy", "App::main", {"1", "1", "Alice"});
 
+    t.expectSema("525: manual local not deleted/returned/stored is a compile error", R"fy(
+manual class MObj { public field x: int = 1; }
+class App {
+    main {
+        manual m = new MObj;
+        Console.log <- m.x;
+    }
+}
+)fy", true);
+
+    t.expectSema("526: returning manual object without (manual T) return color is rejected", R"fy(
+manual class MObj { public field x: int = 1; }
+class App {
+    make (safe MObj) {
+        manual m = new MObj;
+        return m;
+    }
+    main {}
+}
+)fy", true);
+
+    t.expectSema("527: caller leaking (manual T) return value is a compile error", R"fy(
+manual class MObj { public field x: int = 1; }
+class App {
+    make (manual MObj) {
+        manual m = new MObj;
+        return m;
+    }
+    main {
+        t = make;
+        Console.log <- t.x;
+    }
+}
+)fy", true);
+
+    t.expectVmOutput("528: (manual T) returned to caller and deleted (0 leaks)", R"fy(
+manual class MObj {
+    public field x: int = 0;
+    public constructor { -arg v: int; this.x = v; }
+}
+class App {
+    make (manual MObj) {
+        -arg v: int;
+        manual m = new MObj <- v;
+        return m;
+    }
+    main {
+        t = make <- 42;
+        Console.log <- t.x;
+        delete t;
+    }
+}
+)fy", "App::main", {"42"});
+
+    t.expectSema("529: discarded (manual T) call is a compile error", R"fy(
+manual class MObj { public field x: int = 1; }
+class App {
+    make (manual MObj) {
+        manual m = new MObj;
+        return m;
+    }
+    main {
+        make;
+    }
+}
+)fy", true);
+
+    t.expectVmOutput("530: defer { delete m; } allows subsequent use and avoids leak", R"fy(
+manual class MObj {
+    public field x: int = 7;
+}
+class App {
+    main {
+        manual m = new MObj;
+        defer { delete m; }
+        Console.log <- m.x;
+    }
+}
+)fy", "App::main", {"7"});
+
+    t.expectSema("531: storing manual object in ArrayList transfers ownership without leak error", R"fy(
+import feyrn.util.ArrayList;
+manual class MObj { public field x: int = 5; }
+class App {
+    main {
+        list = new ArrayList<MObj>;
+        manual m = new MObj;
+        list.add <- m;
+        Console.log <- list.size;
+    }
+}
+)fy", false);
+
+    t.expectSema("532: partial branch delete of manual variable is a compile error", R"fy(
+manual class MObj { public field x: int = 1; }
+class App {
+    check {
+        -arg cond: bool;
+        manual m = new MObj;
+        if cond {
+            delete m;
+        }
+        Console.log <- 1;
+    }
+    main {}
+}
+)fy", true);
+
+    t.expectSema("533: overwriting live manual variable without delete is a compile error", R"fy(
+manual class MObj { public field x: int = 1; }
+class App {
+    main {
+        manual m = new MObj;
+        m = new MObj;
+        delete m;
+    }
+}
+)fy", true);
+
+    t.expectSema("534: manual move prevents double-delete / use-after-move", R"fy(
+manual class MObj { public field x: int = 1; }
+class App {
+    main {
+        manual a = new MObj;
+        manual b = a;
+        delete a;
+        delete b;
+    }
+}
+)fy", true);
+
     return t.summary();
 }
 

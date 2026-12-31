@@ -540,6 +540,7 @@ public:
         }
 
         analyzeStmt(*method.body, env);
+        checkManualBranchLeaks(*method.body);
 
         // Defer return analysis: >= 2 return statements preceded by identical cleanup
         if (returnCleanups_.size() >= 2) {
@@ -888,6 +889,159 @@ private:
             .span = span,
             .isWarning = true
         });
+    }
+
+    // Fast branch-sensitive leak check for `manual` locals. Zero overhead when method has no manual vars.
+    void checkManualBranchLeaks(const frontend::Stmt& rootBody) {
+        std::unordered_map<std::string_view, core::Span> manualDecls;
+        auto scan = [&](auto&& self, const frontend::Stmt* st) -> void {
+            if (!st) return;
+            std::visit([&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, frontend::VarDeclStmt>) {
+                    if (auto it = ctx_.resolvedVars.find(&node);
+                        it != ctx_.resolvedVars.end() && it->second.color == MemoryColor::Manual) {
+                        const bool isNullInit = node.initializer &&
+                            std::holds_alternative<frontend::LiteralExpr>(node.initializer->node) &&
+                            std::get<frontend::LiteralExpr>(node.initializer->node).kind == frontend::TokenKind::KwNull;
+                        if (!isNullInit) manualDecls.emplace(node.name, st->span);
+                    }
+                } else if constexpr (std::is_same_v<T, frontend::BlockStmt>) {
+                    for (const auto& s : node.statements) self(self, s.get());
+                } else if constexpr (std::is_same_v<T, frontend::IfStmt>) {
+                    for (const auto& br : node.branches) self(self, br.body.get());
+                    self(self, node.elseBranch.get());
+                } else if constexpr (std::is_same_v<T, frontend::WhileStmt>) {
+                    self(self, node.body.get());
+                } else if constexpr (std::is_same_v<T, frontend::DoWhileStmt>) {
+                    self(self, node.body.get());
+                } else if constexpr (std::is_same_v<T, frontend::ForInStmt>) {
+                    self(self, node.body.get());
+                } else if constexpr (std::is_same_v<T, frontend::ForCStmt>) {
+                    self(self, node.body.get());
+                } else if constexpr (std::is_same_v<T, frontend::TryStmt>) {
+                    self(self, node.body.get());
+                    for (const auto& c : node.catches) self(self, c.body.get());
+                }
+            }, st->node);
+        };
+        scan(scan, &rootBody);
+        if (manualDecls.empty()) return;
+
+        // Track variables protected by `defer { delete x; }`
+        std::unordered_set<std::string_view> deferredVars;
+        auto scanDefers = [&](auto&& self, const frontend::Stmt* st, bool inDefer) -> void {
+            if (!st) return;
+            std::visit([&](const auto& node) {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, frontend::DeferStmt>) {
+                    self(self, node.body.get(), true);
+                } else if constexpr (std::is_same_v<T, frontend::DeleteStmt>) {
+                    if (inDefer && node.target) {
+                        if (const auto* id = std::get_if<frontend::IdentExpr>(&node.target->node)) {
+                            if (manualDecls.contains(id->name)) deferredVars.insert(id->name);
+                        }
+                    }
+                } else if constexpr (std::is_same_v<T, frontend::BlockStmt>) {
+                    for (const auto& s : node.statements) self(self, s.get(), inDefer);
+                } else if constexpr (std::is_same_v<T, frontend::IfStmt>) {
+                    for (const auto& br : node.branches) self(self, br.body.get(), inDefer);
+                    self(self, node.elseBranch.get(), inDefer);
+                }
+            }, st->node);
+        };
+        scanDefers(scanDefers, &rootBody, false);
+
+        using StateMap = std::unordered_map<std::string_view, bool>; // true = alive, false = disposed
+        std::unordered_set<std::string_view> reportedPartial;
+        auto eval = [&](auto&& self, const frontend::Stmt* st, StateMap& alive) -> bool {
+            // returns true if control flow unconditionally exits (return/throw)
+            if (!st) return false;
+            return std::visit([&](const auto& node) -> bool {
+                using T = std::decay_t<decltype(node)>;
+                if constexpr (std::is_same_v<T, frontend::BlockStmt>) {
+                    for (const auto& s : node.statements) {
+                        if (self(self, s.get(), alive)) return true;
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, frontend::VarDeclStmt>) {
+                    if (manualDecls.contains(node.name)) alive[node.name] = true;
+                    return false;
+                } else if constexpr (std::is_same_v<T, frontend::DeleteStmt>) {
+                    if (node.target) {
+                        if (const auto* id = std::get_if<frontend::IdentExpr>(&node.target->node)) {
+                            if (alive.contains(id->name)) alive[id->name] = false;
+                        }
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, frontend::ReturnStmt>) {
+                    for (const auto& v : node.values) {
+                        if (!v) continue;
+                        if (const auto* id = std::get_if<frontend::IdentExpr>(&v->node)) {
+                            if (alive.contains(id->name)) alive[id->name] = false;
+                        }
+                    }
+                    return true;
+                } else if constexpr (std::is_same_v<T, frontend::IfStmt>) {
+                    std::vector<StateMap> branchStates;
+                    for (const auto& br : node.branches) {
+                        StateMap bs = alive;
+                        const bool exits = self(self, br.body.get(), bs);
+                        if (!exits) branchStates.push_back(std::move(bs));
+                    }
+                    StateMap elseState = alive;
+                    if (node.elseBranch) {
+                        const bool exits = self(self, node.elseBranch.get(), elseState);
+                        if (!exits) branchStates.push_back(std::move(elseState));
+                    } else {
+                        branchStates.push_back(elseState);
+                    }
+                    if (!branchStates.empty()) {
+                        for (const auto& [name, wasAlive] : alive) {
+                            if (!wasAlive || deferredVars.contains(name)) continue;
+                            bool anyAlive = false;
+                            bool anyDisposed = false;
+                            for (const auto& bs : branchStates) {
+                                if (auto bit = bs.find(name); bit != bs.end()) {
+                                    if (bit->second) anyAlive = true;
+                                    else anyDisposed = true;
+                                }
+                            }
+                            if (anyAlive && anyDisposed && reportedPartial.insert(name).second) {
+                                error(st->span,
+                                      "Manual variable '" + std::string(name) +
+                                      "' is not freed on all control-flow paths; use 'defer { delete " +
+                                      std::string(name) + "; }' or free it in every branch");
+                            }
+                            alive[name] = anyAlive;
+                        }
+                    }
+                    return false;
+                } else if constexpr (std::is_same_v<T, frontend::ExprStmt>) {
+                    // Check for collection store / assignment moving manual variable
+                    if (node.expr) {
+                        if (const auto* bin = std::get_if<frontend::BinaryExpr>(&node.expr->node);
+                            bin && bin->op == frontend::TokenKind::Assign && bin->right) {
+                            if (const auto* rid = std::get_if<frontend::IdentExpr>(&bin->right->node)) {
+                                if (alive.contains(rid->name)) alive[rid->name] = false;
+                            }
+                        } else if (const auto* call = std::get_if<frontend::CallExpr>(&node.expr->node)) {
+                            for (const auto& a : call->args) {
+                                if (!a.value) continue;
+                                if (const auto* aid = std::get_if<frontend::IdentExpr>(&a.value->node)) {
+                                    if (alive.contains(aid->name)) alive[aid->name] = false;
+                                }
+                            }
+                        }
+                    }
+                    return false;
+                } else {
+                    return false;
+                }
+            }, st->node);
+        };
+        StateMap init;
+        (void)eval(eval, &rootBody, init);
     }
 
     IntInterval evalInterval(const frontend::Expr* expr, const AbstractEnv& env) {

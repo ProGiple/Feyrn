@@ -278,6 +278,7 @@ private:
     const frontend::Program* currentProgram_ = nullptr;
     ClassSymbol* currentClass_ = nullptr;
     MethodSig* currentMethod_ = nullptr;
+    int deferDepth_ = 0;
     uint32_t loopDepth_ = 0;
     uint32_t tryDepth_ = 0;
     uint32_t arenaDepth_ = 0;

@@ -473,6 +473,7 @@ struct MethodDecl {
     std::vector<GenericParam> genericParams{};
     std::optional<std::string_view> unifier{};
     std::vector<TypeRef> returnTypes{};
+    std::optional<TokenKind> returnMemoryColor{};
 
     std::vector<ParamDecl> params{};
     std::vector<InheritanceDecl> genericConstraints{};

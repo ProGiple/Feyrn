@@ -2051,6 +2051,15 @@ void TypeChecker::collectClassMembers(const frontend::ClassDecl& cls,
             if (m.isAsync && sig.returnType != kErrorType) {
                 sig.returnType = ctx_.types.getOrCreateIncoming(sig.returnType);
             }
+            if (m.returnMemoryColor) {
+                switch (*m.returnMemoryColor) {
+                    case frontend::TokenKind::KwScoped: sig.returnColor = MemoryColor::Scoped; break;
+                    case frontend::TokenKind::KwManual: sig.returnColor = MemoryColor::Manual; break;
+                    default:                            sig.returnColor = MemoryColor::Safe; break;
+                }
+            } else if (auto retClsCol = effectiveClassColor(sig.returnType)) {
+                sig.returnColor = *retClsCol;
+            }
 
             for (const auto& p : m.params) {
                 const TypeID pType = resolveTypeRef(p.type);
@@ -4514,7 +4523,20 @@ void TypeChecker::checkStmt(const frontend::Stmt& stmt) {
     std::visit(Overloaded{
         [&](const frontend::BlockStmt& s)       { checkBlock(s); },
         [&](const frontend::VarDeclStmt& s)     { checkVarDecl(s, stmt.marks, stmt.span); },
-        [&](const frontend::ExprStmt& s)        { (void)checkExpr(*s.expr, kErrorType); },
+        [&](const frontend::ExprStmt& s) {
+            (void)checkExpr(*s.expr, kErrorType);
+            if (s.expr && (std::holds_alternative<frontend::CallExpr>(s.expr->node) ||
+                           std::holds_alternative<frontend::IdentExpr>(s.expr->node) ||
+                           std::holds_alternative<frontend::MemberExpr>(s.expr->node))) {
+                if (auto cit = ctx_.resolvedCalls.find(s.expr.get()); cit != ctx_.resolvedCalls.end() && cit->second) {
+                    if (cit->second->returnColor == MemoryColor::Manual) {
+                        reportError("Discarded 'manual' return value from '" + std::string(cit->second->name) +
+                                    "' leaks memory; assign and 'delete', return via '(manual ...)', or store in a collection",
+                                    stmt.span);
+                    }
+                }
+            }
+        },
         [&](const frontend::IfStmt& s)          { checkIfStmt(s); },
         [&](const frontend::WhileStmt& s)       { checkWhileStmt(stmt, s, stmt.span); },
         [&](const frontend::DoWhileStmt& s)     { checkDoWhileStmt(stmt, s, stmt.span); },
@@ -4632,6 +4654,10 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
         color = MemoryColor::Arena;
     } else if (clsColor) {
         color = *clsColor;
+    } else if (decl.initializer && inferExprColor(*decl.initializer, initType) == MemoryColor::Manual) {
+        color = MemoryColor::Manual;
+    } else if (decl.initializer && inferExprColor(*decl.initializer, initType) == MemoryColor::Scoped) {
+        color = MemoryColor::Scoped;
     } else if (currentMethod_ && currentMethod_->isNoGc) {
         color = MemoryColor::Scoped;
     }
@@ -4685,6 +4711,9 @@ void TypeChecker::checkVarDecl(const frontend::VarDeclStmt& decl,
         .isParam = false,
         .isClassManage = decl.isClassManage,
         .isLazy = decl.isLazy,
+        .isNullVal = (decl.initializer &&
+                      std::holds_alternative<frontend::LiteralExpr>(decl.initializer->node) &&
+                      std::get<frontend::LiteralExpr>(decl.initializer->node).kind == frontend::TokenKind::KwNull),
         .arenaDepth = arenaDepth_,
         .currentPhaseMask = initPhase,
         .slotIndex = nextSlot_++,
@@ -5060,8 +5089,12 @@ void TypeChecker::checkDeleteStmt(const frontend::DeleteStmt& stmt, core::Span s
                 reportError("Cannot 'delete' borrowed ('link') variable '" + std::string(sym->name) + "'", span);
                 return;
             }
-            sym->isDeleted = true;
-            invalidateBoolFactsFor(sym->name);
+            if (deferDepth_ > 0) {
+                sym->hasDeferredDelete = true;
+            } else {
+                sym->isDeleted = true;
+                invalidateBoolFactsFor(sym->name);
+            }
             return;
         }
         if (currentClass_) {
@@ -5107,6 +5140,11 @@ void TypeChecker::checkLoopControlStmt(const frontend::LoopControlStmt& stmt, co
 
 void TypeChecker::checkDeferStmt(const frontend::DeferStmt& stmt) {
     if (stmt.body) {
+        ++deferDepth_;
+        struct DeferGuard {
+            int& d;
+            ~DeferGuard() { --d; }
+        } guard{deferDepth_};
         checkStmt(*stmt.body);
     }
 }
@@ -5590,6 +5628,42 @@ void TypeChecker::checkReturnStmt(const frontend::ReturnStmt& stmt, core::Span s
         reportError("Method '" + std::string(currentMethod_->name) + "' expects return type '" +
                     ctx_.types.get(expectedRet).name + "', got '" +
                     ctx_.types.get(actualType).name + "'", span);
+        return;
+    }
+
+    if (stmt.values.size() == 1 && !ctx_.types.isValueType(actualType) && !isHandleType(actualType)) {
+        const frontend::Expr* root = stmt.values[0].get();
+        while (const auto* cas = std::get_if<frontend::CascadeExpr>(&root->node)) root = cas->target.get();
+        while (const auto* grp = std::get_if<frontend::GroupingExpr>(&root->node)) root = grp->inner.get();
+        const bool isNullLit = std::holds_alternative<frontend::LiteralExpr>(root->node) &&
+                               std::get<frontend::LiteralExpr>(root->node).kind == frontend::TokenKind::KwNull;
+        const bool isFreshNew = std::holds_alternative<frontend::NewExpr>(root->node) ||
+                                (std::holds_alternative<frontend::CallExpr>(root->node) &&
+                                 std::holds_alternative<frontend::NewExpr>(std::get<frontend::CallExpr>(root->node).callee->node)) ||
+                                std::holds_alternative<frontend::CopyExpr>(root->node);
+        const auto retClsCol = effectiveClassColor(expectedRet);
+        const MemoryColor expectedRetColor = currentMethod_->returnColor
+            ? *currentMethod_->returnColor
+            : (retClsCol ? *retClsCol : (currentMethod_->isNoGc ? MemoryColor::Scoped : MemoryColor::Safe));
+        const MemoryColor actualRetColor = inferExprColor(*root, actualType);
+
+        if (!isNullLit) {
+            if (actualRetColor == MemoryColor::Manual && expectedRetColor != MemoryColor::Manual) {
+                reportError("Cannot return 'manual' object from method '" + std::string(currentMethod_->name) +
+                            "' without '(manual " + ctx_.types.get(expectedRet).name + ")' return color", span);
+            } else if (expectedRetColor == MemoryColor::Manual && actualRetColor != MemoryColor::Manual && !isFreshNew) {
+                reportError("Method '" + std::string(currentMethod_->name) +
+                            "' declares '(manual ...)' return color, got '" +
+                            (actualRetColor == MemoryColor::Scoped ? "scoped" : "safe") + "' value", span);
+            } else if (actualRetColor == MemoryColor::Manual && expectedRetColor == MemoryColor::Manual) {
+                if (const auto* id = std::get_if<frontend::IdentExpr>(&root->node)) {
+                    if (LocalSymbol* sym = resolveLocal(id->name)) {
+                        sym->isMoved = true;
+                        invalidateBoolFactsFor(sym->name);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -5907,6 +5981,10 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                     color = MemoryColor::Arena;
                 } else if (clsColor) {
                     color = *clsColor;
+                } else if (inferExprColor(*expr.right, rhsType) == MemoryColor::Manual) {
+                    color = MemoryColor::Manual;
+                } else if (inferExprColor(*expr.right, rhsType) == MemoryColor::Scoped) {
+                    color = MemoryColor::Scoped;
                 } else if (currentMethod_ && currentMethod_->isNoGc) {
                     color = MemoryColor::Scoped;
                 }
@@ -5941,6 +6019,8 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                     .color = color,
                     .isLock = false,
                     .isParam = false,
+                    .isNullVal = (std::holds_alternative<frontend::LiteralExpr>(expr.right->node) &&
+                                  std::get<frontend::LiteralExpr>(expr.right->node).kind == frontend::TokenKind::KwNull),
                     .arenaDepth = arenaDepth_,
                     .currentPhaseMask = initPhase,
                     .slotIndex = nextSlot_++,
@@ -5998,6 +6078,17 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                             rhsArenaDepth = rhsLocal->arenaDepth;
                         }
                     }
+                    const bool isRhsNull = std::holds_alternative<frontend::LiteralExpr>(expr.right->node) &&
+                                           std::get<frontend::LiteralExpr>(expr.right->node).kind == frontend::TokenKind::KwNull;
+                    const bool isStdlibGenericContainer = currentClass_ &&
+                        currentClass_->genericOrigin != kErrorType &&
+                        (currentClass_->namespaceName == "feyrn.core" || currentClass_->namespaceName == "feyrn.util");
+                    if (local->color == MemoryColor::Manual && !isStdlibGenericContainer &&
+                        !local->isDeleted && !local->isMoved &&
+                        !local->hasDeferredDelete && !local->isNullVal && !local->isParam) {
+                        reportError("Overwriting live 'manual' variable '" + std::string(local->name) +
+                                    "' without 'delete' leaks memory", span);
+                    }
                     if (!isCopyRhs && !ctx_.types.isValueType(rhsType) && rhsArenaDepth > local->arenaDepth) {
                         if (local->color == MemoryColor::Safe) {
                             reportError("Cannot escape arena-allocated object into outer 'safe' variable '" +
@@ -6017,6 +6108,7 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                     }
                     local->isMoved = false;
                     local->isDeleted = false;
+                    local->isNullVal = isRhsNull;
                     invalidateBoolFactsFor(local->name);
                 }
                 ctx_.exprTypes[expr.left.get()] = local->type;
@@ -6081,14 +6173,36 @@ TypeID TypeChecker::checkBinaryExpr(const frontend::Expr& exprNode, const fronte
                 invalidateBoolFactsFor(id->name);
             }
         }
-        const TypeID rhsType = checkExpr(*expr.right, lhsType);
+    const TypeID rhsType = checkExpr(*expr.right, lhsType);
         const bool inCtor = currentMethod_ && currentMethod_->decl && currentMethod_->decl->isConstructor;
         if (isLockTarget(*expr.left) && !inCtor) reportError("Cannot assign to 'lock' target", span);
         if (!isAssignableWithHierarchy(lhsType, rhsType)) {
             reportError("Cannot assign '" + ctx_.types.get(rhsType).name +
                         "' to '" + ctx_.types.get(lhsType).name + "'", span);
-        } else if (const TypeInfo& lt = ctx_.types.get(ctx_.types.unwrapExact(lhsType));
-                   lt.kind == TypeKind::BitInt && lt.bitWidth > 0 && lt.bitWidth <= 64u) {
+        } else {
+            // Storing a local manual variable into an array slot or a field transfers ownership
+            const bool isContainerOrField = std::holds_alternative<frontend::IndexExpr>(expr.left->node) ||
+                                            std::holds_alternative<frontend::MemberExpr>(expr.left->node) ||
+                                            (std::holds_alternative<frontend::IdentExpr>(expr.left->node) &&
+                                             currentClass_ &&
+                                             findFieldInHierarchy(currentClass_->typeId,
+                                                                  std::get<frontend::IdentExpr>(expr.left->node).name) != nullptr);
+            const bool isStdlibGenericContainer = currentClass_ &&
+                currentClass_->genericOrigin != kErrorType &&
+                (currentClass_->namespaceName == "feyrn.core" || currentClass_->namespaceName == "feyrn.util");
+            if (!isStdlibGenericContainer && isContainerOrField && !ctx_.types.isValueType(rhsType) && !isHandleType(rhsType)) {
+                const frontend::Expr* rRoot = expr.right.get();
+                while (const auto* grp = std::get_if<frontend::GroupingExpr>(&rRoot->node)) rRoot = grp->inner.get();
+                if (const auto* rid = std::get_if<frontend::IdentExpr>(&rRoot->node)) {
+                    if (LocalSymbol* rSym = resolveLocal(rid->name); rSym && rSym->color == MemoryColor::Manual) {
+                        rSym->isMoved = true;
+                        invalidateBoolFactsFor(rSym->name);
+                    }
+                }
+            }
+        }
+        if (const TypeInfo& lt = ctx_.types.get(ctx_.types.unwrapExact(lhsType));
+            lt.kind == TypeKind::BitInt && lt.bitWidth > 0 && lt.bitWidth <= 64u) {
             if (const auto cv = evalConstIntExpr(*expr.right)) {
                 const uint8_t w = lt.bitWidth;
                 if (lt.isSigned) {
@@ -7791,6 +7905,14 @@ TypeID TypeChecker::checkArrayLiteralExpr(const frontend::ArrayLiteralExpr& expr
     for (const auto& el : expr.elements) {
         const TypeID t = checkExpr(*el, expectedElem);
         if (t == kErrorType) continue;
+        if (!ctx_.types.isValueType(t) && !isHandleType(t)) {
+            if (const auto* elId = std::get_if<frontend::IdentExpr>(&el->node)) {
+                if (LocalSymbol* elSym = resolveLocal(elId->name); elSym && elSym->color == MemoryColor::Manual) {
+                    elSym->isMoved = true;
+                    invalidateBoolFactsFor(elSym->name);
+                }
+            }
+        }
         if (elemType == kErrorType) {
             elemType = t;
         } else if (const TypeID common = ctx_.types.commonNumericType(elemType, t); common != kErrorType) {
@@ -10038,8 +10160,42 @@ TypeID TypeChecker::invokeMethodOnReceiver(const frontend::Expr* callSite,
         if (isLambdaContractCall && currentMethod_ && currentMethod_->isNoGc && effectiveMode == ParamMode::Safe) {
             effectiveMode = ParamMode::BorrowLink;
         }
-        if (checkColorCompatible(effectiveMode, argColor, argTypes[i], args[i].span)) {
-            if (param.mode == ParamMode::MoveScoped && argColor == MemoryColor::Scoped) {
+        bool isCollectionStore = false;
+        if (argColor == MemoryColor::Manual && !ctx_.types.isValueType(argTypes[i]) && !isHandleType(argTypes[i])) {
+            const std::string_view mName = method->name;
+            const bool isStoreMethod = (mName == "add" || mName == "addFirst" || mName == "addLast" ||
+                                        mName == "push" || mName == "put" || mName == "set" ||
+                                        mName == "insert" || mName == "offer" || mName == "enqueue" ||
+                                        mName == "putIfAbsent");
+            if (isStoreMethod) {
+                const ClassSymbol* recvCls = findClassByType(receiverType);
+                const std::string_view rName = recvCls && recvCls->decl ? recvCls->decl->name : ctx_.types.get(receiverType).name;
+                auto baseName = rName;
+                if (const auto lt = baseName.find('<'); lt != std::string_view::npos) baseName = baseName.substr(0, lt);
+                if (baseName == "ArrayList" || baseName == "HashMap" || baseName == "HashSet" ||
+                    baseName == "LinkedList" || baseName == "Queue" || baseName == "Deque" ||
+                    baseName == "Stack" || baseName == "TreeMap" || baseName == "TreeSet" ||
+                    baseName == "ConcurrentHashMap" || baseName == "PriorityQueue" || baseName == "Vector") {
+                    isCollectionStore = true;
+                }
+            }
+        }
+        if (isCollectionStore) {
+            const bool isStdlibGenericContainer = currentClass_ &&
+                currentClass_->genericOrigin != kErrorType &&
+                (currentClass_->namespaceName == "feyrn.core" || currentClass_->namespaceName == "feyrn.util");
+            // Eternal storage inside a collection takes ownership of the manual object.
+            if (!isStdlibGenericContainer) {
+                if (const auto* argIdent = std::get_if<frontend::IdentExpr>(&args[i].value->node)) {
+                    if (LocalSymbol* sym = resolveLocal(argIdent->name)) {
+                        sym->isMoved = true;
+                        invalidateBoolFactsFor(sym->name);
+                    }
+                }
+            }
+        } else if (checkColorCompatible(effectiveMode, argColor, argTypes[i], args[i].span)) {
+            if ((param.mode == ParamMode::MoveScoped && argColor == MemoryColor::Scoped) ||
+                (param.mode == ParamMode::Manual && argColor == MemoryColor::Manual)) {
                 if (const auto* argIdent = std::get_if<frontend::IdentExpr>(&args[i].value->node)) {
                     if (LocalSymbol* sym = resolveLocal(argIdent->name)) {
                         sym->isMoved = true;
@@ -10060,7 +10216,18 @@ void TypeChecker::pushScope() {
 
 void TypeChecker::popScope() {
     if (scopes_.empty()) return;
+    const bool isStdlibGenericContainer = currentClass_ &&
+        currentClass_->genericOrigin != kErrorType &&
+        (currentClass_->namespaceName == "feyrn.core" || currentClass_->namespaceName == "feyrn.util");
     for (const auto& [name, sym] : scopes_.back()) {
+        if (sym.color == MemoryColor::Manual && !isStdlibGenericContainer && !sym.isParam && !sym.isMoved &&
+            !sym.isDeleted && !sym.hasDeferredDelete && !sym.isNullVal) {
+            reportError("Manual variable '" + std::string(name) +
+                        "' leaks memory at end of scope; free it with 'delete " + std::string(name) +
+                        ";', 'defer { delete " + std::string(name) +
+                        "; }', return via '(manual ...)', or store in a collection/field",
+                        sym.declSpan);
+        }
         if (sym.color == MemoryColor::Scoped && !sym.isMoved && !sym.isDeleted &&
             !sym.isParam && sym.currentPhaseMask != 0) {
             if (const ClassSymbol* cls = findClassByType(sym.type); cls && !cls->phases.empty()) {
@@ -10608,8 +10775,14 @@ MemoryColor TypeChecker::inferExprColor(const frontend::Expr& expr, TypeID type)
                 return (currentMethod_ && currentMethod_->isNoGc) ? MemoryColor::Scoped : MemoryColor::Safe;
             }
         }
+    } else if (const auto* grp = std::get_if<frontend::GroupingExpr>(&expr.node)) {
+        return inferExprColor(*grp->inner, type);
     } else if (const auto* cas = std::get_if<frontend::CascadeExpr>(&expr.node)) {
         return inferExprColor(*cas->target, type);
+    } else if (std::holds_alternative<frontend::CallExpr>(expr.node)) {
+        if (auto cit = ctx_.resolvedCalls.find(&expr); cit != ctx_.resolvedCalls.end() && cit->second) {
+            if (cit->second->returnColor) return *cit->second->returnColor;
+        }
     } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&expr.node)) {
         if (auto it = ctx_.exprTypes.find(mem->object.get()); it != ctx_.exprTypes.end()) {
             const TypeInfo& info = ctx_.types.get(it->second);
@@ -10677,6 +10850,26 @@ void TypeChecker::validateAndTransferOwnership(MemoryColor targetColor,
                 if (LocalSymbol* sym = resolveLocal(ident->name)) {
                     sym->isMoved = true;
                     invalidateBoolFactsFor(sym->name);
+                }
+            }
+        }
+    } else if (targetColor == MemoryColor::Manual) {
+        const bool isNullLit = std::holds_alternative<frontend::LiteralExpr>(root->node) &&
+                               std::get<frontend::LiteralExpr>(root->node).kind == frontend::TokenKind::KwNull;
+        if (!isNullLit) {
+            if (rhsColor == MemoryColor::Safe) {
+                reportError("Cannot assign 'safe' (GC) object to 'manual' variable without explicit 'copy'", span);
+                return;
+            }
+            const bool isStdlibGenericContainer = currentClass_ &&
+                currentClass_->genericOrigin != kErrorType &&
+                (currentClass_->namespaceName == "feyrn.core" || currentClass_->namespaceName == "feyrn.util");
+            if (!isStdlibGenericContainer && rhsColor == MemoryColor::Manual) {
+                if (const auto* ident = std::get_if<frontend::IdentExpr>(&root->node)) {
+                    if (LocalSymbol* sym = resolveLocal(ident->name)) {
+                        sym->isMoved = true;
+                        invalidateBoolFactsFor(sym->name);
+                    }
                 }
             }
         }

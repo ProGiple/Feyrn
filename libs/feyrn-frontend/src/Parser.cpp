@@ -928,6 +928,9 @@ MethodDecl Parser::parseMethodDecl(std::vector<Mark> marks,
 
     if (match(TokenKind::LParen)) {
         if (!check(TokenKind::RParen)) {
+            if (isMemoryColorToken(peek().kind)) {
+                method.returnMemoryColor = advance().kind;
+            }
             do {
                 method.returnTypes.push_back(parseTypeRef());
             } while (match(TokenKind::Comma));
