@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <utility>
 #include <variant>
@@ -545,6 +547,12 @@ CompileResult Compiler::compile(const frontend::Program& program, const sema::Se
 }
 
 CompileResult Compiler::compile(const std::vector<const frontend::Program*>& programs, const sema::SemaContext& sema) {
+    const bool prof = (std::getenv("FEYRN_PROFILE") != nullptr);
+    auto profNow = []() { return std::chrono::steady_clock::now(); };
+    auto profMs = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const auto tIr0 = profNow();
     sema_ = &sema;
     module_ = BytecodeModule{};
     errors_.clear();
@@ -668,8 +676,10 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
             }
         }
     }
+    const auto tLay0 = profNow();
     buildClassLayouts(allForLayouts);
     compileMarkLayouts(markPrograms);
+    const double tLayMs = prof ? profMs(tLay0) : 0.0;
 
     std::vector<const sema::ClassSymbol*> targetClasses;
     std::unordered_set<const sema::ClassSymbol*> seenTargetClasses;
@@ -917,13 +927,17 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
         compileMethod(*re.procCls, *re.sig, re.funcIdx);
     }
 
+    const auto tVt0 = profNow();
     populateVtables(allForLayouts);
+    const double tVtMs = prof ? profMs(tVt0) : 0.0;
 
     if (module_.initFuncIdx) {
         compileEnumInit(allForLayouts, *module_.initFuncIdx);
     }
 
+    const auto tRefl0 = profNow();
     populateRuntimeReflection(allForLayouts);
+    const double tReflMs = prof ? profMs(tRefl0) : 0.0;
 
     if (!runtimeExecRegs.empty()) {
         auto readOrderPriority = [&](const frontend::ClassDecl* decl) -> int32_t {
@@ -1033,7 +1047,10 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
         }
     }
 
+    const auto tOpt0 = profNow();
     (void)BytecodeOptimizer::optimize(module_);
+    const double tOptMs = prof ? profMs(tOpt0) : 0.0;
+    const auto tDce0 = profNow();
 
     {
         std::unordered_set<uint16_t> userRoots;
@@ -1137,6 +1154,19 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
             module_.reflectMethods.clear();
             module_.reflectParams.clear();
         }
+    }
+
+    if (prof) {
+        const double totalIr = profMs(tIr0);
+        const double tDceMs = profMs(tDce0);
+        const double compileMethodsMs = totalIr - (tLayMs + tVtMs + tReflMs + tOptMs + tDceMs);
+        std::cerr << "[PROFILE IR] total=" << totalIr << "ms"
+                  << " | layouts=" << tLayMs << "ms"
+                  << " | methods(" << targetClasses.size() << " cls, " << module_.functions.size() << " fn)=" << compileMethodsMs << "ms"
+                  << " | vtables=" << tVtMs << "ms"
+                  << " | reflect=" << tReflMs << "ms"
+                  << " | opt=" << tOptMs << "ms"
+                  << " | dce=" << tDceMs << "ms\n";
     }
 
     return CompileResult{

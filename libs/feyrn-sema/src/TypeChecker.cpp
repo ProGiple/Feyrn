@@ -6,8 +6,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <system_error>
 #include <utility>
@@ -1310,9 +1313,16 @@ void TypeChecker::extractProjectProps(const std::vector<const frontend::Program*
 }
 
 SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& programs) {
+    const bool prof = (std::getenv("FEYRN_PROFILE") != nullptr);
+    auto profNow = []() { return std::chrono::steady_clock::now(); };
+    auto profMs = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const auto tDecl0 = profNow();
     ctx_ = SemaContext{};
     extractProjectProps(programs);
     collectDeclarations(programs);
+    const double tCollectDeclMs = prof ? profMs(tDecl0) : 0.0;
 
     auto isStdlibNs = [](std::string_view ns) noexcept {
         return ns == "feyrn" || ns.starts_with("feyrn.");
@@ -1646,12 +1656,15 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
         currentProgram_ = nullptr;
         currentClass_ = nullptr;
     };
+    const auto tInfer0 = profNow();
     for (auto& [fqn, sym] : ctx_.classes) {
         if (!sym.isMark && !sym.isMarkProcessor && !(sym.decl && !sym.decl->genericParams.empty())) {
             if (shouldCheckClass(sym)) inferClassMethods(sym);
         }
     }
+    const double tInferMs = prof ? profMs(tInfer0) : 0.0;
 
+    const auto tAutoProv0 = profNow();
     for (const frontend::Program* program : programs) {
         if (!program) continue;
         currentProgram_ = program;
@@ -1671,6 +1684,7 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
         }
     }
 
+    const auto tCheckCls0 = profNow();
     for (const frontend::Program* program : programs) {
         if (!program) continue;
         currentProgram_ = program;
@@ -1699,8 +1713,11 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
             }
         }
     }
+    const double tCheckClsMs = prof ? profMs(tCheckCls0) : 0.0;
+    const double tAutoProvMs = prof ? (profMs(tAutoProv0) - tCheckClsMs) : 0.0;
     currentClass_ = nullptr;
     currentProgram_ = nullptr;
+    const auto tGen0 = profNow();
     for (size_t gi = 0; gi < ctx_.generatedClasses.size(); ++gi) {
         ClassSymbol* genCls = ctx_.generatedClasses[gi];
         if (!genCls) continue;
@@ -1724,8 +1741,23 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
         inferClassMethods(*genCls);
         checkClass(*genCls);
     }
+    const double tGenMs = prof ? profMs(tGen0) : 0.0;
     currentProgram_ = nullptr;
+    const auto tFlow0 = profNow();
     FlowAnalyzer::analyze(programs, ctx_);
+    const double tFlowMs = prof ? profMs(tFlow0) : 0.0;
+    if (prof) {
+        const double totalSema = profMs(tDecl0);
+        const double otherMs = totalSema - (tCollectDeclMs + tInferMs + tAutoProvMs + tCheckClsMs + tGenMs + tFlowMs);
+        std::cerr << "[PROFILE SEMA] total=" << totalSema << "ms"
+                  << " | collectDecl+marks=" << tCollectDeclMs << "ms"
+                  << " | reified/setup=" << otherMs << "ms"
+                  << " | infer=" << tInferMs << "ms"
+                  << " | autoProv=" << tAutoProvMs << "ms"
+                  << " | checkClass=" << tCheckClsMs << "ms"
+                  << " | generated(" << ctx_.generatedClasses.size() << ")=" << tGenMs << "ms"
+                  << " | flow=" << tFlowMs << "ms\n";
+    }
     return std::move(ctx_);
 }
 
@@ -10765,6 +10797,9 @@ bool TypeChecker::isAssignableWithHierarchy(TypeID target, TypeID source) const 
 
 MemoryColor TypeChecker::inferExprColor(const frontend::Expr& expr, TypeID type) const noexcept {
     if (ctx_.types.isValueType(type) || isHandleType(type)) return MemoryColor::Value;
+    if (auto cit = ctx_.resolvedCalls.find(&expr); cit != ctx_.resolvedCalls.end() && cit->second && cit->second->returnColor) {
+        return *cit->second->returnColor;
+    }
     if (const auto* ident = std::get_if<frontend::IdentExpr>(&expr.node)) {
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
             if (auto found = it->find(ident->name); found != it->end()) return found->second.color;
@@ -10779,10 +10814,6 @@ MemoryColor TypeChecker::inferExprColor(const frontend::Expr& expr, TypeID type)
         return inferExprColor(*grp->inner, type);
     } else if (const auto* cas = std::get_if<frontend::CascadeExpr>(&expr.node)) {
         return inferExprColor(*cas->target, type);
-    } else if (std::holds_alternative<frontend::CallExpr>(expr.node)) {
-        if (auto cit = ctx_.resolvedCalls.find(&expr); cit != ctx_.resolvedCalls.end() && cit->second) {
-            if (cit->second->returnColor) return *cit->second->returnColor;
-        }
     } else if (const auto* mem = std::get_if<frontend::MemberExpr>(&expr.node)) {
         if (auto it = ctx_.exprTypes.find(mem->object.get()); it != ctx_.exprTypes.end()) {
             const TypeInfo& info = ctx_.types.get(it->second);

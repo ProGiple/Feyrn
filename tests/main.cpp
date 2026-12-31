@@ -14108,6 +14108,24 @@ class App {
 }
 )fy", true);
 
+    t.expectVmOutput("535: zero-arg (manual T) call on normal class transfers manual color and allows delete (0 leaks)", R"fy(
+class Box {
+    public field x: int = 0;
+    public constructor { -arg v: int; this.x = v; }
+}
+class App {
+    stack (manual Box) {
+        manual obj = new Box <- 10;
+        return obj;
+    }
+    main {
+        t = stack;
+        Console.log <- t.x;
+        delete t;
+    }
+}
+)fy", "App::main", {"10"});
+
     return t.summary();
 }
 
