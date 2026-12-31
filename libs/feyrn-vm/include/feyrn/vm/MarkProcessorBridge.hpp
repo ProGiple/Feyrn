@@ -2976,7 +2976,9 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
     checker.setProcessorBinder([](const std::vector<const frontend::Program*>& programs,
                                   const sema::SemaContext& sema,
                                   sema::MarkRegistry& marks) {
-        // Content-keyed in-memory cache: avoids recompiling identical stdlib/project mark-processors on every LSP keystroke / test!
+        // Content-keyed in-memory cache: avoids recompiling identical stdlib/project mark-processors
+        // on every LSP keystroke / test! (Cannot be serialized to `.fbc` because `codeTemplates`
+        // holds live `const frontend::LambdaExpr*` AST pointers.)
         uint64_t procKey = 14695981039346656037ULL;
         auto mix = [&](uint64_t v) { procKey ^= v; procKey *= 1099511628211ULL; };
         auto mixStr = [&](std::string_view sv) { for (unsigned char c : sv) { procKey ^= c; procKey *= 1099511628211ULL; } };
@@ -2984,9 +2986,12 @@ inline void attachNativeMarkProcessors(sema::TypeChecker& checker) {
             if (!prog) continue;
             for (const auto& decl : prog->declarations) {
                 const auto* cd = std::get_if<frontend::ClassDecl>(&decl->node);
-                if (!cd || (!cd->isMark && !cd->isMarkProcessor)) continue;
+                if (!cd) continue;
+                const bool isCoreEnum = cd->isEnum && prog->namespacePath.size() >= 2 &&
+                                        prog->namespacePath[0] == "feyrn" && prog->namespacePath[1] == "core";
+                if (!cd->isMark && !cd->isMarkProcessor && !isCoreEnum) continue;
                 mixStr(cd->name);
-                mix(cd->isMarkProcessor ? 1 : 2);
+                mix(cd->isMarkProcessor ? 1 : (cd->isMark ? 2 : 3));
                 mix(cd->fields.size());
                 mix(cd->methods.size());
                 mix(decl->span.length);

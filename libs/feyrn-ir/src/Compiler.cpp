@@ -647,11 +647,13 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
             break;
         }
     }
+    std::unordered_set<const frontend::Program*> markProgramsSet(markPrograms.begin(), markPrograms.end());
+    std::unordered_set<const frontend::Program*> allForLayoutsSet(allForLayouts.begin(), allForLayouts.end());
     for (const auto& [fqn, sym] : sema_->classes) {
         if (sym.program && (importAll || sym.namespaceName == "feyrn.core" || sym.namespaceName == "feyrn.io" ||
                             importedNamespaces.contains(sym.namespaceName) || importedFqns.contains(fqn) ||
                             matchesRecursiveNs(sym.namespaceName))) {
-            if (std::find(markPrograms.begin(), markPrograms.end(), sym.program) == markPrograms.end()) {
+            if (markProgramsSet.insert(sym.program).second) {
                 markPrograms.push_back(sym.program);
             }
             if (sym.isEnum && !includeCoreEnums_) continue;
@@ -660,7 +662,7 @@ CompileResult Compiler::compile(const std::vector<const frontend::Program*>& pro
                 if (n == "Platform" || n == "Dependency" || n == "Plugin" || n == "Repository" || n == "NativeLib") continue;
             }
             if (!sym.isMark && !sym.isMarkProcessor && !isHandleClass(sym.decl ? sym.decl->name : std::string_view{})) {
-                if (std::find(allForLayouts.begin(), allForLayouts.end(), sym.program) == allForLayouts.end()) {
+                if (allForLayoutsSet.insert(sym.program).second) {
                     allForLayouts.push_back(sym.program);
                 }
             }
@@ -1345,14 +1347,19 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
         if (genSym && seen.insert(genSym).second) allSyms.push_back(genSym);
     }
 
+    std::unordered_map<std::string, const sema::ClassSymbol*> markByKebab;
+    for (const auto& [fqn, csym] : sema_->classes) {
+        if (csym.isMark && csym.decl) {
+            markByKebab.try_emplace(sema::pascalToKebab(csym.decl->name), &csym);
+        }
+    }
+
     auto findMarkClassIdx = [&](std::string_view kebabName) -> std::pair<uint16_t, uint32_t> {
-        for (const auto& [fqn, csym] : sema_->classes) {
-            if (!csym.isMark || !csym.decl) continue;
-            if (sema::pascalToKebab(csym.decl->name) == kebabName) {
-                uint16_t clsIdx = 0xFFFFu;
-                if (const ClassLayout* lay = findLayout(csym.typeId)) clsIdx = lay->classIdx;
-                return {clsIdx, getOrRegisterReflectType(csym.typeId)};
-            }
+        if (auto it = markByKebab.find(std::string(kebabName)); it != markByKebab.end()) {
+            const sema::ClassSymbol& csym = *it->second;
+            uint16_t clsIdx = 0xFFFFu;
+            if (const ClassLayout* lay = findLayout(csym.typeId)) clsIdx = lay->classIdx;
+            return {clsIdx, getOrRegisterReflectType(csym.typeId)};
         }
         return {0xFFFFu, 0u};
     };
@@ -1385,11 +1392,8 @@ void Compiler::populateRuntimeReflection(const std::vector<const frontend::Progr
                 auto [mClsIdx, mTypeIdx] = findMarkClassIdx(applied[i]);
                 rme.markClassIdx = mClsIdx;
                 rme.markTypeIdx = mTypeIdx;
-                for (const auto& [fqn, csym] : sema_->classes) {
-                    if (csym.isMark && csym.decl && sema::pascalToKebab(csym.decl->name) == applied[i]) {
-                        markSym = &csym;
-                        break;
-                    }
+                if (auto mit = markByKebab.find(applied[i]); mit != markByKebab.end()) {
+                    markSym = mit->second;
                 }
             }
             if (markSym && markSym->decl) {

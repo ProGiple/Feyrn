@@ -338,7 +338,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
 
     // Fast `.fbc` build cache for `fy run`: skips LEX/PARSE/SEMA/IR when sources & toolchain are unchanged
     std::filesystem::path runCacheFile;
-    if (command == "run" && !cleanCache && !debugMode && !disasmMode && !forceUpdateDeps &&
+    if (command == "run" && !debugMode && !disasmMode && !forceUpdateDeps &&
         !files.empty() && files[0].extension() != ".far" && files[0].extension() != ".fbc") {
         auto fnv1a = [](uint64_t& h, std::string_view data) {
             for (unsigned char c : data) {
@@ -448,7 +448,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
 #endif
             runCacheFile = cacheDir / (hexKey + ".fbc");
             std::error_code ec;
-            if (std::filesystem::is_regular_file(runCacheFile, ec)) {
+            if (!cleanCache && std::filesystem::is_regular_file(runCacheFile, ec)) {
                 const auto tCache = Clock::now();
                 std::string cacheErr;
                 if (const auto cachedModOpt = FbcSerializer::loadFromFile(runCacheFile.string(), &cacheErr)) {
@@ -1660,6 +1660,7 @@ int runCliCommand(const std::vector<LoadedUnit>& coreUnits,
             std::error_code pec;
             for (const auto& de : std::filesystem::directory_iterator(runCacheFile.parent_path(), pec)) {
                 if (!de.is_regular_file(pec) || de.path().extension() != ".fbc") continue;
+                if (de.path().filename().string().starts_with("proc_")) continue;
                 entries.push_back(CacheEntry{de.path(), de.last_write_time(pec), de.file_size(pec)});
             }
             std::sort(entries.begin(), entries.end(), [](const CacheEntry& a, const CacheEntry& b) {
