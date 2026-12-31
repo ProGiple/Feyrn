@@ -3,7 +3,9 @@
 #include "feyrn/backend/CrossToolchain.hpp"
 #include "feyrn/core/Diagnostics.hpp"
 #include "feyrn/core/FarArchive.hpp"
+#include "feyrn/core/IncrementalCache.hpp"
 #include "feyrn/core/Lockfile.hpp"
+#include "feyrn/core/Parallel.hpp"
 #include "feyrn/core/PackageFetcher.hpp"
 #include "feyrn/core/Platform.hpp"
 #include "feyrn/core/Sha256.hpp"
@@ -2163,11 +2165,19 @@ struct CachedPropsDeps {
     std::vector<std::string> depRoots;   // absolute dirs containing dependency .fy sources
 };
 
+struct CachedPeerUnit {
+    std::filesystem::file_time_type mtime{};
+    uintmax_t size = 0;
+    uint64_t abiHash = 0;
+    std::unique_ptr<LoadedUnit> unit;
+};
+
 struct LspServerState {
     std::unordered_map<std::string, std::string> openDocs; // canonical path -> text
     std::unordered_map<std::string, std::vector<LspMemberInfo>> typeMembers;
     std::unordered_map<std::string, std::vector<std::string>> typeParents;
     std::unordered_map<std::string, CachedPropsDeps> propsCache; // canonical propsDir -> cached deps
+    std::unordered_map<std::string, CachedPeerUnit> peerCache;   // canonical peer .fy path -> parsed unit + ABI hash
     std::unordered_set<std::string> depRoots;
     std::unordered_map<std::string, std::vector<LspDefEntry>> defsByName;
     std::unordered_map<std::string, std::vector<LspDefEntry>> fileSemDefs;
@@ -3034,7 +3044,8 @@ static void lspPublishDiagnostics(const std::string& uri,
         }
 
         // Load sibling project `.fy` files AND props.fy dependencies so user classes/contracts/frames/marks are visible
-        std::vector<LoadedUnit> peerUnits;
+        std::vector<const LoadedUnit*> peerUnitPtrs;
+        std::vector<LoadedUnit> openPeerUnits;
         const CachedPropsDeps* propsDeps = nullptr;
         std::unordered_set<std::string> seenCanon;
         std::error_code ec;
@@ -3089,31 +3100,58 @@ static void lspPublishDiagnostics(const std::string& uri,
                         const std::string canonStr = normalizeTail(canon.string());
                         if (!seenCanon.insert(canonStr).second) continue;
 
-                        LoadedUnit peer;
-                        peer.filename = entry.path().string();
-                        if (auto oit = state.openDocs.find(canonStr); oit != state.openDocs.end()) {
-                            peer.source = oit->second;
+                        // Reuse cached parsed peer unit when (mtime, size) is unchanged and doc is not open in editor
+                        auto oit = state.openDocs.find(canonStr);
+                        if (oit == state.openDocs.end()) {
+                            std::error_code sec;
+                            const auto mt = std::filesystem::last_write_time(entry.path(), sec);
+                            const auto sz = std::filesystem::file_size(entry.path(), sec);
+                            if (!sec) {
+                                if (auto pit = state.peerCache.find(canonStr);
+                                    pit != state.peerCache.end() && pit->second.unit &&
+                                    pit->second.mtime == mt && pit->second.size == sz) {
+                                    peerUnitPtrs.push_back(pit->second.unit.get());
+                                    continue;
+                                }
+                            }
+                        }
+
+                        auto peer = std::make_unique<LoadedUnit>();
+                        peer->filename = entry.path().string();
+                        if (oit != state.openDocs.end()) {
+                            peer->source = oit->second;
                         } else {
                             std::ifstream in(entry.path(), std::ios::binary);
                             if (!in) continue;
                             std::ostringstream ss;
                             ss << in.rdbuf();
-                            peer.source = ss.str();
+                            peer->source = ss.str();
                         }
-                        Lexer pLex(peer.source, nextFileId++);
+                        Lexer pLex(peer->source, nextFileId++);
                         LexResult pLexRes = pLex.tokenize();
                         if (!pLexRes.errors.empty()) continue;
-                        Parser pParser(pLexRes.tokens, peer.source);
-                        peer.program = pParser.parseProgram();
+                        Parser pParser(pLexRes.tokens, peer->source);
+                        peer->program = pParser.parseProgram();
                         if (!pParser.errors().empty()) continue;
-                        peerUnits.push_back(std::move(peer));
+                        if (oit == state.openDocs.end()) {
+                            std::error_code sec;
+                            const auto mt = std::filesystem::last_write_time(entry.path(), sec);
+                            const auto sz = std::filesystem::file_size(entry.path(), sec);
+                            const uint64_t abi = feyrn::core::computeAbiHash(peer->program);
+                            const LoadedUnit* raw = peer.get();
+                            state.peerCache[canonStr] = CachedPeerUnit{mt, sz, abi, std::move(peer)};
+                            peerUnitPtrs.push_back(raw);
+                        } else {
+                            openPeerUnits.push_back(std::move(*peer));
+                            peerUnitPtrs.push_back(&openPeerUnits.back());
+                        }
                     }
                 }
             }
         }
 
         std::vector<const Program*> allProgs;
-        allProgs.reserve(coreUnits.size() + (propsDeps ? propsDeps->units.size() : 0) + peerUnits.size() + 1);
+        allProgs.reserve(coreUnits.size() + (propsDeps ? propsDeps->units.size() : 0) + peerUnitPtrs.size() + 1);
         for (const auto& cu : coreUnits) {
             const std::string normCore = normalizeTail(cu.filename);
             // Avoid duplicate declaration errors when editing a stdlib file directly
@@ -3153,8 +3191,8 @@ static void lspPublishDiagnostics(const std::string& uri,
                 allProgs.push_back(&propsDeps->units[di]->program);
             }
         }
-        for (const auto& pu : peerUnits) {
-            allProgs.push_back(&pu.program);
+        for (const LoadedUnit* pu : peerUnitPtrs) {
+            allProgs.push_back(&pu->program);
         }
         allProgs.push_back(&prog);
         TypeChecker checker;
@@ -3733,8 +3771,8 @@ static void lspPublishDiagnostics(const std::string& uri,
                 lspIndexProgramDefs(u.program, fp, u.source, state);
             }
         }
-        for (const auto& pu : peerUnits) {
-            lspIndexProgramDefs(pu.program, pu.filename, pu.source, state);
+        for (const LoadedUnit* pu : peerUnitPtrs) {
+            lspIndexProgramDefs(pu->program, pu->filename, pu->source, state);
         }
         const std::string semNotif = "{\"jsonrpc\":\"2.0\",\"method\":\"feyrn/semanticInfo\",\"params\":{\"uri\":\"" +
                                      lspJsonEscape(uri) + "\",\"symbols\":[" + semJson + "]}}";
