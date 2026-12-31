@@ -3436,8 +3436,23 @@ static void lspPublishDiagnostics(const std::string& uri,
                             if (tid != kErrorType) {
                                 if (sema.types.isValueType(tid)) {
                                     cName = "value";
-                                } else if (const auto* clsSym = sema.findClassByType(tid); clsSym && clsSym->classMemoryColor) {
-                                    cName = colorToStr(*clsSym->classMemoryColor, false);
+                                } else {
+                                    bool colorSet = false;
+                                    if (b.right) {
+                                        const feyrn::frontend::Expr* rr = b.right.get();
+                                        while (const auto* grp = std::get_if<feyrn::frontend::GroupingExpr>(&rr->node)) {
+                                            rr = grp->inner.get();
+                                        }
+                                        if (auto cit = sema.resolvedCalls.find(rr); cit != sema.resolvedCalls.end() && cit->second && cit->second->returnColor) {
+                                            cName = colorToStr(*cit->second->returnColor, false);
+                                            colorSet = true;
+                                        }
+                                    }
+                                    if (!colorSet) {
+                                        if (const auto* clsSym = sema.findClassByType(tid); clsSym && clsSym->classMemoryColor) {
+                                            cName = colorToStr(*clsSym->classMemoryColor, false);
+                                        }
+                                    }
                                 }
                             }
                             int ln = 0, col = 0;
