@@ -1781,7 +1781,7 @@ SemaContext TypeChecker::analyze(const std::vector<const frontend::Program*>& pr
                 const bool isLifecycleOrOverride = sig.decl->isConstructor || sig.decl->isDestructor || sig.decl->isOverride ||
                     sig.name == "iterator" || sig.name == "hasNext" || sig.name == "next";
                 const bool needed = ctx_.usedStdlibGenericMethods.contains(&sig) ||
-                                    (isInst && (isLifecycleOrOverride || ctx_.userUsesReflection ||
+                                    (isInst && (isLifecycleOrOverride ||
                                                 usedStdlibMethodNames.contains(sig.name)));
                 if (!needed) continue;
                 checkedMethods_.insert(&sig);
